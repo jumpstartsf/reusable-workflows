@@ -460,3 +460,11 @@ jobs:
   `pip install actionlint-py shellcheck-py && actionlint`. The `lint`
   workflow runs it on every PR.
 - Releases are recorded in [CHANGELOG.md](CHANGELOG.md).
+
+
+## License
+
+[Elastic License 2.0](LICENSE). Jumpstart clients, and anyone else, may use,
+copy and modify this code, including to run their own infrastructure. You may
+not offer it to others as a hosted or managed service, or remove or work
+around its license notices.
