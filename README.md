@@ -301,7 +301,8 @@ Caller permissions: `contents: read`, `actions: read`.
 
 The app's key is read from the `environment`'s secret
 `RELEASE_APP_PRIVATE_KEY`, never a repository secret, because pull requests
-can read repository secrets. The app needs Contents write on the code repo
+can read repository secrets. The caller passes `secrets: inherit`: without it
+GitHub hands a called workflow empty environment secrets. The app needs Contents write on the code repo
 only, and Jumpstart's tag ruleset lets only it create release tags. It
 refuses a version that isn't semver, already exists or isn't higher than
 every release tag, a commit not on `main`, and any workflow that calls
@@ -329,7 +330,9 @@ Caller permissions: `contents: read`. Called on push to `main`, or from
 | `commit` | `""` | Commit of `main` to release. Empty: the commit the run is on |
 | `environment` | `release` | GitHub environment holding `RELEASE_APP_PRIVATE_KEY`; deploys from `main` only |
 
-Outputs: `version` (empty when nothing was released) and `major`.
+Outputs: `version` (empty when nothing was released) and `major`. The caller
+passes `secrets: inherit` so the job sees the environment's
+`RELEASE_APP_PRIVATE_KEY`.
 
 ### container-build.yml
 

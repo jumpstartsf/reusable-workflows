@@ -47,10 +47,9 @@ on:
         description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
         type: string
         default: ubuntu-24.04
-    # Read from the environment above; the caller passes nothing.
-    secrets:
-      release_app_private_key:
-        required: false
+    # No secrets: RELEASE_APP_PRIVATE_KEY is read from the environment above.
+    # GitHub only exposes an environment's secrets to a called workflow when
+    # the caller passes `secrets: inherit` (actions/runner#4453).
     outputs:
       release:
         description: The tag created (on a PR, the tag the merge will create), or empty when the file asks for no release.
@@ -410,7 +409,7 @@ jobs:
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ inputs.app_client_id }}
-          private-key: ${{ secrets.release_app_private_key }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
       # A tag created with the app's token (not GITHUB_TOKEN) starts the

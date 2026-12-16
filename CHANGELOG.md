@@ -8,6 +8,9 @@ are on the GitHub release (README, "Releases and `v1`"). Callers use `@v1`.
 - New `semver-release.yml` and `release.yml`: every commit on `main` that
   passes lint gets the next `vX.Y.Z` tag, a GitHub release, and moves `v1`.
   Callers move from `@latest` or a SHA to `@v1`.
+- `release-tag.yml` reads `RELEASE_APP_PRIVATE_KEY` from the `release`
+  environment and no longer declares a `release_app_private_key` secret,
+  which came through empty. Callers pass `secrets: inherit`.
 
 ## v1.1.0
 
