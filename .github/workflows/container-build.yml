@@ -39,9 +39,9 @@ on:
         type: string
         default: ""
       scan_fail_on:
-        description: Fail on fixable vulnerabilities, or secrets, at this severity or above (CRITICAL, HIGH or MEDIUM). Empty reports without failing.
+        description: Fail on fixable vulnerabilities, or secrets, at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
         type: string
-        default: CRITICAL
+        default: HIGH
       retention_days:
         description: Days to keep the image archive. A later re-run of a deploy job needs it.
         type: number
@@ -240,6 +240,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           # Dockerfile advice is reported, never fatal; vulnerabilities and secrets are.
           if [ -n "$FAIL_ON" ]; then
+            under=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select((.config | not) and ($r[.sev] // 0) < $r[$f])] | length' "$out/findings.json")
+            if [ "$under" -gt 0 ]; then
+              echo "::warning title=Trivy::$under fixable finding(s) below $FAIL_ON. See the job summary."
+            fi
             over=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select((.config | not) and ($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
             if [ "$over" -gt 0 ]; then
               echo "::error title=Trivy::$over vulnerability or secret finding(s) at $FAIL_ON or above. See the job summary."

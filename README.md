@@ -158,7 +158,7 @@ nothing. Bump the digest deliberately, a few weeks after a release.
 | --- | --- | --- |
 | `terraform-plan` | The client's Terraform (Jumpstart's downloaded modules excluded) and secrets in `infra/` and `.github/` | `CRITICAL` (`scan_fail_on`) |
 | `terraform-module-test` | Every module, and secrets anywhere in the repo | `CRITICAL` |
-| `container-build` | Fixable vulnerabilities and secrets in the image; Dockerfile advice (reported only); a CycloneDX SBOM kept as an artifact | `CRITICAL` |
+| `container-build` | Fixable vulnerabilities and secrets in the image (vulnerabilities with no fix yet aren't reported; fixable ones below the threshold are warnings); Dockerfile advice (reported only); a CycloneDX SBOM kept as an artifact | `HIGH` |
 
 Findings go to the job summary. Accept one with `#trivy:ignore:<check>` above
 the resource and a comment saying why, or a `.trivyignore.yaml` at the repo
@@ -320,7 +320,7 @@ commit). Caller permissions: `contents: read`, `actions: read`.
 | `build_args` | `""` | `KEY=value` per line. Never secrets: build args end up in the image history |
 | `runner`, `platform` | `ubuntu-24.04-arm`, `linux/arm64` | Native Graviton build |
 | `test_command` | `""` | Runs against the built image; `$IMAGE` is its local name. Empty skips the test job |
-| `scan_fail_on` | `CRITICAL` | |
+| `scan_fail_on` | `HIGH` | Fixable vulnerabilities below it are warnings |
 | `retention_days` | `14` | How long the image archive stays, for re-running a deploy |
 
 Outputs: `artifact`, `digest`, `tag`, passed straight to `ecs-deploy`.
