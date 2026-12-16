@@ -1,0 +1,27 @@
+# Release every commit on main that passed lint: tag vX.Y.Z, publish the
+# GitHub release and move v1 (semver-release.yml). Callers use @v1, so they
+# get it on their next run. Say [skip release] in a commit to hold it back
+# until the next one.
+name: release
+
+on:
+  workflow_run:
+    workflows: [lint]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Skipped until the release app is set up (RELEASE_APP_CLIENT_ID).
+    if: vars.RELEASE_APP_CLIENT_ID != '' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    uses: ./.github/workflows/semver-release.yml
+    with:
+      app_client_id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+      commit: ${{ github.event.workflow_run.head_sha }}

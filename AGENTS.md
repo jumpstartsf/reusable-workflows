@@ -1,13 +1,13 @@
 # Agent guide: reusable-workflows
 
 These workflows run in every client's repo with that client's AWS, Google,
-GitHub and Cloudflare credentials, and clients call them `@latest`. A mistake
+GitHub and Cloudflare credentials, and clients call them `@v1`. A mistake
 here reaches every client on their next run. Follow the `iac-devops` skill;
 this file adds what is specific to this repo.
 
 ## Rules
 
-- `latest` never breaks a caller. Add inputs only with defaults; never
+- `v1` never breaks a caller. Add inputs only with defaults; never
   remove or rename an input or output; never make a job need a permission
   callers don't already grant. If a change can't meet that, put it in a new
   workflow file (`<name>-v2.yml`).
@@ -82,9 +82,11 @@ this file adds what is specific to this repo.
    renewal, the Trivy summary and thresholds, the ECR digest checks, the
    plan and apply loops against a `terraform_data` stack, the release
    script against a stubbed runs API and a local git history).
-4. Run the changed workflows once on a sandbox client from the release
-   commit's SHA before moving `latest`.
-5. Add a `CHANGELOG.md` entry, tag `vX.Y.Z`, then move `latest` to it.
+4. Run the changed workflows once on a sandbox client from the branch's
+   commit SHA before merging: the merge releases it to every `@v1` caller.
+5. Title the PR so the bump is right (`feat:` minor, `feat!:` major,
+   anything else patch). `release.yml` tags `vX.Y.Z`, publishes the release
+   and moves `v1`; never tag by hand.
 
 ## Keep in step
 
