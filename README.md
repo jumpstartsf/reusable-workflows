@@ -19,6 +19,7 @@ next run with nothing to change on their side.
 | [`access-approval.yml`](.github/workflows/access-approval.yml) | The `access / approval` check: each new grant in `jumpstart.yaml` needs approvals from the teams its `access_policy` rule names. Before apply, checks every active grant on `main` again and says whether the push changed only access | `infra-access.yml`, `infra-apply.yml`, `infra-nightly.yml` |
 | [`access-cleanup.yml`](.github/workflows/access-cleanup.yml) | Opens a PR that deletes lapsed grant lines | `infra-access-cleanup.yml` |
 | [`secret-scan.yml`](.github/workflows/secret-scan.yml) | Scans every commit in a pull request (or a push to `main`) for secrets with gitleaks, using the base branch's rules. The required check `secrets / scan` | `secrets.yml` |
+| [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone SSL, TLS, DNSSEC), with the client's own read credentials, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
 
 The [`skills/`](skills/) folder holds agent skills that client workflows load
 at run time, at the same tag: `jumpstart-access-request`, which the client's
@@ -394,6 +395,27 @@ official action needs a paid license for organizations. The caller has no
 path filter: a required check must report on every pull request.
 
 Caller permissions: `contents: read`.
+
+### jumpstart-report.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `gcp_workload_identity_provider` | `""` | The identity stack's provider. Empty leaves Google out |
+| `environment` | `""` | Run in this GitHub environment, when the Google provider trusts only one (`infra` for the identity stack's). The job reads none of its secrets |
+| `gcp_service_account` | `""` | The identity stack's service account. It reads users as `identity.terraform_admin`, with the `admin.directory.user` scope the client already granted |
+
+Secret: `cloudflare_api_token`, the read-only token the nightly drift check
+uses. Empty leaves Cloudflare out. The Cloudflare account comes from
+`cloudflare.account_id` in `jumpstart.yaml`.
+
+Read-only: nothing is written to any cloud. The report stays in the
+client's repo for 14 days; Jumpstart reads it only through its GitHub App,
+while the client has the app installed. With `jumpstart.mode: self-managed`
+it writes nothing. A part that fails is listed under `errors` and the job
+still succeeds.
+
+Caller permissions: `contents: read`, `id-token: write`.
 
 ## Calling a workflow
 
