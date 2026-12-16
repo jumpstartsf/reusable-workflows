@@ -148,7 +148,9 @@ immutable and a rebuild produces a new digest.
 ## Scanning
 
 Trivy runs from its container image pinned by digest
-(`aquasec/trivy:0.76.2@sha256:...`), never from `trivy-action` or a moving
+(`ghcr.io/aquasecurity/trivy:0.76.2@sha256:...`, the same digest Docker Hub
+serves, pulled from GitHub's registry so Docker Hub's limits can't fail a
+scan), never from `trivy-action` or a moving
 tag: in March 2026 attackers force-pushed nearly every `trivy-action` and
 `setup-trivy` tag and published a poisoned binary. Every scan job also runs
 without cloud credentials or secrets, so even a compromised scanner gets
@@ -158,7 +160,7 @@ nothing. Bump the digest deliberately, a few weeks after a release.
 | --- | --- | --- |
 | `terraform-plan` | The client's Terraform (Jumpstart's downloaded modules excluded) and secrets in `infra/` and `.github/` | `CRITICAL` (`scan_fail_on`) |
 | `terraform-module-test` | Every module, and secrets anywhere in the repo | `CRITICAL` |
-| `container-build` | Fixable vulnerabilities and secrets in the image; Dockerfile advice (reported only); a CycloneDX SBOM kept as an artifact | `CRITICAL` |
+| `container-build` | Fixable vulnerabilities and secrets in the image (vulnerabilities with no fix yet aren't reported; fixable ones below the threshold are warnings); Dockerfile advice (reported only); a CycloneDX SBOM kept as an artifact | `HIGH` |
 
 Findings go to the job summary. Accept one with `#trivy:ignore:<check>` above
 the resource and a comment saying why, or a `.trivyignore.yaml` at the repo
@@ -320,7 +322,7 @@ commit). Caller permissions: `contents: read`, `actions: read`.
 | `build_args` | `""` | `KEY=value` per line. Never secrets: build args end up in the image history |
 | `runner`, `platform` | `ubuntu-24.04-arm`, `linux/arm64` | Native Graviton build |
 | `test_command` | `""` | Runs against the built image; `$IMAGE` is its local name. Empty skips the test job |
-| `scan_fail_on` | `CRITICAL` | |
+| `scan_fail_on` | `HIGH` | Fixable vulnerabilities below it are warnings |
 | `retention_days` | `14` | How long the image archive stays, for re-running a deploy |
 
 Outputs: `artifact`, `digest`, `tag`, passed straight to `ecs-deploy`.

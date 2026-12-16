@@ -5,6 +5,11 @@ sandbox client. Each release below is also an immutable tag `vX.Y.Z`.
 
 ## v1.1.0
 
+- Trivy is pulled from `ghcr.io/aquasecurity/trivy`, same digest, instead
+  of Docker Hub, whose pull limits were failing scans.
+- `container-build` fails on fixable HIGH and CRITICAL vulnerabilities
+  (was CRITICAL only), warns on fixable LOW and MEDIUM ones, and still
+  never reports a vulnerability that has no fix yet.
 - Runner classes: every job runs on the label its class (`light`,
   `terraform`, `docker`, `build`) has in the caller's `JUMPSTART_RUNNERS`
   repository variable, and on the `runner` input when the variable or the
