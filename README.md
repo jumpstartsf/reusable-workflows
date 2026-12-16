@@ -403,7 +403,7 @@ Caller permissions: `contents: read`.
 | `infra_dir` | `infra` | |
 | `gcp_workload_identity_provider` | `""` | The identity stack's provider. Empty leaves Google out |
 | `environment` | `""` | Run in this GitHub environment, when the Google provider trusts only one (`infra` for the identity stack's). The job reads none of its secrets |
-| `gcp_service_account` | `""` | The identity stack's service account. It reads users as `identity.terraform_admin`, with the `admin.directory.user` scope the client already granted |
+| `gcp_service_account` | `""` | The identity stack's service account. It reads users as `identity.terraform_admin`, with the `admin.directory.user` scope the client already granted. The account signs the delegation JWT as itself, as the identity stack's provider does, so no new grant is needed |
 
 Secret: `cloudflare_api_token`, the read-only token the nightly drift check
 uses. Empty leaves Cloudflare out. The Cloudflare account comes from
