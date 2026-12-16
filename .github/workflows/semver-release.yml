@@ -44,10 +44,9 @@ on:
         description: Runner label for this workflow's job. The JUMPSTART_RUNNERS repository variable, when set, overrides it (README, "Runner classes").
         type: string
         default: ubuntu-24.04
-    # Read from the environment above; the caller passes nothing.
-    secrets:
-      release_app_private_key:
-        required: false
+    # No secrets: RELEASE_APP_PRIVATE_KEY is read from the environment above.
+    # Declaring it here would shadow the environment's secret with the
+    # caller's (empty) value.
     outputs:
       version:
         description: The release created, or empty when there was nothing to release.
@@ -153,7 +152,7 @@ jobs:
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ inputs.app_client_id }}
-          private-key: ${{ secrets.release_app_private_key }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
       - name: Tag, publish and move the major tag
