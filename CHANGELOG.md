@@ -1,7 +1,13 @@
 # Changelog
 
-Callers use `@latest`, which moves to each release once it has run on a
-sandbox client. Each release below is also an immutable tag `vX.Y.Z`.
+From v1.1.1 on, each merge to `main` is released automatically and its notes
+are on the GitHub release (README, "Releases and `v1`"). Callers use `@v1`.
+
+## Unreleased
+
+- New `semver-release.yml` and `release.yml`: every commit on `main` that
+  passes lint gets the next `vX.Y.Z` tag, a GitHub release, and moves `v1`.
+  Callers move from `@latest` or a SHA to `@v1`.
 
 ## v1.1.0
 

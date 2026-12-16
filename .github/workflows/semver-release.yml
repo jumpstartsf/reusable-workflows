@@ -1,0 +1,185 @@
+# Reusable: release every merge to main, with no one tagging by hand.
+#
+# Called from a repo's release.yml on push to main (Jumpstart's modules and
+# reusable-workflows use it). It finds the newest vX.Y.Z tag, picks the next
+# version from the commits since then, and with the release GitHub App:
+#
+#   - creates the immutable tag vX.Y.Z on the pushed commit,
+#   - publishes a GitHub release with generated notes,
+#   - moves the major tag vX (v1, v2, ...) to it.
+#
+# Callers float on the major tag (`@v1`, `?ref=v1`), so every patch and minor
+# release reaches them on their next run with nothing to bump. A breaking
+# change starts a new major tag; v1 stays where it was.
+#
+# The bump comes from the commit messages since the last release (a squash
+# merge's message is the PR title):
+#   major  a type with "!" (feat!: ..., fix(x)!: ...) or a "BREAKING CHANGE" line
+#   minor  any feat: or feat(scope): commit
+#   patch  anything else
+# A commit whose message has [skip release] is released with the next one.
+#
+# Only the release app may create v* tags or move a major tag (the tag
+# rulesets let it bypass), so nothing else can change what clients run. Its
+# key is a secret of the `release` GitHub environment, which deploys from
+# main only, so no branch or pull request can read it.
+name: semver-release
+
+on:
+  workflow_call:
+    inputs:
+      app_client_id:
+        description: Client ID of the release GitHub App.
+        type: string
+        required: true
+      commit:
+        description: Commit of main to release. Empty releases the commit the run is on; a caller started by workflow_run passes github.event.workflow_run.head_sha.
+        type: string
+        default: ""
+      environment:
+        description: GitHub environment that holds RELEASE_APP_PRIVATE_KEY and deploys from main only.
+        type: string
+        default: release
+      runner:
+        description: Runner label for this workflow's job. The JUMPSTART_RUNNERS repository variable, when set, overrides it (README, "Runner classes").
+        type: string
+        default: ubuntu-24.04
+    # Read from the environment above; the caller passes nothing.
+    secrets:
+      release_app_private_key:
+        required: false
+    outputs:
+      version:
+        description: The release created, or empty when there was nothing to release.
+        value: ${{ jobs.release.outputs.version }}
+      major:
+        description: The major tag moved (v1, v2, ...), or empty.
+        value: ${{ jobs.release.outputs.major }}
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Release
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 10
+    concurrency:
+      group: jumpstart-semver-release-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      major: ${{ steps.next.outputs.major }}
+    env:
+      MAIN_BRANCH: ${{ github.event.repository.default_branch }}
+      REPO: ${{ github.repository }}
+      COMMIT_INPUT: ${{ inputs.commit }}
+    steps:
+      - name: Only from main
+        run: |
+          [ "$GITHUB_REF" = "refs/heads/$MAIN_BRANCH" ] || { echo "::error::Releases are cut from $MAIN_BRANCH only."; exit 1; }
+          commit="${COMMIT_INPUT:-$GITHUB_SHA}"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-character SHA."; exit 1; }
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Next version
+        id: next
+        run: |
+          set -euo pipefail
+          git fetch --quiet --force --tags origin
+          # A later push already released past this commit: nothing to do.
+          head=$(git rev-parse "refs/remotes/origin/$MAIN_BRANCH")
+          if [ "$head" != "$COMMIT" ] && ! git merge-base --is-ancestor "$COMMIT" "$head"; then
+            echo "::error::$COMMIT is not on $MAIN_BRANCH."; exit 1
+          fi
+
+          last=$(git tag --list 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n1 || true)
+          if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$COMMIT" ]; then
+            echo "::notice::$COMMIT is already $last."; exit 0
+          fi
+          if [ -n "$last" ] && ! git merge-base --is-ancestor "$last" "$COMMIT"; then
+            echo "::notice::$last is newer than $COMMIT; a later run released it."; exit 0
+          fi
+
+          range="${last:+$last..}$COMMIT"
+          log=$(git log --format='%B%x1e' "$range")
+          if [ -z "$(tr -d '\036[:space:]' <<< "$log")" ]; then
+            echo "::notice::No commits since $last."; exit 0
+          fi
+          if ! git log --format='%B%x1e' "$range" | python3 -I -c 'import sys; sys.exit(0 if any("[skip release]" not in c for c in sys.stdin.read().split("\x1e") if c.strip()) else 1)'; then
+            echo "::notice::Every commit since ${last:-the start} says [skip release]."; exit 0
+          fi
+
+          bump=$(git log --format='%B%x1e' "$range" | python3 -I -c '
+          import re, sys
+          commits = [c.strip() for c in sys.stdin.read().split("\x1e") if c.strip()]
+          head = re.compile(r"^[a-z]+(\([^)]*\))?(!)?:", re.I)
+          bump = "patch"
+          for c in commits:
+              m = head.match(c)
+              if (m and m.group(2)) or re.search(r"^BREAKING[ -]CHANGE:", c, re.M):
+                  bump = "major"
+                  break
+              if m and c.lower().startswith("feat"):
+                  bump = "minor"
+          print(bump)
+          ')
+
+          if [ -z "$last" ]; then
+            version=v1.0.0
+          else
+            IFS=. read -r ma mi pa <<< "${last#v}"
+            case "$bump" in
+              major) version="v$((ma + 1)).0.0" ;;
+              minor) version="v$ma.$((mi + 1)).0" ;;
+              *)     version="v$ma.$mi.$((pa + 1))" ;;
+            esac
+          fi
+          major="${version%%.*}"
+          echo "::notice::${last:-no release yet} -> $version ($bump); $major moves to it."
+          { echo "version=$version"; echo "major=$major"; echo "last=$last"; echo "bump=$bump"; } >> "$GITHUB_OUTPUT"
+
+      - name: Release app token
+        id: app
+        if: steps.next.outputs.version != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.release_app_private_key }}
+          permission-contents: write
+
+      - name: Tag, publish and move the major tag
+        if: steps.next.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.next.outputs.version }}
+          MAJOR: ${{ steps.next.outputs.major }}
+          LAST: ${{ steps.next.outputs.last }}
+          BUMP: ${{ steps.next.outputs.bump }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$COMMIT" > /dev/null
+          notes=(-F generate_release_notes=true)
+          [ -n "$LAST" ] && notes+=(-f "previous_tag_name=$LAST")
+          url=$(gh api -X POST "repos/$REPO/releases" -f "tag_name=$VERSION" -f "name=$VERSION" \
+            "${notes[@]}" -f make_latest=true --jq .html_url)
+          if gh api "repos/$REPO/git/ref/tags/$MAJOR" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$REPO/git/refs/tags/$MAJOR" -f "sha=$COMMIT" -F force=true > /dev/null
+          else
+            gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$MAJOR" -f "sha=$COMMIT" > /dev/null
+          fi
+          {
+            echo "### Released $VERSION ($BUMP)"
+            echo
+            echo "- Commit \`${COMMIT:0:12}\`, after ${LAST:-nothing}"
+            echo "- $url"
+            echo "- \`$MAJOR\` now points here, so every caller on \`$MAJOR\` gets it on its next run."
+          } >> "$GITHUB_STEP_SUMMARY"

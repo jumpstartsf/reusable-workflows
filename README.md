@@ -3,7 +3,7 @@
 Reusable GitHub Actions workflows for Jumpstart clients. Jumpstart owns the
 steps here; a client repo holds only short caller files that pass its own
 values (service names, URLs). Account IDs and the region come from GitHub
-environment and repository variables, which Jumpstart's github stack sets. Callers use `@latest`, so when
+environment and repository variables, which Jumpstart's github stack sets. Callers use `@v1`, so when
 Jumpstart ships a fix, a security fix included, every client runs it on their
 next run with nothing to change on their side.
 
@@ -15,6 +15,7 @@ next run with nothing to change on their side.
 | [`ecs-deploy.yml`](.github/workflows/ecs-deploy.yml) | Pushes the built image into one environment's ECR with its digest unchanged, or for a release copies the image the source environment ran, then deploys it by digest and waits (fails on rollback) | `deploy-<service>.yml`, once per environment |
 | [`release-resolve.yml`](.github/workflows/release-resolve.yml) | For a release tag, finds the run on `main` that built, tested and deployed the service (or applied the infra) at that commit, so the release deploys that image, and refuses if it failed | `deploy-<service>.yml` and `infra-apply.yml`, on release tags |
 | [`release-tag.yml`](.github/workflows/release-tag.yml) | On a PR to `release.yaml`, checks the release can go. After the reviewed PR merges, checks every service and the infra apply passed on `main` at that commit, then tags it with the release app and publishes a GitHub release | `release.yml` |
+| [`semver-release.yml`](.github/workflows/semver-release.yml) | On each commit to `main`, tags the next `vX.Y.Z` from the commit messages, publishes a GitHub release and moves the major tag (`v1`) with the release app | Jumpstart's `modules` and this repo's `release.yml` |
 | [`terraform-module-test.yml`](.github/workflows/terraform-module-test.yml) | `fmt`, `validate`, `terraform test` and a Trivy scan across a repo of modules. No cloud credentials | Jumpstart's own `ci.yml` |
 | [`access-approval.yml`](.github/workflows/access-approval.yml) | The `access / approval` check: each new grant in `jumpstart.yaml` needs approvals from the teams its `access_policy` rule names. Before apply, checks every active grant on `main` again and says whether the push changed only access | `infra-access.yml`, `infra-apply.yml`, `infra-nightly.yml` |
 | [`access-cleanup.yml`](.github/workflows/access-cleanup.yml) | Opens a PR that deletes lapsed grant lines | `infra-access-cleanup.yml` |
@@ -40,10 +41,10 @@ stays in the client's repo.
 ### Settings to turn on when it goes public
 
 Rulesets and several protections need the repo to be public (or a paid plan),
-so turn these on the moment it is, before creating the first `latest` tag:
+so turn these on the moment it is:
 
-- A tag ruleset on `v*` and `latest`: only release managers may create,
-  update or delete them.
+- A tag ruleset on `v*`: only the release app may create, update or
+  delete them.
 - A branch ruleset on `main`: a reviewed pull request, passing `lint` and
   `secrets / scan`, no force pushes, no deletion.
 - Actions: require approval to run workflows for all outside contributors'
@@ -51,25 +52,29 @@ so turn these on the moment it is, before creating the first `latest` tag:
 - Security: private vulnerability reporting (see [SECURITY.md](SECURITY.md)),
   secret scanning with push protection, Dependabot alerts.
 
-## Releases and `latest`
+## Releases and `v1`
 
-- Every release is an immutable tag `vX.Y.Z`. The `latest` tag then moves to
-  it. Callers use `@latest`; nothing reaches clients until `latest` moves.
-- `latest` never breaks a caller. Inputs are only added, with defaults; no
-  input or output is removed or renamed; no job asks callers for a new
-  permission. A change that can't meet that ships as a new workflow file
-  (for example `terraform-plan-v2.yml`) and clients move to it by PR.
-- A bad release is rolled back by moving `latest` back to the previous tag.
-- Releasing:
-
-  ```
-  git tag -s vX.Y.Z <commit> && git push origin vX.Y.Z
-  git tag -f latest vX.Y.Z^{} && git push -f origin latest
-  ```
-
-- Protect the tags with a ruleset: only release managers may create, move or
-  delete `v*` and `latest`, and `main` needs a reviewed PR. Whoever can move
-  `latest` decides what runs with every client's AWS roles.
+- Every commit on `main` that passes `lint` is released by
+  [`release.yml`](.github/workflows/release.yml) with
+  [`semver-release.yml`](.github/workflows/semver-release.yml): an immutable
+  tag `vX.Y.Z`, a GitHub release with generated notes, and the major tag
+  `v1` moved to it. No one tags by hand. A commit with `[skip release]` in
+  its message waits for the next one.
+- The bump comes from the commit messages (a squash merge's is the PR
+  title): `feat:` is minor, a `!` after the type (`feat!:`) or a
+  `BREAKING CHANGE:` line is major, anything else is a patch.
+- Callers use `@v1` and get every 1.x release on their next run. `v1`
+  never breaks a caller: inputs are only added, with defaults; no input or
+  output is removed or renamed; no job asks callers for a new permission. A
+  change that can't meet that is a major release (`v2`), and clients move to
+  it by PR; `v1` stays where it was.
+- A bad release is fixed forward by reverting on `main`, which releases the
+  next patch. In a hurry, an org admin can move `v1` back to the previous
+  tag.
+- Only the release GitHub App may create `v*` tags or move `v1`: the tag
+  rulesets let it bypass, and its key is a secret of the `release`
+  environment, which deploys from `main` only. Whoever can move `v1`
+  decides what runs with every client's AWS roles.
 - A client that wants to review every change can pin a release tag or a
   commit SHA instead; they then take updates by PR.
 
@@ -313,6 +318,19 @@ Outputs: `release` (empty when the file asks for none), `commit`, and
 `plan_ref` (on a PR: the commit the file names, or empty for the PR's merge
 commit). Caller permissions: `contents: read`, `actions: read`.
 
+### semver-release.yml
+
+Caller permissions: `contents: read`. Called on push to `main`, or from
+`workflow_run` once CI passed (pass `commit`).
+
+| Input | Default | |
+| --- | --- | --- |
+| `app_client_id` | (required) | Client ID of the release GitHub App, which the `v*` tag rulesets let bypass |
+| `commit` | `""` | Commit of `main` to release. Empty: the commit the run is on |
+| `environment` | `release` | GitHub environment holding `RELEASE_APP_PRIVATE_KEY`; deploys from `main` only |
+
+Outputs: `version` (empty when nothing was released) and `major`.
+
 ### container-build.yml
 
 | Input | Default | Notes |
@@ -453,7 +471,7 @@ permissions:
   pull-requests: write
 jobs:
   plan:
-    uses: JUMPSTART_OWNER/reusable-workflows/.github/workflows/terraform-plan.yml@latest
+    uses: JUMPSTART_OWNER/reusable-workflows/.github/workflows/terraform-plan.yml@v1
     # No account ID: it comes from the repository's AWS_MGMT_ACCOUNT_ID variable.
     secrets:
       cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN_READONLY }}
