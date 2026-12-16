@@ -5,6 +5,10 @@ sandbox client. Each release below is also an immutable tag `vX.Y.Z`.
 
 ## v1.0.0 (unreleased)
 
+- New `jumpstart-report.yml`: the nightly Google and Cloudflare status report
+  Jumpstart's console reads, written with the client's own read credentials
+  as the artifact `jumpstart-report`. Does nothing for a `self-managed`
+  client.
 - Licensed under the Elastic License 2.0 (`LICENSE`).
 - Name overrides: `ecs-deploy.yml` takes `role_name`, `ecr_repository`,
   `source_ecr_repository`, `task_family`, `container_name`, `cluster` and
