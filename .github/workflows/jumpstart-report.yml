@@ -60,7 +60,6 @@ jobs:
       id-token: write   # Google sign-in through workload identity
     env:
       CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
-      OUT: ${{ github.workspace }}/../jumpstart-report/report.json
       REPO: ${{ github.repository }}
       SHA: ${{ github.sha }}
     steps:
@@ -122,15 +121,16 @@ jobs:
           workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
           service_account: ${{ inputs.gcp_service_account }}
           token_format: access_token
-          access_token_subject: ${{ steps.settings.outputs.google_admin }}
-          access_token_scopes: https://www.googleapis.com/auth/admin.directory.user
           access_token_lifetime: 600s
           create_credentials_file: false
 
       - name: Report
         if: steps.settings.outputs.mode == 'managed'
         env:
-          GOOGLE_TOKEN: ${{ steps.google.outputs.access_token }}
+          OUT: ${{ runner.temp }}/jumpstart-report/report.json
+          GOOGLE_SA_TOKEN: ${{ steps.google.outputs.access_token }}
+          GOOGLE_SA: ${{ inputs.gcp_service_account }}
+          GOOGLE_ADMIN: ${{ steps.settings.outputs.google_admin }}
           GOOGLE_SIGN_IN: ${{ steps.google.outcome }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token }}
           CLOUDFLARE_ACCOUNT: ${{ steps.settings.outputs.cloudflare_account }}
@@ -154,9 +154,34 @@ jobs:
               t = dt.datetime.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc)
               return (now - t).days
 
-          token = os.environ.get("GOOGLE_TOKEN", "")
+          def post(url, token, body, form=False):
+              data = urllib.parse.urlencode(body).encode() if form else json.dumps(body).encode()
+              headers = {"Content-Type": "application/x-www-form-urlencoded" if form else "application/json"}
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=30) as r:
+                  return json.load(r)
+
+          # Domain-wide delegation the way the identity stack's provider does
+          # it: the service account signs a JWT for terraform_admin with its
+          # own token (it may sign as itself), then trades it for a user token.
+          def delegated_token(sa_token, sa, admin, scope):
+              t = int(now.timestamp())
+              claims = {"iss": sa, "sub": admin, "scope": scope, "aud": "https://oauth2.googleapis.com/token", "iat": t, "exp": t + 600}
+              signed = post(f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{urllib.parse.quote(sa)}:signJwt",
+                            sa_token, {"payload": json.dumps(claims)})["signedJwt"]
+              return post("https://oauth2.googleapis.com/token", "",
+                          {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": signed}, form=True)["access_token"]
+
+          token = ""
           if os.environ.get("GOOGLE_SIGN_IN") == "failure":
               report["errors"].append("google: sign-in failed")
+          elif os.environ.get("GOOGLE_SA_TOKEN"):
+              try:
+                  token = delegated_token(os.environ["GOOGLE_SA_TOKEN"], os.environ["GOOGLE_SA"], os.environ["GOOGLE_ADMIN"],
+                                          "https://www.googleapis.com/auth/admin.directory.user")
+              except Exception as e:
+                  report["errors"].append(f"google: delegation failed: {type(e).__name__}: {e}")
           if token:
               try:
                   users, page = [], ""
@@ -223,6 +248,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jumpstart-report
-          path: ${{ github.workspace }}/../jumpstart-report/report.json
+          path: ${{ runner.temp }}/jumpstart-report/report.json
           retention-days: 14
           if-no-files-found: error

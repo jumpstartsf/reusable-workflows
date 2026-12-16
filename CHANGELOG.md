@@ -9,6 +9,10 @@ sandbox client. Each release below is also an immutable tag `vX.Y.Z`.
   Jumpstart's console reads, written with the client's own read credentials
   as the artifact `jumpstart-report`. Does nothing for a `self-managed`
   client.
+- `jumpstart-report.yml`: writes the report under `runner.temp`
+  (`upload-artifact` refuses `..` paths), and signs Google's delegation JWT as
+  the service account itself, so it needs no grant beyond what the identity
+  stack already uses.
 - Licensed under the Elastic License 2.0 (`LICENSE`).
 - Name overrides: `ecs-deploy.yml` takes `role_name`, `ecr_repository`,
   `source_ecr_repository`, `task_family`, `container_name`, `cluster` and
