@@ -46,6 +46,10 @@ on:
         description: Days to keep the image archive. A later re-run of a deploy job needs it.
         type: number
         default: 14
+      scan_runner:
+        description: Runner label for the scan job (x64 Linux with Docker).
+        type: string
+        default: ubuntu-24.04
     outputs:
       artifact:
         description: Name of the workflow artifact that holds the image archive.
@@ -169,7 +173,7 @@ jobs:
   scan:
     name: Scan ${{ inputs.service }}
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.scan_runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

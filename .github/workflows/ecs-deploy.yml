@@ -78,6 +78,38 @@ on:
         description: Shown on the deployment in GitHub, for example https://api.example.com.
         type: string
         default: ""
+      runner:
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS).
+        type: string
+        default: ubuntu-24.04
+      role_name:
+        description: Deploy role to sign in as. Empty uses aws-<environment>-<service>-deploy-role.
+        type: string
+        default: ""
+      ecr_repository:
+        description: ECR repository in this account. Empty uses aws-<environment>-<service>-ecr.
+        type: string
+        default: ""
+      source_ecr_repository:
+        description: For a release, the source environment's ECR repository. Empty uses aws-<source_environment>-<service>-ecr.
+        type: string
+        default: ""
+      task_family:
+        description: Task definition family. Empty uses aws-<environment>-<service>-task.
+        type: string
+        default: ""
+      container_name:
+        description: Container in the task definition that gets the image. Empty uses the service name.
+        type: string
+        default: ""
+      cluster:
+        description: ECS cluster. Empty uses aws-<environment>-app-ecs.
+        type: string
+        default: ""
+      ecs_service:
+        description: ECS service. Empty uses aws-<environment>-<service>-svc.
+        type: string
+        default: ""
     outputs:
       image:
         description: The image deployed, by digest.
@@ -92,7 +124,7 @@ permissions:
 jobs:
   deploy:
     name: Deploy ${{ inputs.service }} to ${{ inputs.environment }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
     environment:
       name: ${{ inputs.environment }}
       url: ${{ inputs.url }}
@@ -112,6 +144,13 @@ jobs:
       ENV_NAME: ${{ inputs.environment }}
       SOURCE_PREFIX: ${{ inputs.source_tag_prefix }}
       RELEASE: ${{ inputs.release }}
+      ROLE_NAME: ${{ inputs.role_name }}
+      ECR_REPO: ${{ inputs.ecr_repository }}
+      SOURCE_ECR_REPO: ${{ inputs.source_ecr_repository }}
+      TASK_FAMILY: ${{ inputs.task_family }}
+      CONTAINER_NAME: ${{ inputs.container_name }}
+      ECS_CLUSTER: ${{ inputs.cluster }}
+      ECS_SERVICE: ${{ inputs.ecs_service }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.source_tag_prefix == ''
@@ -132,6 +171,11 @@ jobs:
           set -euo pipefail
           [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::No account ID for $ENV_NAME: pass aws_account_id, or set the AWS_ACCOUNT_ID variable of the $ENV_NAME GitHub environment."; exit 1; }
           [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || { echo "::error::aws_region must be a region name, like us-west-2."; exit 1; }
+          case "$REGION" in
+            us-gov-*) PARTITION=aws-us-gov ;;
+            cn-*) echo "::error::China regions aren't supported: their sign-in and registry endpoints differ."; exit 1 ;;
+            *) PARTITION=aws ;;
+          esac
           if [ -n "$SOURCE_PREFIX" ]; then
             [ -z "$ARTIFACT" ] || { echo "::error::Pass artifact or source_tag_prefix, not both."; exit 1; }
             [[ "$SOURCE_ENV" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::No source environment: pass source_environment, or set the SOURCE_ENVIRONMENT variable of the $ENV_NAME GitHub environment."; exit 1; }
@@ -140,6 +184,34 @@ jobs:
           else
             [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be a sha256 digest from container-build."; exit 1; }
           fi
+          # Jumpstart's naming scheme unless the caller overrides a name.
+          name_ok() {  # input, value, pattern
+            [[ "$2" =~ $3 ]] || { echo "::error::$1 '$2' isn't a valid name."; exit 1; }
+          }
+          ROLE_NAME=${ROLE_NAME:-aws-$ENV_NAME-$SERVICE-deploy-role}
+          ECR_REPO=${ECR_REPO:-aws-$ENV_NAME-$SERVICE-ecr}
+          SOURCE_ECR_REPO=${SOURCE_ECR_REPO:-aws-$SOURCE_ENV-$SERVICE-ecr}
+          TASK_FAMILY=${TASK_FAMILY:-aws-$ENV_NAME-$SERVICE-task}
+          CONTAINER_NAME=${CONTAINER_NAME:-$SERVICE}
+          ECS_CLUSTER=${ECS_CLUSTER:-aws-$ENV_NAME-app-ecs}
+          ECS_SERVICE=${ECS_SERVICE:-aws-$ENV_NAME-$SERVICE-svc}
+          name_ok role_name "$ROLE_NAME" '^[A-Za-z0-9+=,.@_/-]{1,64}$'
+          ecr='^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$'
+          name_ok ecr_repository "$ECR_REPO" "$ecr"
+          [ -z "$SOURCE_PREFIX" ] || name_ok source_ecr_repository "$SOURCE_ECR_REPO" "$ecr"
+          ecs='^[A-Za-z0-9_-]{1,255}$'
+          name_ok task_family "$TASK_FAMILY" "$ecs"
+          name_ok container_name "$CONTAINER_NAME" "$ecs"
+          name_ok cluster "$ECS_CLUSTER" "$ecs"
+          name_ok ecs_service "$ECS_SERVICE" "$ecs"
+          {
+            echo "ECR_REPO=$ECR_REPO"
+            echo "SOURCE_ECR_REPO=$SOURCE_ECR_REPO"
+            echo "TASK_FAMILY=$TASK_FAMILY"
+            echo "CONTAINER_NAME=$CONTAINER_NAME"
+            echo "ECS_CLUSTER=$ECS_CLUSTER"
+            echo "ECS_SERVICE=$ECS_SERVICE"
+          } >> "$GITHUB_ENV"
           {
             echo "ACCOUNT=$ACCOUNT"
             echo "REGION=$REGION"
@@ -161,7 +233,7 @@ jobs:
           bash "$dir/renew.sh" "$dir/token" once
           nohup bash "$dir/renew.sh" "$dir/token" > /dev/null 2>&1 &
           {
-            echo "AWS_ROLE_ARN=arn:aws:iam::$ACCOUNT:role/aws-$ENV_NAME-$SERVICE-deploy-role"
+            echo "AWS_ROLE_ARN=arn:$PARTITION:iam::$ACCOUNT:role/$ROLE_NAME"
             echo "AWS_WEB_IDENTITY_TOKEN_FILE=$dir/token"
             echo "AWS_ROLE_SESSION_NAME=deploy-$SERVICE-$GITHUB_RUN_ID"
             echo "AWS_REGION=$REGION"
@@ -175,7 +247,7 @@ jobs:
         if: inputs.source_tag_prefix != ''
         run: |
           set -euo pipefail
-          src_repo="aws-$SOURCE_ENV-$SERVICE-ecr"
+          src_repo="$SOURCE_ECR_REPO"
           aws ecr describe-images --registry-id "$SOURCE_ACCOUNT" --repository-name "$src_repo" \
             --filter tagStatus=TAGGED --query 'imageDetails[].{d: imageDigest, t: imageTags}' --output json > "$RUNNER_TEMP/source.json"
           pick=$(jq -r --arg p "$SOURCE_PREFIX" '
@@ -203,7 +275,7 @@ jobs:
         run: |
           set -euo pipefail
           registry="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
-          repo="aws-$ENV_NAME-$SERVICE-ecr"
+          repo="$ECR_REPO"
           have=$(aws ecr describe-images --repository-name "$repo" --image-ids "imageTag=$TAG" \
             --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)
           if [ "$have" = "$DIGEST" ]; then
@@ -238,13 +310,13 @@ jobs:
           IMAGE: ${{ steps.push.outputs.image }}
         run: |
           set -euo pipefail
-          family="aws-$ENV_NAME-$SERVICE-task"
+          family="$TASK_FAMILY"
           aws ecs describe-task-definition --task-definition "$family" --query taskDefinition --output json > "$RUNNER_TEMP/current.json"
-          if ! jq -e --arg name "$SERVICE" '.containerDefinitions | any(.name == $name)' "$RUNNER_TEMP/current.json" > /dev/null; then
-            echo "::error::Task definition $family has no container named $SERVICE."
+          if ! jq -e --arg name "$CONTAINER_NAME" '.containerDefinitions | any(.name == $name)' "$RUNNER_TEMP/current.json" > /dev/null; then
+            echo "::error::Task definition $family has no container named $CONTAINER_NAME."
             exit 1
           fi
-          jq --arg name "$SERVICE" --arg image "$IMAGE" '
+          jq --arg name "$CONTAINER_NAME" --arg image "$IMAGE" '
             .containerDefinitions |= map(if .name == $name then .image = $image else . end)
             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
                   .registeredAt, .registeredBy, .deregisteredAt)' \
@@ -261,8 +333,8 @@ jobs:
           TAG: ${{ steps.push.outputs.tag }}
         run: |
           set -euo pipefail
-          cluster="aws-$ENV_NAME-app-ecs"
-          svc="aws-$ENV_NAME-$SERVICE-svc"
+          cluster="$ECS_CLUSTER"
+          svc="$ECS_SERVICE"
           aws ecs update-service --cluster "$cluster" --service "$svc" --task-definition "$ARN" --query service.serviceName --output text
           minutes=$(( TIMEOUT_MINUTES > 45 ? 45 : TIMEOUT_MINUTES ))
           deadline=$(( $(date +%s) + minutes * 60 ))

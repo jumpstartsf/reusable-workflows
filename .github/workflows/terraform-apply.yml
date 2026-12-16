@@ -80,6 +80,18 @@ on:
       gcp_service_account:
         type: string
         default: ""
+      role_name:
+        description: Management account role to sign in as. Empty uses aws-mgmt-terraform-apply-role.
+        type: string
+        default: ""
+      runner:
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS).
+        type: string
+        default: ubuntu-24.04
+      timeout_minutes:
+        description: Minutes before the apply job (GitHub's maximum). Terraform gets an interrupt first and releases its state lock is stopped.
+        type: number
+        default: 360
     # Write credentials. Store them as secrets of the GitHub environment
     # (inputs.environment) under these names; the apply job runs in that
     # environment, so they never need to pass through the caller.
@@ -92,6 +104,9 @@ on:
         required: false
       github_app_private_key:
         required: false
+      modules_ssh_key:
+        description: Read-only deploy key for Jumpstart's private modules repo (JUMPSTART_MODULES_SSH_KEY).
+        required: false
       google_idp_client_secret:
         description: The Google OAuth client secret Cloudflare Zero Trust signs in with (cloudflare stack).
         required: false
@@ -102,7 +117,8 @@ permissions:
 jobs:
   apply:
     name: Apply
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
     environment: ${{ inputs.environment }}
     # One apply at a time per repo and kind; a newer one waits instead of
     # cancelling. Releases queue apart, so a merge can't replace a release
@@ -162,6 +178,7 @@ jobs:
       - name: AWS sign-in (GitHub OIDC)
         env:
           ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_ACCOUNT_ID || vars.AWS_MGMT_ACCOUNT_ID }}
+          ROLE_NAME: ${{ inputs.role_name }}
           REGION: ${{ inputs.aws_region || vars.AWS_REGION || 'us-west-2' }}
         run: |
           set -euo pipefail
@@ -169,7 +186,15 @@ jobs:
             echo "::error::No management account ID: pass aws_account_id, or set the AWS_ACCOUNT_ID variable of the GitHub environment."
             exit 1
           fi
-          ROLE_ARN="arn:aws:iam::$ACCOUNT_ID:role/aws-mgmt-terraform-apply-role"
+          [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || { echo "::error::aws_region must be a region name, like us-west-2."; exit 1; }
+          case "$REGION" in
+            us-gov-*) PARTITION=aws-us-gov ;;
+            cn-*) echo "::error::China regions aren't supported: their sign-in and registry endpoints differ."; exit 1 ;;
+            *) PARTITION=aws ;;
+          esac
+          ROLE_NAME=${ROLE_NAME:-aws-mgmt-terraform-apply-role}
+          [[ "$ROLE_NAME" =~ ^[A-Za-z0-9+=,.@_/-]{1,64}$ ]] || { echo "::error::role_name '$ROLE_NAME' isn't a valid IAM role name."; exit 1; }
+          ROLE_ARN="arn:$PARTITION:iam::$ACCOUNT_ID:role/$ROLE_NAME"
           dir="$RUNNER_TEMP/oidc"
           mkdir -p "$dir" && chmod 700 "$dir"
           cat > "$dir/renew.sh" <<'EOS'
@@ -217,6 +242,28 @@ jobs:
               echo "__JUMPSTART_PEM__"
             } >> "$GITHUB_ENV"
           fi
+
+      # Jumpstart's modules live in a private repo. Each client has its own
+      # read-only deploy key for it; module sources use git::ssh. Without a
+      # key, sources must be public.
+      - name: Jumpstart modules key
+        env:
+          KEY: ${{ secrets.modules_ssh_key }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY" ] || { echo "No modules key passed."; exit 0; }
+          # In RUNNER_TEMP, which is gone when the job ends (also on
+          # self-hosted runners, unlike ~/.ssh).
+          dir="$RUNNER_TEMP/jumpstart-ssh"
+          install -d -m 700 "$dir"
+          (umask 077 && printf '%s\n' "$KEY" > "$dir/key")
+          ssh-keygen -y -f "$dir/key" > /dev/null 2>&1 ||
+            { echo "::error::modules_ssh_key isn't a valid unencrypted SSH private key."; exit 1; }
+          # GitHub's published host keys, so ssh never trusts on first use.
+          curl -fsSL --retry 3 https://api.github.com/meta |
+            jq -re '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts" ||
+            { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
+          echo "GIT_SSH_COMMAND=ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
 
       - name: Order the stacks
         id: order

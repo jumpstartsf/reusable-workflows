@@ -36,6 +36,20 @@ one org (or one enterprise) only. Clients each have their own org, so this
 repo is public. Nothing in it is secret: every client value and credential
 stays in the client's repo.
 
+### Settings to turn on when it goes public
+
+Rulesets and several protections need the repo to be public (or a paid plan),
+so turn these on the moment it is, before creating the first `latest` tag:
+
+- A tag ruleset on `v*` and `latest`: only release managers may create,
+  update or delete them.
+- A branch ruleset on `main`: a reviewed pull request, passing `lint` and
+  `secrets / scan`, no force pushes, no deletion.
+- Actions: require approval to run workflows for all outside contributors'
+  pull requests.
+- Security: private vulnerability reporting (see [SECURITY.md](SECURITY.md)),
+  secret scanning with push protection, Dependabot alerts.
+
 ## Releases and `latest`
 
 - Every release is an immutable tag `vX.Y.Z`. The `latest` tag then moves to
@@ -151,6 +165,21 @@ root.
 
 ## Inputs
 
+### Inputs every workflow takes
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `runner` | `ubuntu-24.04` | Runner label for the jobs (`scan_runner` for `container-build`'s scan). A self-hosted runner needs the tools of GitHub's image |
+| `timeout_minutes` | per workflow | `terraform-plan` (60, per stack), `terraform-apply` (360), `terraform-module-test` (60). `ecs-deploy`'s is the rollout wait |
+
+AWS regions in GovCloud (`us-gov-*`) work; role ARNs use the region's
+partition. China regions are refused.
+
+Secret `modules_ssh_key` (`terraform-plan`, `terraform-apply`,
+`access-approval`): the client's read-only deploy key for Jumpstart's private
+modules, when module sources are `git::ssh`. It lives in `RUNNER_TEMP` and
+ssh trusts only GitHub's published host keys.
+
 ### terraform-plan.yml
 
 | Input | Default | Notes |
@@ -167,6 +196,7 @@ root.
 | `comment_on_pr` | `true` | One comment per stack, edited in place |
 | `scan_fail_on` | `CRITICAL` | `HIGH`, `MEDIUM`, or `""` to report only |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity` |
+| `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-plan-role` |
 
 Secrets, all optional and all **read-only**: `cloudflare_api_token`,
 `github_app_id`, `github_app_installation_id`, `github_app_private_key`. The
@@ -190,6 +220,7 @@ Caller permissions: `contents: read`, `id-token: write`, `pull-requests: write`.
 | `access_removal_types` | the access types | Resource types whose delete only takes access away, so it doesn't stop the apply: Identity Center users, memberships and account assignments, Google group members and admin role assignments, GitHub org and team memberships, Cloudflare account members |
 | `terraform_version` | `1.17.2` | |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | |
+| `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-apply-role` |
 
 Secrets: the **write** credentials. Store them as secrets of the `infra`
 GitHub environment (and of `infra-prod`, just the ones prod's stacks need,
@@ -291,7 +322,13 @@ Caller permissions: `contents: read`.
 Give either the three `container-build` outputs or `source_tag_prefix`,
 never both. A non-empty `source_tag_prefix` makes it a release deploy.
 
-Outputs: `image` (by digest), `task_definition`. Every AWS name comes from
+Name overrides, all empty by default: `role_name`, `ecr_repository`,
+`source_ecr_repository`, `task_family`, `container_name`, `cluster`,
+`ecs_service`. Use them for infrastructure that predates Jumpstart; the
+deploy role must still be allowed on the resources they name. Each is
+checked against AWS's naming rules.
+
+Outputs: `image` (by digest), `task_definition`. By default every AWS name comes from
 Jumpstart's naming rules: role `aws-<env>-<service>-deploy-role`, repository
 `aws-<env>-<service>-ecr`, task family `aws-<env>-<service>-task` with a
 container named `<service>`, service `aws-<env>-<service>-svc` in cluster

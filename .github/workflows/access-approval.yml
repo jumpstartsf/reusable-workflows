@@ -36,6 +36,14 @@ on:
       terraform_version:
         type: string
         default: "1.17.2"
+      runner:
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS).
+        type: string
+        default: ubuntu-24.04
+    secrets:
+      modules_ssh_key:
+        description: Read-only deploy key for Jumpstart's private modules repo, when the config module's source is git::ssh.
+        required: false
     outputs:
       access_only:
         description: "main mode: true when the push changed only grants and people in jumpstart.yaml."
@@ -51,7 +59,7 @@ permissions:
 jobs:
   check:
     name: approval
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -303,6 +311,23 @@ jobs:
           git show "$HEAD_SHA:$CONFIG" > "$WORK/head.yaml" 2> /dev/null || echo "grants: []" > "$WORK/head.yaml"
           python3 "$WORK/access.py" splice "$WORK/base.yaml" "$WORK/head.yaml" "$WORK/check.yaml"
 
+      - name: Jumpstart modules key
+        if: steps.configs.outputs.skip != 'true'
+        env:
+          KEY: ${{ secrets.modules_ssh_key }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY" ] || { echo "No modules key passed."; exit 0; }
+          dir="$RUNNER_TEMP/jumpstart-ssh"
+          install -d -m 700 "$dir"
+          (umask 077 && printf '%s\n' "$KEY" > "$dir/key")
+          ssh-keygen -y -f "$dir/key" > /dev/null 2>&1 ||
+            { echo "::error::modules_ssh_key isn't a valid unencrypted SSH private key."; exit 1; }
+          curl -fsSL --retry 3 https://api.github.com/meta |
+            jq -re '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts" ||
+            { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
+          echo "GIT_SSH_COMMAND=ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+
       - name: Render the access policy
         if: steps.configs.outputs.skip != 'true'
         env:
@@ -311,7 +336,21 @@ jobs:
           set -euo pipefail
           source="$CONFIG_MODULE"
           if [ -z "$source" ]; then
-            source=$(grep -hoE 'source *= *"[^"]*modules/config[^"]*"' "$INFRA_DIR"/foundation/identity/main.tf | head -n1 | sed -E 's/^source *= *"(.*)"$/\1/')
+            # The policy decides who must approve, so on a pull request it
+            # comes from the base branch: a PR can't point the check at a
+            # module of its own. A PR that changes it is checked by the
+            # current rules, and the new source applies once it merges.
+            identity="$INFRA_DIR/foundation/identity/main.tf"
+            from=HEAD
+            [ "$MODE" = pr ] && from="$BASE_SHA"
+            find_source() {
+              git show "$1:$identity" 2> /dev/null | grep -hoE 'source *= *"[^"]*modules/config[^"]*"' | head -n1 | sed -E 's/^source *= *"(.*)"$/\1/' || true
+            }
+            source=$(find_source "$from")
+            if [ "$MODE" = pr ] && [ "$(find_source "$HEAD_SHA")" != "$source" ]; then
+              echo "::warning::This PR changes the config module's source. Its grants are checked with the base branch's ($source)."
+              echo "⚠️ This PR changes the config module's source. Its grants are checked with the base branch's: \`$source\`." >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
           [ -n "$source" ] || { echo "::error::Can't find the config module's source in $INFRA_DIR/foundation/identity/main.tf; pass config_module."; exit 1; }
           root="$WORK/root"
@@ -324,7 +363,11 @@ jobs:
           }
           output "access" { value = module.config.access }
           EOF
-          terraform -chdir="$root" init -no-color > /dev/null
+          if ! terraform -chdir="$root" init -no-color > "$WORK/init.log" 2>&1; then
+            cat "$WORK/init.log"
+            echo "::error::Couldn't download the config module ($source). For a private source, pass modules_ssh_key."
+            exit 1
+          fi
           render() {
             terraform -chdir="$root" plan -no-color -lock=false -out="$WORK/$2.tfplan" -var "config_file=$1" > "$WORK/$2.log" 2>&1 || return 1
             terraform -chdir="$root" show -json "$WORK/$2.tfplan" | jq '.planned_values.outputs.access.value' > "$WORK/$2.json"

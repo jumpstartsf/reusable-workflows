@@ -23,6 +23,14 @@ on:
         description: Fail the scan at this severity or above (CRITICAL, HIGH or MEDIUM). Empty reports without failing.
         type: string
         default: CRITICAL
+      runner:
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS).
+        type: string
+        default: ubuntu-24.04
+      timeout_minutes:
+        description: Minutes before the test job is stopped.
+        type: number
+        default: 60
 
 permissions:
   contents: read
@@ -34,7 +42,8 @@ env:
 jobs:
   test:
     name: Format, validate, test
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
@@ -113,7 +122,8 @@ jobs:
 
   scan:
     name: Scan modules and secrets
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:

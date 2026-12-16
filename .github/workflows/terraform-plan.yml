@@ -69,6 +69,18 @@ on:
         description: Google service account the identity stack impersonates.
         type: string
         default: ""
+      role_name:
+        description: Management account role to sign in as. Empty uses aws-mgmt-terraform-plan-role.
+        type: string
+        default: ""
+      runner:
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS).
+        type: string
+        default: ubuntu-24.04
+      timeout_minutes:
+        description: Minutes before each stack's plan job is stopped.
+        type: number
+        default: 60
     # Read-only credentials for the github and cloudflare stacks. Pull
     # request plans must never hold write access.
     secrets:
@@ -79,6 +91,9 @@ on:
       github_app_installation_id:
         required: false
       github_app_private_key:
+        required: false
+      modules_ssh_key:
+        description: Read-only deploy key for Jumpstart's private modules repo (JUMPSTART_MODULES_SSH_KEY).
         required: false
 
 permissions:
@@ -92,7 +107,8 @@ env:
 jobs:
   stacks:
     name: Find stacks
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
     # Pull requests from forks get no OIDC token and must never reach these roles.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     outputs:
@@ -139,7 +155,8 @@ jobs:
 
   scan:
     name: Scan Terraform and secrets
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # No cloud credentials and no secrets: a compromised scanner gets nothing.
     permissions:
@@ -212,7 +229,8 @@ jobs:
     name: Plan ${{ matrix.stack }}
     needs: stacks
     if: needs.stacks.outputs.list != '[]'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read
       id-token: write
@@ -258,6 +276,7 @@ jobs:
       - name: AWS sign-in (GitHub OIDC)
         env:
           ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
+          ROLE_NAME: ${{ inputs.role_name }}
           REGION: ${{ inputs.aws_region || vars.AWS_REGION || 'us-west-2' }}
         run: |
           set -euo pipefail
@@ -265,7 +284,15 @@ jobs:
             echo "::error::No management account ID: pass aws_account_id, or set the repository's AWS_MGMT_ACCOUNT_ID variable."
             exit 1
           fi
-          ROLE_ARN="arn:aws:iam::$ACCOUNT_ID:role/aws-mgmt-terraform-plan-role"
+          [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || { echo "::error::aws_region must be a region name, like us-west-2."; exit 1; }
+          case "$REGION" in
+            us-gov-*) PARTITION=aws-us-gov ;;
+            cn-*) echo "::error::China regions aren't supported: their sign-in and registry endpoints differ."; exit 1 ;;
+            *) PARTITION=aws ;;
+          esac
+          ROLE_NAME=${ROLE_NAME:-aws-mgmt-terraform-plan-role}
+          [[ "$ROLE_NAME" =~ ^[A-Za-z0-9+=,.@_/-]{1,64}$ ]] || { echo "::error::role_name '$ROLE_NAME' isn't a valid IAM role name."; exit 1; }
+          ROLE_ARN="arn:$PARTITION:iam::$ACCOUNT_ID:role/$ROLE_NAME"
           dir="$RUNNER_TEMP/oidc"
           mkdir -p "$dir" && chmod 700 "$dir"
           cat > "$dir/renew.sh" <<'EOS'
@@ -314,6 +341,28 @@ jobs:
               echo "__JUMPSTART_PEM__"
             } >> "$GITHUB_ENV"
           fi
+
+      # Jumpstart's modules live in a private repo. Each client has its own
+      # read-only deploy key for it; module sources use git::ssh. Without a
+      # key, sources must be public.
+      - name: Jumpstart modules key
+        env:
+          KEY: ${{ secrets.modules_ssh_key }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY" ] || { echo "No modules key passed."; exit 0; }
+          # In RUNNER_TEMP, which is gone when the job ends (also on
+          # self-hosted runners, unlike ~/.ssh).
+          dir="$RUNNER_TEMP/jumpstart-ssh"
+          install -d -m 700 "$dir"
+          (umask 077 && printf '%s\n' "$KEY" > "$dir/key")
+          ssh-keygen -y -f "$dir/key" > /dev/null 2>&1 ||
+            { echo "::error::modules_ssh_key isn't a valid unencrypted SSH private key."; exit 1; }
+          # GitHub's published host keys, so ssh never trusts on first use.
+          curl -fsSL --retry 3 https://api.github.com/meta |
+            jq -re '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts" ||
+            { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
+          echo "GIT_SSH_COMMAND=ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
 
       - name: Format
         run: terraform -chdir="$STACK_DIR" fmt -check -diff
@@ -392,8 +441,10 @@ jobs:
         run: |
           set -euo pipefail
           marker="<!-- jumpstart-plan:$STACK -->"
-          ids=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
-            --jq ".[] | select(.body | startswith(\"$marker\")) | .id")
+          # Only this workflow's own comments: anyone can post a comment that
+          # starts with the marker, and the stack name stays out of the jq program.
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
+            jq -r --arg m "$marker" '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m))) | .id')
           id=${ids%%$'\n'*}
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
