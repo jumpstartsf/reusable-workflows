@@ -28,7 +28,7 @@ on:
         type: string
         default: ""
       runner:
-        description: Runner label. arm64 builds natively for Graviton.
+        description: Runner label. arm64 builds natively for Graviton. The JUMPSTART_RUNNERS build class overrides it (README, "Runner classes").
         type: string
         default: ubuntu-24.04-arm
       platform:
@@ -47,7 +47,7 @@ on:
         type: number
         default: 14
       scan_runner:
-        description: Runner label for the scan job (x64 Linux with Docker).
+        description: Runner label for the scan job (x64 Linux with Docker). The JUMPSTART_RUNNERS docker class overrides it.
         type: string
         default: ubuntu-24.04
     outputs:
@@ -71,7 +71,7 @@ env:
 jobs:
   build:
     name: Build ${{ inputs.service }}
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').build || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 45
     outputs:
       artifact: ${{ steps.names.outputs.artifact }}
@@ -141,7 +141,7 @@ jobs:
     needs: build
     if: inputs.test_command != ''
     # Same architecture as the image, so it runs natively.
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').build || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -173,7 +173,7 @@ jobs:
   scan:
     name: Scan ${{ inputs.service }}
     needs: build
-    runs-on: ${{ inputs.scan_runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').docker || inputs.scan_runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
