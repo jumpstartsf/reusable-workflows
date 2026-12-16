@@ -1,0 +1,425 @@
+# reusable-workflows
+
+Reusable GitHub Actions workflows for Jumpstart clients. Jumpstart owns the
+steps here; a client repo holds only short caller files that pass its own
+values (service names, URLs). Account IDs and the region come from GitHub
+environment and repository variables, which Jumpstart's github stack sets. Callers use `@latest`, so when
+Jumpstart ships a fix, a security fix included, every client runs it on their
+next run with nothing to change on their side.
+
+| Workflow | What it does | Called from (client repo) |
+| --- | --- | --- |
+| [`terraform-plan.yml`](.github/workflows/terraform-plan.yml) | Scans the Terraform and the repo for secrets, and plans every `infra/` stack, one job per stack, with one PR comment per stack kept up to date. With `fail_on_changes`, reports drift. On a release PR, plans what the release will apply to prod | `infra-plan.yml`, `infra-nightly.yml`, `release.yml` |
+| [`terraform-apply.yml`](.github/workflows/terraform-apply.yml) | After a merge to `main`, plans and applies each stack except prod's in dependency order; on a release tag, prod's stacks. Stops on any destroy or replace unless a person allows it | `infra-apply.yml`, `infra-nightly.yml` |
+| [`container-build.yml`](.github/workflows/container-build.yml) | Builds a service image once, then tests and scans that exact image. Outputs its digest | `deploy-<service>.yml` |
+| [`ecs-deploy.yml`](.github/workflows/ecs-deploy.yml) | Pushes the built image into one environment's ECR with its digest unchanged, or for a release copies the image the source environment ran, then deploys it by digest and waits (fails on rollback) | `deploy-<service>.yml`, once per environment |
+| [`release-resolve.yml`](.github/workflows/release-resolve.yml) | For a release tag, finds the run on `main` that built, tested and deployed the service (or applied the infra) at that commit, so the release deploys that image, and refuses if it failed | `deploy-<service>.yml` and `infra-apply.yml`, on release tags |
+| [`release-tag.yml`](.github/workflows/release-tag.yml) | On a PR to `release.yaml`, checks the release can go. After the reviewed PR merges, checks every service and the infra apply passed on `main` at that commit, then tags it with the release app and publishes a GitHub release | `release.yml` |
+| [`terraform-module-test.yml`](.github/workflows/terraform-module-test.yml) | `fmt`, `validate`, `terraform test` and a Trivy scan across a repo of modules. No cloud credentials | Jumpstart's own `ci.yml` |
+| [`access-approval.yml`](.github/workflows/access-approval.yml) | The `access / approval` check: each new grant in `jumpstart.yaml` needs approvals from the teams its `access_policy` rule names. Before apply, checks every active grant on `main` again and says whether the push changed only access | `infra-access.yml`, `infra-apply.yml`, `infra-nightly.yml` |
+| [`access-cleanup.yml`](.github/workflows/access-cleanup.yml) | Opens a PR that deletes lapsed grant lines | `infra-access-cleanup.yml` |
+| [`secret-scan.yml`](.github/workflows/secret-scan.yml) | Scans every commit in a pull request (or a push to `main`) for secrets with gitleaks, using the base branch's rules. The required check `secrets / scan` | `secrets.yml` |
+
+The [`skills/`](skills/) folder holds agent skills that client workflows load
+at run time, at the same tag: `jumpstart-access-request`, which the client's
+`access-request.yml` uses to turn a portal request into a grants PR.
+
+The caller templates are in the Jumpstart repo under
+`starter/.github/workflows/`. Copy them into the client's repo with
+`starter/infra/`.
+
+## This repo must be public
+
+GitHub lets a workflow in another org call a reusable workflow only when the
+reusable workflow's repo is public. Sharing from a private repo works within
+one org (or one enterprise) only. Clients each have their own org, so this
+repo is public. Nothing in it is secret: every client value and credential
+stays in the client's repo.
+
+## Releases and `latest`
+
+- Every release is an immutable tag `vX.Y.Z`. The `latest` tag then moves to
+  it. Callers use `@latest`; nothing reaches clients until `latest` moves.
+- `latest` never breaks a caller. Inputs are only added, with defaults; no
+  input or output is removed or renamed; no job asks callers for a new
+  permission. A change that can't meet that ships as a new workflow file
+  (for example `terraform-plan-v2.yml`) and clients move to it by PR.
+- A bad release is rolled back by moving `latest` back to the previous tag.
+- Releasing:
+
+  ```
+  git tag -s vX.Y.Z <commit> && git push origin vX.Y.Z
+  git tag -f latest vX.Y.Z^{} && git push -f origin latest
+  ```
+
+- Protect the tags with a ruleset: only release managers may create, move or
+  delete `v*` and `latest`, and `main` needs a reviewed PR. Whoever can move
+  `latest` decides what runs with every client's AWS roles.
+- A client that wants to review every change can pin a release tag or a
+  commit SHA instead; they then take updates by PR.
+
+## How CI signs in
+
+No stored cloud keys anywhere. Each job that needs AWS gets a GitHub OIDC
+token, writes it to a file, and renews it in the background every two
+minutes (GitHub's tokens last minutes). Everything reads that file:
+
+- `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` point the AWS CLI,
+  Terraform's S3 backend and the default provider at the management account
+  (`aws-mgmt-terraform-plan-role` or `-apply-role`).
+- Each member account has its own pair, `aws-<scope>-terraform-plan-role`
+  and `-apply-role`, put there by a StackSet from `aws-org`. A stack's
+  provider for that account signs in directly with the same token file
+  (`TF_VAR_ci_role`, `TF_VAR_oidc_token_file`), never through another
+  account. See `starter/infra/foundation/logs/main.tf` in Jumpstart.
+- Service deploys sign in as `aws-<env>-<service>-deploy-role` in that
+  environment's account.
+
+Sessions renew from the file, so a long apply never outlives its
+credentials. Plan roles trust the repo's pull requests and `main`. Apply
+roles trust only the `infra` environment, except in an environment that
+deploys from release tags: prod's account's apply role trusts only
+`infra-prod`, and the management account's trusts both, because it holds
+every stack's state. Deploy roles trust only their own environment.
+
+No workflow needs an account ID passed in. When `aws_account_id` or
+`aws_region` is empty, a workflow reads the variables of the GitHub
+environment its job runs in (`AWS_ACCOUNT_ID`, `AWS_REGION`, and for a
+release environment `SOURCE_ENVIRONMENT` and `SOURCE_AWS_ACCOUNT_ID`), or for
+jobs outside any environment the repository's `AWS_MGMT_ACCOUNT_ID` and
+`AWS_REGION`. Jumpstart's github stack sets all of them from the aws-org
+stack's state. An input still wins when set, which is how GitHub Free, with
+no environments on private repos, passes deploy accounts.
+
+## Build once, deploy that build
+
+```
+pull request:   container-build (if the service changed) ─> "<service> ready" (required check)
+push to main:   container-build: build ─┬─ test ─┐
+                                        └─ scan ─┴─> ecs-deploy dev
+release tag:    release-resolve (the main run at that commit) ─> ecs-deploy prod (copies dev's image by digest)
+                release-resolve (infra-apply's main run)     ─> terraform-apply prod's stacks (infra-prod)
+```
+
+`main` is the working staging line: it deploys to the environments that
+deploy from `main` and must stay deployable. Prod deploys and applies only
+release tags (`vX.Y.Z`), which `release-tag` creates after a reviewed PR. Jumpstart's
+`docs/releases.md` has the whole model.
+
+- **Build once.** The image is built a single time into an OCI archive and
+  kept as a workflow artifact. Its digest is the build's identity.
+- **Test and scan that build.** The test job loads the archive and runs the
+  caller's `test_command` against it; the scan job runs Trivy on it. Neither
+  holds credentials.
+- **Deploy that build.** Each `ecs-deploy` pushes the same archive into its
+  environment's ECR with `skopeo --preserve-digests`, checks ECR holds
+  exactly that digest, and registers the task definition by digest
+  (`repo@sha256:...`).
+- **Release that build.** A release never builds. `release-resolve` finds
+  the run on `main` that built the service at the tagged commit (or the
+  newest commit before it that touched the service) and refuses unless it
+  succeeded. `ecs-deploy` then copies that run's image from the source
+  environment's ECR into its own, digest unchanged. Prod runs the bytes dev
+  ran.
+- **Caches.** Docker layers go to GitHub's cache per service (`mode=max`,
+  so dependency layers survive code changes). Terraform providers are cached
+  by lock file, and Trivy's database by day.
+
+Each environment keeps its own ECR repository, so prod never runs from
+another account's registry; its deploy role may only pull from the source
+environment's repository to copy a release. Tags are `<commit>-<run>-<attempt>` because ECR tags are
+immutable and a rebuild produces a new digest.
+
+## Scanning
+
+Trivy runs from its container image pinned by digest
+(`aquasec/trivy:0.76.2@sha256:...`), never from `trivy-action` or a moving
+tag: in March 2026 attackers force-pushed nearly every `trivy-action` and
+`setup-trivy` tag and published a poisoned binary. Every scan job also runs
+without cloud credentials or secrets, so even a compromised scanner gets
+nothing. Bump the digest deliberately, a few weeks after a release.
+
+| Where | What | Fails on (default) |
+| --- | --- | --- |
+| `terraform-plan` | The client's Terraform (Jumpstart's downloaded modules excluded) and secrets in `infra/` and `.github/` | `CRITICAL` (`scan_fail_on`) |
+| `terraform-module-test` | Every module, and secrets anywhere in the repo | `CRITICAL` |
+| `container-build` | Fixable vulnerabilities and secrets in the image; Dockerfile advice (reported only); a CycloneDX SBOM kept as an artifact | `CRITICAL` |
+
+Findings go to the job summary. Accept one with `#trivy:ignore:<check>` above
+the resource and a comment saying why, or a `.trivyignore.yaml` at the repo
+root.
+
+## Inputs
+
+### terraform-plan.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `aws_account_id` | `""` | Management account: holds the state bucket and `aws-mgmt-terraform-plan-role`. Empty reads the repository's `AWS_MGMT_ACCOUNT_ID` variable |
+| `aws_region` | `""` | `client.regions.primary`. Empty reads the repository's `AWS_REGION`, else `us-west-2` |
+| `infra_dir` | `infra` | |
+| `stacks` | `""` | Space-separated stack folders. Empty plans every folder with a `backend.hcl` |
+| `skip_envs` | `""` | Leave out these environments' stacks. A stack belongs to an environment when one of its path segments is the environment's name (`envs/prod`, `services/api/prod`) |
+| `only_envs` | `""` | Plan only these environments' stacks; foundation stacks are left out. The release PR and nightly drift of prod use it |
+| `ref` | `""` | Commit, branch or tag to plan. Empty plans the commit the run is on. Nightly drift passes the latest release tag for prod |
+| `terraform_version` | `1.17.2` | |
+| `fail_on_changes` | `false` | Nightly drift check |
+| `comment_on_pr` | `true` | One comment per stack, edited in place |
+| `scan_fail_on` | `CRITICAL` | `HIGH`, `MEDIUM`, or `""` to report only |
+| `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity` |
+
+Secrets, all optional and all **read-only**: `cloudflare_api_token`,
+`github_app_id`, `github_app_installation_id`, `github_app_private_key`. The
+caller passes them from repository secrets named `*_READONLY`.
+
+Caller permissions: `contents: read`, `id-token: write`, `pull-requests: write`.
+
+### terraform-apply.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `aws_account_id` | `""` | Management account: `aws-mgmt-terraform-apply-role`. Empty reads the environment's `AWS_ACCOUNT_ID`, else the repository's `AWS_MGMT_ACCOUNT_ID` |
+| `aws_region` | `""` | Empty reads the environment's (or repository's) `AWS_REGION`, else `us-west-2` |
+| `environment` | `infra` | GitHub environment the job runs in: `infra` from `main`, `infra-<env>` for a release. The apply roles trust only these. `""` on GitHub Free |
+| `skip_envs` | `""` | From `main`: leave out the stacks of environments that deploy from release tags (`prod`) |
+| `only_envs` | `""` | For a release: apply only these environments' stacks. The run must be on a release tag. Foundation stacks are left out |
+| `infra_dir` | `infra` | |
+| `stacks` | `""` | Empty applies every stack |
+| `skip_stacks` | `foundation/bootstrap` | Bootstrap changes the CI roles themselves, so an admin applies it locally |
+| `allow_destroy` | `false` | Set only from a manual run, after reading the plan |
+| `access_removal_types` | the access types | Resource types whose delete only takes access away, so it doesn't stop the apply: Identity Center users, memberships and account assignments, Google group members and admin role assignments, GitHub org and team memberships, Cloudflare account members |
+| `terraform_version` | `1.17.2` | |
+| `gcp_workload_identity_provider`, `gcp_service_account` | `""` | |
+
+Secrets: the **write** credentials. Store them as secrets of the `infra`
+GitHub environment (and of `infra-prod`, just the ones prod's stacks need,
+usually `CLOUDFLARE_API_TOKEN`), named `CLOUDFLARE_API_TOKEN`, `GITHUB_APP_ID`,
+`GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY` and
+`GOOGLE_IDP_CLIENT_SECRET` (the OAuth client Cloudflare Zero Trust signs in
+with; only the apply that creates the sign-in needs it). The caller passes
+nothing: a reusable job that declares an `environment` reads that
+environment's secrets directly, and a caller can't pass environment secrets
+anyway. Only `main` can deploy to `infra`, and only release tags to
+`infra-prod`, so a pull request never sees them.
+
+Apply order: bootstrap, identity, aws-org, aws-sso, logs, backup,
+aws-network, unprotected envs, protected envs, prod, services, github,
+cloudflare. One apply runs at a time per repo and kind (`main`, or a
+release); a second waits, so a merge never replaces a release waiting to
+apply.
+
+Caller permissions: `contents: read`, `id-token: write`.
+
+### release-resolve.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `tag` | `""` | Empty uses the tag the workflow runs on |
+| `workflow` | `""` | The deploy workflow whose runs built the image. Empty uses the calling workflow |
+
+Outputs: `release`, `commit` (tagged), `build_commit` (the commit whose run
+built the image), `run_id`, `tag_prefix` (pass it to `ecs-deploy`). It
+refuses when the tag isn't on `main`, the run failed, was cancelled or is
+still running, or the workflow never ran on `main` before that commit. A
+release tag goes to every deploy workflow, and path filters don't apply to
+tags, so a service the release didn't touch gets the image it already runs.
+`infra-apply.yml` calls it too, before applying prod's stacks, so prod gets
+only infra that applied cleanly to dev. A hand run of chosen stacks names
+itself `... (partial)` and isn't counted: it doesn't show the whole commit
+applied.
+
+Caller permissions: `contents: read`, `actions: read`.
+
+### release-tag.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `release_file` | `release.yaml` | `version: vX.Y.Z` and, optionally, `commit:` (a commit of `main`; default the merge commit) |
+| `app_client_id` | required | Client ID of the release GitHub App |
+| `environment` | `release` | GitHub environment holding `RELEASE_APP_PRIVATE_KEY`; deploys from `main` only |
+| `wait_minutes` | `30` | How long to wait for deploy and infra apply runs still going on `main` |
+
+The app's key is read from the `environment`'s secret
+`RELEASE_APP_PRIVATE_KEY`, never a repository secret, because pull requests
+can read repository secrets. The app needs Contents write on the code repo
+only, and Jumpstart's tag ruleset lets only it create release tags. It
+refuses a version that isn't semver, already exists or isn't higher than
+every release tag, a commit not on `main`, and any workflow that calls
+`release-resolve.yml` (each service's deploy, and the infra apply) whose run
+at that commit didn't succeed. A tag the app creates starts workflows; one
+created with `GITHUB_TOKEN` wouldn't.
+
+On a pull request it runs the same checks without the environment, the app
+or a tag, so the approvers see whether the release can go before they
+approve. The caller then plans prod's stacks at `plan_ref` with
+`terraform-plan` (`only_envs: prod`) and comments the plan on the PR.
+
+Outputs: `release` (empty when the file asks for none), `commit`, and
+`plan_ref` (on a PR: the commit the file names, or empty for the PR's merge
+commit). Caller permissions: `contents: read`, `actions: read`.
+
+### container-build.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `service` | required | Name under `services` in `jumpstart.yaml` |
+| `context`, `dockerfile` | `.`, `Dockerfile` | |
+| `build_args` | `""` | `KEY=value` per line. Never secrets: build args end up in the image history |
+| `runner`, `platform` | `ubuntu-24.04-arm`, `linux/arm64` | Native Graviton build |
+| `test_command` | `""` | Runs against the built image; `$IMAGE` is its local name. Empty skips the test job |
+| `scan_fail_on` | `CRITICAL` | |
+| `retention_days` | `14` | How long the image archive stays, for re-running a deploy |
+
+Outputs: `artifact`, `digest`, `tag`, passed straight to `ecs-deploy`.
+Caller permissions: `contents: read`.
+
+### ecs-deploy.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `service` | required | |
+| `environment` | required | Jumpstart env, and the GitHub environment of the same name |
+| `aws_account_id` | `""` | That env's workload account. Empty reads the GitHub environment's `AWS_ACCOUNT_ID` |
+| `aws_region` | `""` | Empty reads the environment's `AWS_REGION`, else `us-west-2` |
+| `artifact`, `digest`, `tag` | `""` | From `container-build`'s outputs. For environments that deploy from `main` |
+| `source_environment`, `source_account_id` | `""` | For a release environment: the environment its images come from (`releases.source_env`, dev by default) and that env's workload account. Empty reads the environment's `SOURCE_ENVIRONMENT` and `SOURCE_AWS_ACCOUNT_ID` |
+| `source_tag_prefix` | `""` | `release-resolve`'s `tag_prefix`. The highest attempt with this prefix is the image the source environment ran |
+| `release` | `""` | The release tag, shown in the job summary |
+| `timeout_minutes` | `30` | Rollout wait, blue-green bake included. Capped at 45 |
+| `url` | `""` | Shown on the GitHub deployment |
+
+Give either the three `container-build` outputs or `source_tag_prefix`,
+never both. A non-empty `source_tag_prefix` makes it a release deploy.
+
+Outputs: `image` (by digest), `task_definition`. Every AWS name comes from
+Jumpstart's naming rules: role `aws-<env>-<service>-deploy-role`, repository
+`aws-<env>-<service>-ecr`, task family `aws-<env>-<service>-task` with a
+container named `<service>`, service `aws-<env>-<service>-svc` in cluster
+`aws-<env>-app-ecs`.
+
+Caller permissions: `contents: read`, `id-token: write`.
+
+### terraform-module-test.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `terraform_version` | `1.17.2` | |
+| `exclude` | `starter` | Folders to skip in tests and scans |
+| `check_command` | `""` | Extra check, for example a docs generator then `git diff --exit-code` |
+| `scan_fail_on` | `CRITICAL` | |
+
+### access-approval.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `mode` | `pr` | `pr` checks the PR's new and changed grants against its reviews. `main` checks every active grant on `main` before apply |
+| `infra_dir` | `infra` | |
+| `config_module` | `""` | Source of Jumpstart's `modules/config`. Empty reads it from the identity stack, so it follows the client's pinned tag |
+| `terraform_version` | `1.17.2` | |
+
+Outputs (`main` mode): `access_only` (`true` when the push changed only
+`people` and `grants` in `jumpstart.yaml`) and `access_stacks` (the stacks
+that hold access). The job is named `approval`, so in a caller job named
+`access` the check is `access / approval`. No secrets, no cloud access: the
+config module is planned in a scratch root with no providers.
+
+Caller permissions: `contents: read`, `pull-requests: read`.
+
+### access-cleanup.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `app_client_id` | required | Client ID of the GitHub App that opens the PR |
+
+Secret: `app_private_key`, that app's key. The app needs Contents and Pull
+requests write on the client's code repo only. GitHub runs no workflows on a
+PR opened with `GITHUB_TOKEN`, so the cleanup PR uses the app.
+
+Caller permissions: `contents: read`.
+
+### secret-scan.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `config_path` | `.gitleaks.toml` | gitleaks rules, read from the base branch. Missing means gitleaks' built-in rules |
+
+Scans the commits the event brings: a pull request's (`base..head`), a
+push's (`before..after`), or, run by hand, the whole history. Every commit,
+not just the final diff, so a secret added and then deleted still fails.
+The rules and `.gitleaksignore` come from the base branch, and the
+checkout's own `.gitleaksignore` is removed first (gitleaks would load it
+otherwise), so a pull request can't loosen its own scan; the summary says
+when one changes them. Lines marked `gitleaks:allow` pass but are listed
+for the reviewers. Findings show rule, file, line and commit, never the
+value. gitleaks is the release binary pinned by checksum, because the
+official action needs a paid license for organizations. The caller has no
+path filter: a required check must report on every pull request.
+
+Caller permissions: `contents: read`.
+
+## Calling a workflow
+
+```yaml
+# .github/workflows/infra-plan.yml in the client's repo
+on:
+  pull_request:
+    paths: [infra/**, .github/workflows/infra-*.yml]
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+jobs:
+  plan:
+    uses: JUMPSTART_OWNER/reusable-workflows/.github/workflows/terraform-plan.yml@latest
+    # No account ID: it comes from the repository's AWS_MGMT_ACCOUNT_ID variable.
+    secrets:
+      cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN_READONLY }}
+```
+
+`secrets: inherit` doesn't cross orgs, so callers name each secret.
+
+## Security
+
+- **No stored cloud keys.** AWS and Google use GitHub OIDC, one role per
+  account, each trusting one kind of subject (see "How CI signs in").
+- **Read and write are separate.** Pull requests get read-only Cloudflare and
+  GitHub App credentials. Write credentials live only in the `infra` and
+  `infra-prod` environments. One exception: Google's delegation scopes are fixed in the
+  identity stack, so the plan uses the same Google service account as apply.
+- **Scanners and builds hold nothing.** Scan, build and test jobs have no
+  cloud credentials and no secrets.
+- **Secrets are scanned twice.** A pre-commit hook (gitleaks) in each repo,
+  and `secrets / scan` on every pull request, with rules the pull request
+  can't change.
+- **Every action is pinned to a full commit SHA**, with its version in a
+  comment, and Dependabot proposes updates. Tags can be moved; SHAs can't.
+- **Fork pull requests are skipped.** They get no OIDC token and must never
+  reach these roles.
+- **No inputs inside scripts.** Every `run:` step reads inputs through `env:`,
+  never `${{ inputs.x }}` in the script, so a crafted value can't inject
+  shell.
+- **No leftover credentials.** Checkout runs with `persist-credentials:
+  false`; the GitHub App key and the OIDC token live in `$RUNNER_TEMP`, which
+  is gone when the job ends. The JSON plan, which holds sensitive values in
+  clear, is read and deleted, never uploaded.
+- **Destroys need a person.** Apply stops on any delete or replace and lists
+  them in the job summary. Re-run the caller by hand with `allow_destroy`.
+  The one exception is removing access (`access_removal_types`), which the
+  summary lists separately, so lapsed grants and leavers go without a
+  person.
+- **Prod needs a release.** Prod deploys and applies only from a release
+  tag, which only the release app creates, after a reviewed PR and after
+  every service and the infra apply passed on `main` at that commit. Prod's
+  account trusts nothing from `main`. Tags can't be moved or deleted.
+- **Access needs its approvers.** No grant reaches an apply unless the PR
+  that added it was approved by the teams the client's `access_policy`
+  names, checked on the PR and again from `main` before every apply.
+
+## Developing
+
+- Read [AGENTS.md](AGENTS.md) first.
+- `actionlint` (which runs `shellcheck` on every script) must pass:
+  `pip install actionlint-py shellcheck-py && actionlint`. The `lint`
+  workflow runs it on every PR.
+- Releases are recorded in [CHANGELOG.md](CHANGELOG.md).

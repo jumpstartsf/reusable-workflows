@@ -1,0 +1,173 @@
+# Reusable: once a week, a PR that deletes grant lines whose expiry day has
+# passed. Expired grants already give nothing (the first apply after the day
+# removes the access); this keeps infra/jumpstart.yaml short. A PR that only
+# removes grants needs no access approval, just the usual review.
+#
+# The PR is opened with a GitHub App's token, because GitHub doesn't run
+# workflows on PRs opened with GITHUB_TOKEN, and the plan and approval checks
+# must run on it. The same app that opens access request PRs will do: it needs
+# Contents and Pull requests write on the infra repo only.
+name: access-cleanup
+
+on:
+  workflow_call:
+    inputs:
+      infra_dir:
+        type: string
+        default: infra
+      app_client_id:
+        description: Client ID of the GitHub App that opens the PR.
+        type: string
+        required: true
+    secrets:
+      app_private_key:
+        description: That app's private key.
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    name: cleanup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+      WORK: ${{ github.workspace }}/../access-cleanup
+      REPO: ${{ github.repository }}
+      BASE_SHA: ${{ github.sha }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Cleanup runs from main only."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Find expired grants
+        id: find
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          cat > "$WORK/cleanup.py" <<'PY'
+          """Opens a PR that deletes grant lines whose expiry day has passed (UTC).
+          Expired grants give nothing already; this only keeps the file short.
+            find CONFIG OUT   write CONFIG without lapsed grants to OUT, list them in OUT.removed
+            pr CONFIG OUT     open the PR (env REPO, GH_TOKEN, BASE_SHA)"""
+          import base64, json, os, re, sys, urllib.error, urllib.request
+          from datetime import datetime, timezone
+
+          TOP = re.compile(r"^[A-Za-z_][\w-]*\s*:")
+          EXPIRES = re.compile(r"""\bexpires\s*:\s*["']?(\d{4}-\d{2}-\d{2})["']?""")
+          BRANCH = "jumpstart/access-cleanup"
+
+
+          def find(config, out):
+              lines = open(config, encoding="utf-8").read().splitlines()
+              start = next((i for i, l in enumerate(lines) if re.match(r"^grants\s*:", l)), None)
+              removed, keep = [], lines
+              if start is not None:
+                  end = next((i for i in range(start + 1, len(lines)) if TOP.match(lines[i])), len(lines))
+                  today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                  drop = set()
+                  for i in range(start + 1, end):
+                      m = EXPIRES.search(lines[i])
+                      if lines[i].lstrip().startswith("- {") and m and m.group(1) < today:
+                          drop.add(i)
+                          removed.append(lines[i].strip())
+                  keep = [l for i, l in enumerate(lines) if i not in drop]
+                  left = [l for l in keep[start + 1: end - len(drop)] if l.lstrip().startswith("-")]
+                  if drop and not left:
+                      keep[start] = "grants: []"
+              with open(out, "w", encoding="utf-8") as f:
+                  f.write("\n".join(keep) + "\n")
+              with open(out + ".removed", "w", encoding="utf-8") as f:
+                  f.write("\n".join(removed) + ("\n" if removed else ""))
+              print(len(removed))
+
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+
+
+          def call(method, path, body=None):
+              req = urllib.request.Request(
+                  f"{API}/{path}",
+                  method=method,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+
+          def pr(config, out):
+              repo, base_sha = os.environ["REPO"], os.environ["BASE_SHA"]
+              owner = repo.split("/")[0]
+              open_prs = call("GET", f"repos/{repo}/pulls?state=open&head={owner}:{BRANCH}")
+              if open_prs:
+                  print(f"A cleanup PR is already open: #{open_prs[0]['number']}")
+                  return
+              try:
+                  call("POST", f"repos/{repo}/git/refs", {"ref": f"refs/heads/{BRANCH}", "sha": base_sha})
+              except urllib.error.HTTPError as e:
+                  if e.code != 422:
+                      raise
+                  call("PATCH", f"repos/{repo}/git/refs/heads/{BRANCH}", {"sha": base_sha, "force": True})
+              current = call("GET", f"repos/{repo}/contents/{config}?ref={BRANCH}")
+              removed = open(out + ".removed", encoding="utf-8").read().splitlines()
+              call("PUT", f"repos/{repo}/contents/{config}", {
+                  "message": f"Remove {len(removed)} expired grant{'s' if len(removed) != 1 else ''}",
+                  "content": base64.b64encode(open(out, "rb").read()).decode(),
+                  "sha": current["sha"],
+                  "branch": BRANCH,
+              })
+              body = "\n".join([
+                  "These grants have expired, so they already give no access. This PR deletes their lines.",
+                  "",
+                  "```yaml",
+                  *removed,
+                  "```",
+                  "",
+                  "Opened by the weekly access cleanup (reusable-workflows access-cleanup).",
+              ])
+              created = call("POST", f"repos/{repo}/pulls", {
+                  "title": "Remove expired grants",
+                  "head": BRANCH,
+                  "base": "main",
+                  "body": body,
+              })
+              print(f"Opened #{created['number']}")
+
+
+          if __name__ == "__main__":
+              {"find": find, "pr": pr}[sys.argv[1]](*sys.argv[2:4])
+          PY
+          count=$(python3 "$WORK/cleanup.py" find "$CONFIG" "$WORK/jumpstart.yaml")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "Expired grant lines: $count" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: App token
+        id: app
+        if: steps.find.outputs.count != '0'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.app_private_key }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open the PR
+        if: steps.find.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 "$WORK/cleanup.py" pr "$CONFIG" "$WORK/jumpstart.yaml" | tee -a "$GITHUB_STEP_SUMMARY"

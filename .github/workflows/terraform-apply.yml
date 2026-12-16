@@ -1,0 +1,326 @@
+# Reusable: apply the infra/ stacks in dependency order.
+#
+# Called from a client repo's infra-apply.yml and infra-nightly.yml (expiring
+# grants). Two kinds of run:
+#   from main         every stack except those of the environments that
+#                     deploy from release tags (skip_envs), in the `infra`
+#                     environment, which deploys from main only
+#   from a release    only those environments' stacks (only_envs), on the
+#                     release tag, in that environment's own infra
+#                     environment (infra-prod), which deploys from release
+#                     tags only
+# Signs in with GitHub OIDC to every account directly: the management
+# account as aws-mgmt-terraform-apply-role, each member account a stack
+# touches as its own aws-<scope>-terraform-apply-role. A release
+# environment's account trusts only its own infra environment, so main can't
+# apply to prod.
+#
+# The account and region come from the inputs, or else from the GitHub
+# environment's AWS_ACCOUNT_ID and AWS_REGION variables (Jumpstart's github
+# stack sets them).
+# Each stack is planned and that exact plan applied. A plan that destroys or
+# replaces anything stops the run unless allow_destroy is set, which only a
+# person can do, by running the caller by hand.
+name: terraform-apply
+
+on:
+  workflow_call:
+    inputs:
+      aws_account_id:
+        description: The client's AWS management account ID. Empty reads the environment's AWS_ACCOUNT_ID variable, else the repository's AWS_MGMT_ACCOUNT_ID.
+        type: string
+        default: ""
+      aws_region:
+        description: Primary region (client.regions.primary in jumpstart.yaml). Empty reads the environment's AWS_REGION variable, else us-west-2.
+        type: string
+        default: ""
+      environment:
+        description: GitHub environment the apply runs in; the apply roles trust only it. infra from main, infra-<env> for a release. Empty on GitHub Free, where the roles trust main and release tags instead.
+        type: string
+        default: infra
+      skip_envs:
+        description: Environments whose stacks a run from main leaves alone, space-separated (those that deploy from release tags). A stack belongs to an environment when one of its path segments is the environment's name (envs/prod, services/api/prod).
+        type: string
+        default: ""
+      only_envs:
+        description: Apply only these environments' stacks, space-separated. For a release; the run must be on a release tag. Foundation stacks are left out.
+        type: string
+        default: ""
+      infra_dir:
+        type: string
+        default: infra
+      stacks:
+        description: Space-separated stack folders to apply. Empty applies every folder with a backend.hcl.
+        type: string
+        default: ""
+      skip_stacks:
+        description: Stacks never applied from CI. Bootstrap changes the CI roles themselves, so an admin applies it.
+        type: string
+        default: foundation/bootstrap
+      allow_destroy:
+        description: Apply plans that destroy or replace resources. Only from a manual run.
+        type: boolean
+        default: false
+      access_removal_types:
+        description: >-
+          Resource types whose removal only takes access away (a grant lapsed,
+          someone left a team) and is rebuilt from config any time. Their
+          deletes don't stop the apply; everything else's do.
+        type: string
+        default: >-
+          aws_identitystore_group_membership aws_identitystore_user aws_ssoadmin_account_assignment
+          googleworkspace_group_members googleworkspace_role_assignment
+          github_membership github_team_members cloudflare_account_member
+      terraform_version:
+        type: string
+        default: "1.17.2"
+      gcp_workload_identity_provider:
+        type: string
+        default: ""
+      gcp_service_account:
+        type: string
+        default: ""
+    # Write credentials. Store them as secrets of the GitHub environment
+    # (inputs.environment) under these names; the apply job runs in that
+    # environment, so they never need to pass through the caller.
+    secrets:
+      cloudflare_api_token:
+        required: false
+      github_app_id:
+        required: false
+      github_app_installation_id:
+        required: false
+      github_app_private_key:
+        required: false
+      google_idp_client_secret:
+        description: The Google OAuth client secret Cloudflare Zero Trust signs in with (cloudflare stack).
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  apply:
+    name: Apply
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    # One apply at a time per repo and kind; a newer one waits instead of
+    # cancelling. Releases queue apart, so a merge can't replace a release
+    # waiting to apply.
+    concurrency:
+      group: jumpstart-apply-${{ github.repository }}-${{ inputs.only_envs == '' && 'main' || inputs.only_envs }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      INFRA_DIR: ${{ inputs.infra_dir }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token }}
+      GITHUB_APP_ID: ${{ secrets.github_app_id }}
+      GITHUB_APP_INSTALLATION_ID: ${{ secrets.github_app_installation_id }}
+      TF_VAR_google_idp_client_secret: ${{ secrets.google_idp_client_secret }}
+    steps:
+      - name: Only from main, or a release tag for release environments
+        env:
+          ONLY_ENVS: ${{ inputs.only_envs }}
+        run: |
+          if [ -z "$ONLY_ENVS" ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Apply runs only from main (this run is on $GITHUB_REF)."
+            exit 1
+          fi
+          if [ -n "$ONLY_ENVS" ] && [ "$GITHUB_REF_TYPE" != tag ]; then
+            echo "::error::Release environments ($ONLY_ENVS) apply only from a release tag (this run is on $GITHUB_REF)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Provider cache
+        run: |
+          mkdir -p "$HOME/.terraform.d/plugin-cache"
+          echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+
+      # Terraform checks cached providers against the committed lock files.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.terraform.d/plugin-cache
+          key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
+          restore-keys: terraform-${{ runner.os }}-${{ runner.arch }}-
+
+      # One token file, renewed in the background, so a long apply never
+      # outlives its credentials. The management account uses it through
+      # AWS_ROLE_ARN; each member-account provider uses it with its own role.
+      - name: AWS sign-in (GitHub OIDC)
+        env:
+          ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_ACCOUNT_ID || vars.AWS_MGMT_ACCOUNT_ID }}
+          REGION: ${{ inputs.aws_region || vars.AWS_REGION || 'us-west-2' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::No management account ID: pass aws_account_id, or set the AWS_ACCOUNT_ID variable of the GitHub environment."
+            exit 1
+          fi
+          ROLE_ARN="arn:aws:iam::$ACCOUNT_ID:role/aws-mgmt-terraform-apply-role"
+          dir="$RUNNER_TEMP/oidc"
+          mkdir -p "$dir" && chmod 700 "$dir"
+          cat > "$dir/renew.sh" <<'EOS'
+          # GitHub's OIDC tokens last minutes; AWS sessions renew from this file.
+          set -uo pipefail
+          renew() {
+            curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -re .value > "$1.new" && mv "$1.new" "$1"
+          }
+          if [ "${2:-}" = once ]; then renew "$1"; exit; fi
+          while sleep 120; do renew "$1" || true; done
+          EOS
+          bash "$dir/renew.sh" "$dir/token" once
+          nohup bash "$dir/renew.sh" "$dir/token" > /dev/null 2>&1 &
+          {
+            echo "AWS_ROLE_ARN=$ROLE_ARN"
+            echo "AWS_WEB_IDENTITY_TOKEN_FILE=$dir/token"
+            echo "AWS_ROLE_SESSION_NAME=apply-$GITHUB_RUN_ID"
+            echo "AWS_REGION=$REGION"
+            echo "AWS_DEFAULT_REGION=$REGION"
+            echo "TF_VAR_ci_role=apply"
+            echo "TF_VAR_oidc_token_file=$dir/token"
+          } >> "$GITHUB_ENV"
+          AWS_ROLE_ARN="$ROLE_ARN" AWS_WEB_IDENTITY_TOKEN_FILE="$dir/token" AWS_ROLE_SESSION_NAME=check \
+            aws sts get-caller-identity --query Arn --output text
+
+      - name: Google sign-in
+        if: inputs.gcp_workload_identity_provider != ''
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
+          service_account: ${{ inputs.gcp_service_account }}
+
+      # The GitHub provider reads the key itself, not a path, from
+      # GITHUB_APP_PEM_FILE.
+      - name: GitHub App key
+        env:
+          KEY: ${{ secrets.github_app_private_key }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEY" ]; then
+            {
+              echo "GITHUB_APP_PEM_FILE<<__JUMPSTART_PEM__"
+              printf '%s\n' "$KEY"
+              echo "__JUMPSTART_PEM__"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Order the stacks
+        id: order
+        env:
+          STACKS: ${{ inputs.stacks }}
+          SKIP: ${{ inputs.skip_stacks }}
+          SKIP_ENVS: ${{ inputs.skip_envs }}
+          ONLY_ENVS: ${{ inputs.only_envs }}
+        run: |
+          set -euo pipefail
+          cd "$INFRA_DIR"
+          if [ -n "$STACKS" ]; then
+            read -ra all <<< "$STACKS"
+          else
+            mapfile -t all < <(find . -name backend.hcl -not -path '*/.terraform/*' -printf '%h\n' | sed 's|^\./||')
+          fi
+          read -ra skip <<< "$SKIP"
+          read -ra skip_envs <<< "$SKIP_ENVS"
+          read -ra only_envs <<< "$ONLY_ENVS"
+          # A stack belongs to an environment when one of its path segments
+          # is the environment's name: envs/prod, services/api/prod.
+          in_envs() {
+            local s="/$1/" e
+            shift
+            for e in "$@"; do [[ "$s" == *"/$e/"* ]] && return 0; done
+            return 1
+          }
+          # Dependency order. Unprotected environments first, prod last.
+          rank() {
+            case "$1" in
+              foundation/bootstrap) echo 10 ;;
+              foundation/identity) echo 20 ;;
+              foundation/aws-org) echo 30 ;;
+              foundation/aws-sso) echo 40 ;;
+              foundation/logs) echo 50 ;;
+              foundation/backup) echo 55 ;;
+              foundation/aws-network) echo 60 ;;
+              envs/*)
+                env=${1#envs/}
+                protected=$(yq ".environments.\"$env\".protected // \"\"" jumpstart.yaml)
+                if [ "$env" = prod ]; then echo 76
+                elif [ "$protected" = true ]; then echo 74
+                else echo 70; fi ;;
+              services/*) echo 80 ;;
+              foundation/github) echo 90 ;;
+              foundation/cloudflare) echo 95 ;;
+              *) echo 85 ;;
+            esac
+          }
+          : > "$RUNNER_TEMP/order.txt"
+          for s in "${all[@]}"; do
+            for k in "${skip[@]}"; do [ "$s" = "$k" ] && continue 2; done
+            if [ "${#only_envs[@]}" -gt 0 ] && ! in_envs "$s" "${only_envs[@]}"; then continue; fi
+            if [ "${#skip_envs[@]}" -gt 0 ] && in_envs "$s" "${skip_envs[@]}"; then echo "Left for the next release: $s"; continue; fi
+            printf '%s %s\n' "$(rank "$s")" "$s" >> "$RUNNER_TEMP/order.txt"
+          done
+          sort -n -k1,1 -k2,2 "$RUNNER_TEMP/order.txt" | cut -d' ' -f2 > "$RUNNER_TEMP/stacks.txt"
+          echo "Apply order:"; cat "$RUNNER_TEMP/stacks.txt"
+          if [ ! -s "$RUNNER_TEMP/stacks.txt" ]; then
+            echo "No stacks to apply." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Plan and apply each stack
+        env:
+          ALLOW_DESTROY: ${{ inputs.allow_destroy }}
+          ACCESS_REMOVAL_TYPES: ${{ inputs.access_removal_types }}
+        run: |
+          set +e -uo pipefail  # the runner starts bash with -e; this loop reads exit codes itself
+          summary="$GITHUB_STEP_SUMMARY"
+          echo "## Apply" >> "$summary"
+          # Read the list on fd 3 so nothing terraform runs can swallow it.
+          while IFS= read -r stack <&3; do
+            dir="$INFRA_DIR/$stack"
+            echo "::group::$stack"
+            terraform -chdir="$dir" init -backend-config=backend.hcl -lock-timeout=5m || { echo "- ❌ \`$stack\`: init failed" >> "$summary"; exit 1; }
+            terraform -chdir="$dir" plan -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan
+            code=$?
+            if [ "$code" -eq 1 ]; then echo "- ❌ \`$stack\`: plan failed" >> "$summary"; exit 1; fi
+            if [ "$code" -eq 0 ]; then echo "- \`$stack\`: no changes" >> "$summary"; echo "::endgroup::"; continue; fi
+            terraform -chdir="$dir" show -json tfplan > "$RUNNER_TEMP/plan.json"
+            # Removing access (a lapsed grant, someone leaving a team) is routine;
+            # destroying anything else needs a person.
+            ok_types=$(jq -cn --arg t "$ACCESS_REMOVAL_TYPES" '$t | split(" ") | map(select(length > 0))')
+            deletes=$(jq -r --argjson ok "$ok_types" '.resource_changes[]? | select(.change.actions | index("delete")) | select(.type as $t | $ok | index($t) | not) | .address' "$RUNNER_TEMP/plan.json")
+            removals=$(jq -r --argjson ok "$ok_types" '.resource_changes[]? | select(.change.actions | index("delete")) | select(.type as $t | $ok | index($t)) | .address' "$RUNNER_TEMP/plan.json")
+            rm -f "$RUNNER_TEMP/plan.json"
+            if [ -n "$removals" ]; then
+              {
+                echo "- \`$stack\`: removes access:"
+                while IFS= read -r a; do echo "  - \`$a\`"; done <<< "$removals"
+              } >> "$summary"
+            fi
+            if [ -n "$deletes" ] && [ "$ALLOW_DESTROY" != true ]; then
+              {
+                echo "- ⛔ \`$stack\`: stopped. The plan destroys or replaces:"
+                while IFS= read -r a; do echo "  - \`$a\`"; done <<< "$deletes"
+                echo "  If that is intended, run this workflow by hand with allow_destroy."
+              } >> "$summary"
+              echo "::error title=$stack would destroy resources::Stopped before applying. See the job summary."
+              exit 1
+            fi
+            if ! terraform -chdir="$dir" apply -no-color -lock-timeout=5m tfplan; then
+              echo "- ❌ \`$stack\`: apply failed" >> "$summary"; exit 1
+            fi
+            echo "- ✅ \`$stack\`: applied" >> "$summary"
+            echo "::endgroup::"
+          done 3< "$RUNNER_TEMP/stacks.txt"

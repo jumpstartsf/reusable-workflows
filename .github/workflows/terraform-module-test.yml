@@ -1,0 +1,175 @@
+# Reusable: check a repo of Terraform modules, such as Jumpstart itself.
+# Format, then init and validate every module folder, then `terraform test`
+# in every folder that has tests. Trivy scans the modules and looks for
+# committed secrets in a separate job. No cloud credentials anywhere: tests
+# use mocked providers. Called from Jumpstart's .github/workflows/ci.yml.
+name: terraform-module-test
+
+on:
+  workflow_call:
+    inputs:
+      terraform_version:
+        type: string
+        default: "1.17.2"
+      exclude:
+        description: Space-separated folders to skip, such as templates whose module sources are placeholders.
+        type: string
+        default: starter
+      check_command:
+        description: Optional extra check run from the repo root after the tests, for example a docs generator followed by git diff --exit-code.
+        type: string
+        default: ""
+      scan_fail_on:
+        description: Fail the scan at this severity or above (CRITICAL, HIGH or MEDIUM). Empty reports without failing.
+        type: string
+        default: CRITICAL
+
+permissions:
+  contents: read
+
+env:
+  # Pinned by digest: Trivy's own release tags were hijacked in March 2026.
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+
+jobs:
+  test:
+    name: Format, validate, test
+    runs-on: ubuntu-24.04
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      EXCLUDE: ${{ inputs.exclude }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Provider cache
+        run: |
+          mkdir -p "$HOME/.terraform.d/plugin-cache"
+          echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.terraform.d/plugin-cache
+          key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/.terraform.lock.hcl', '**/versions.tf') }}
+          restore-keys: terraform-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Format
+        run: terraform fmt -check -recursive -diff
+
+      - name: Find module folders
+        run: |
+          set -euo pipefail
+          read -ra skip <<< "$EXCLUDE"
+          : > "$RUNNER_TEMP/dirs.txt"
+          while IFS= read -r d; do
+            for x in "${skip[@]}"; do case "$d" in "$x"|"$x"/*) continue 2 ;; esac; done
+            echo "$d" >> "$RUNNER_TEMP/dirs.txt"
+          done < <(find . -name '*.tf' -not -path '*/.terraform/*' -printf '%h\n' | sed 's|^\./||' | sort -u)
+          cat "$RUNNER_TEMP/dirs.txt"
+
+      - name: Validate and test
+        run: |
+          set +e -uo pipefail  # the runner starts bash with -e; this loop reads exit codes itself
+          failed=0
+          while IFS= read -r d <&3; do
+            echo "::group::$d"
+            # A module that takes aliased providers (configuration_aliases =
+            # [aws.mgmt]) fails a standalone validate with "Provider
+            # configuration not present". Declare each alias in a temporary
+            # file for validate only; tests bring their own providers.
+            shim="$d/zz_ci_validate_providers.tf"
+            : > "$shim"
+            while IFS=. read -r name alias; do
+              printf 'provider "%s" {\n  alias = "%s"\n}\n' "$name" "$alias" >> "$shim"
+            done < <(grep -hoE 'configuration_aliases[[:space:]]*=[[:space:]]*\[[^]]*\]' "$d"/*.tf 2>/dev/null \
+                       | sed 's/.*\[//; s/\].*//' | tr ',' '\n' | tr -d ' \t' | grep -E '^[a-z0-9_-]+\.[a-z0-9_]+$' | sort -u)
+            [ -s "$shim" ] || rm -f "$shim"
+            terraform -chdir="$d" init -backend=false && terraform -chdir="$d" validate -no-color
+            ok=$?
+            rm -f "$shim"
+            if [ "$ok" -eq 0 ]; then
+              if compgen -G "$d/*.tftest.hcl" > /dev/null || compgen -G "$d/tests/*.tftest.hcl" > /dev/null; then
+                terraform -chdir="$d" test -no-color || { echo "::error::Tests failed in $d"; failed=1; }
+              fi
+            else
+              echo "::error::Validation failed in $d"; failed=1
+            fi
+            echo "::endgroup::"
+          done 3< "$RUNNER_TEMP/dirs.txt"
+          exit "$failed"
+
+      - name: Extra check
+        if: inputs.check_command != ''
+        env:
+          CHECK: ${{ inputs.check_command }}
+        run: bash -euo pipefail -c "$CHECK"
+
+  scan:
+    name: Scan modules and secrets
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scanner cache key
+        id: day
+        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trivy-cache
+          key: trivy-${{ runner.os }}-${{ steps.day.outputs.day }}
+          restore-keys: trivy-${{ runner.os }}-
+
+      - name: Trivy
+        env:
+          FAIL_ON: ${{ inputs.scan_fail_on }}
+          EXCLUDE: ${{ inputs.exclude }}
+          CACHE: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/trivy-out"
+          mkdir -p "$out" "$CACHE"
+          scanners=misconfig,secret
+          args=(fs --scanners "$scanners" --format json --quiet --output /out/report.json)
+          read -ra skip <<< "$EXCLUDE"
+          for x in "${skip[@]}"; do args+=(--skip-dirs "$x"); done
+          [ -f .trivyignore.yaml ] && args+=(--ignorefile .trivyignore.yaml)
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$out:/out" -v "$CACHE:/cache" -w /src \
+            "$TRIVY_IMAGE" "${args[@]}" --cache-dir /cache .
+          jq -c '.Results[]? | .Target as $t |
+            ((.Misconfigurations // [])[] | {sev: .Severity, id: (.AVDID // .ID), title: .Title, at: "\($t):\(.CauseMetadata.StartLine // "")"}),
+            ((.Secrets // [])[] | {sev: .Severity, id: .RuleID, title: .Title, at: "\($t):\(.StartLine // "")"})' \
+            "$out/report.json" > "$out/findings.json"
+          rank='{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1}'
+          {
+            echo "## Trivy: modules and secrets"
+            echo
+            if [ -s "$out/findings.json" ]; then
+              echo "| Severity | Check | Where | Finding |"
+              echo "| --- | --- | --- | --- |"
+              jq -rs --argjson r "$rank" 'unique | sort_by(-($r[.sev] // 0)) | .[] | "| \(.sev) | \(.id) | `\(.at)` | \(.title) |"' "$out/findings.json"
+              echo
+              echo "Fix it, or put \`#trivy:ignore:<check>\` above the resource with the reason."
+            else
+              echo "No findings."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$FAIL_ON" ]; then
+            over=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select(($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
+            if [ "$over" -gt 0 ]; then
+              echo "::error title=Trivy::$over finding(s) at $FAIL_ON or above. See the job summary."
+              exit 1
+            fi
+          fi

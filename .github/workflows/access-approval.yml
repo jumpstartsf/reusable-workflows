@@ -1,0 +1,369 @@
+# Reusable: checks that every grant in infra/jumpstart.yaml was approved by the
+# people its access_policy rule names (docs/access-requests.md in Jumpstart).
+#
+# mode pr, from the client's infra-access.yml on every PR and review: each
+# active grant the PR adds or changes needs approvals on the PR's latest
+# commit from enough people in the rule's approving teams, never the grantee.
+# The policy, teams and people come from the base branch, so a PR can't
+# approve itself by editing them. A PR that adds no grant passes at once.
+# Make "access / approval" a required check (Jumpstart's gh-org module does).
+#
+# mode main, before every apply: each active grant on main must trace back,
+# through git blame of its line, to a merged PR the right people approved.
+# If one doesn't, the job fails and the caller's apply never starts. It also
+# reports whether the push changed only grants and people, so the caller can
+# apply just the access stacks.
+#
+# No credentials beyond the read-only GITHUB_TOKEN. The config module is
+# planned in a scratch root with no providers, so nothing is read from or
+# written to any cloud.
+name: access-approval
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: pr (check this PR's grants) or main (check every active grant before apply).
+        type: string
+        default: pr
+      infra_dir:
+        type: string
+        default: infra
+      config_module:
+        description: Source of Jumpstart's modules/config. Empty reads it from the identity stack.
+        type: string
+        default: ""
+      terraform_version:
+        type: string
+        default: "1.17.2"
+    outputs:
+      access_only:
+        description: "main mode: true when the push changed only grants and people in jumpstart.yaml."
+        value: ${{ jobs.check.outputs.access_only }}
+      access_stacks:
+        description: "main mode: the stacks that hold access, space-separated, when access_only."
+        value: ${{ jobs.check.outputs.access_stacks }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check:
+    name: approval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      access_only: ${{ steps.scope.outputs.access_only }}
+      access_stacks: ${{ steps.scope.outputs.access_stacks }}
+    env:
+      MODE: ${{ inputs.mode }}
+      INFRA_DIR: ${{ inputs.infra_dir }}
+      CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+      WORK: ${{ github.workspace }}/../access-check
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BEFORE: ${{ github.event.before }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      - name: Mode
+        run: |
+          case "$MODE" in
+            pr) [ -n "$PR_NUMBER" ] || { echo "::error::mode pr runs on pull_request and pull_request_review events."; exit 1; } ;;
+            main) [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::mode main runs on main only."; exit 1; } ;;
+            *) echo "::error::mode must be pr or main."; exit 1 ;;
+          esac
+          mkdir -p "$WORK"
+
+      # Full history: main mode blames each grant's line.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Check script
+        run: |
+          cat > "$WORK/access.py" <<'PY'
+          """Jumpstart grant approval check. Subcommands:
+            splice BASE HEAD OUT   write BASE with its grants block replaced by HEAD's
+            scope BEFORE AFTER     print true if only grants and people differ
+            check                  check approvals; env MODE=pr|main
+          Grants are one flow-style line each under the top-level grants key, so each
+          line is one grant and git blame of a line names the change that made it."""
+          import json, os, re, subprocess, sys, urllib.request
+
+          TOP = re.compile(r"^[A-Za-z_][\w-]*\s*:")
+          GRANT = re.compile(r"^\s+-\s*\{.*\}\s*(#.*)?$")
+
+
+          def block(lines, key):
+              start = next((i for i, l in enumerate(lines) if re.match(rf"^{key}\s*:", l)), None)
+              if start is None:
+                  return None
+              end = next((i for i in range(start + 1, len(lines)) if TOP.match(lines[i])), len(lines))
+              return start, end
+
+
+          def grant_lines(lines):
+              """1-based line numbers of the grants, and of lines under grants that aren't one."""
+              b = block(lines, "grants")
+              if b is None:
+                  return [], []
+              s, e = b
+              out, bad = [], []
+              head = lines[s].split("#", 1)[0].strip()
+              if head != "grants:" and not re.fullmatch(r"grants\s*:\s*\[\s*\]", head):
+                  bad.append(s + 1)
+              for i in range(s + 1, e):
+                  t = lines[i].strip()
+                  if not t or t.startswith("#"):
+                      continue
+                  (out if GRANT.match(lines[i]) else bad).append(i + 1)
+              return out, bad
+
+
+          def read(path):
+              with open(path, encoding="utf-8") as f:
+                  return f.read().splitlines()
+
+
+          def without(lines, *keys):
+              for k in keys:
+                  b = block(lines, k)
+                  if b:
+                      lines = lines[: b[0]] + lines[b[1]:]
+              return [l.rstrip() for l in lines if l.strip()]
+
+
+          def splice(base, head, out):
+              b, h = read(base), read(head)
+              hb = block(h, "grants")
+              new = h[hb[0]: hb[1]] if hb else ["grants: []"]
+              bb = block(b, "grants")
+              b = b[: bb[0]] + new + b[bb[1]:] if bb else b + new
+              with open(out, "w", encoding="utf-8") as f:
+                  f.write("\n".join(b) + "\n")
+
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+
+
+          def api(path):
+              items, page = [], 1
+              while True:
+                  sep = "&" if "?" in path else "?"
+                  req = urllib.request.Request(
+                      f"{API}/{path}{sep}per_page=100&page={page}",
+                      headers={
+                          "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      data = json.load(r)
+                  if not isinstance(data, list):
+                      return data
+                  items += data
+                  if len(data) < 100:
+                      return items
+                  page += 1
+
+
+          def approvals(repo, number, head_sha):
+              """Logins (lowercase) whose latest review approves head_sha."""
+              latest = {}
+              for r in api(f"repos/{repo}/pulls/{number}/reviews"):
+                  if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and r.get("user"):
+                      latest[r["user"]["login"].lower()] = r
+              return {u for u, r in latest.items() if r["state"] == "APPROVED" and r.get("commit_id") == head_sha}
+
+
+          def key(g):
+              return (g["person"], g["system"], g["scope"], g["role"], g["expires"], g["ticket"])
+
+
+          def name(g):
+              return f"`{g['person']}` {g['system']}/{g['scope']}/{g['role']} until {g['expires']}"
+
+
+          def verdict(g, approved):
+              allowed = {l.lower() for l in g["approver_logins"]}
+              got = sorted(approved & allowed)
+              return len(got) >= g["approvals"], got
+
+
+          def needs(g):
+              teams = ", ".join(f"team-{t}" for t in g["approvers"])
+              return f"{g['approvals']} from {teams}, not the grantee"
+
+
+          def check():
+              mode, work, repo = os.environ["MODE"], os.environ["WORK"], os.environ["REPO"]
+              access = json.load(open(f"{work}/access.json"))["grants"]
+              rows, failed = [], False
+
+              if mode == "pr":
+                  base_path = f"{work}/base_access.json"
+                  base = {key(g) for g in json.load(open(base_path))["grants"]} if os.path.exists(base_path) else set()
+                  todo = [g for g in access if key(g) not in base and g["active"]]
+                  if todo:
+                      approved = approvals(repo, os.environ["PR_NUMBER"], os.environ["HEAD_SHA"])
+                  for g in todo:
+                      ok, got = verdict(g, approved)
+                      failed |= not ok
+                      rows.append((name(g), needs(g), ", ".join(got) or "nobody yet", "✅" if ok else "⏳"))
+                  title = "Grants this PR adds or changes"
+                  empty = "This PR adds or changes no active grant, so it needs no access approval."
+              else:
+                  config = os.environ["CONFIG"]
+                  lines = read(config)
+                  numbers, bad = grant_lines(lines)
+                  if bad or len(numbers) != len(access):
+                      print(f"::error file={config}::Write each grant on one line, as - {{ person: ..., system: ..., scope: ..., role: ..., expires: ..., ticket: ... }} (lines {bad}).")
+                      sys.exit(1)
+                  for g in access:
+                      if not g["active"]:
+                          continue
+                      n = numbers[g["index"]]
+                      blame = subprocess.run(["git", "blame", "-L", f"{n},{n}", "--porcelain", "HEAD", "--", config],
+                                             check=True, capture_output=True, text=True).stdout
+                      sha = blame.split()[0]
+                      line = next((l[1:] for l in blame.splitlines() if l.startswith("\t")), "")
+                      pulls = [p for p in api(f"repos/{repo}/commits/{sha}/pulls") if p.get("merged_at")]
+                      pr = next((p for p in pulls if p.get("merge_commit_sha") == sha), pulls[0] if pulls else None)
+                      if g["person"] not in line.lower() or pr is None:
+                          failed = True
+                          why = "its line doesn't match" if pr else f"commit {sha[:7]} came from no merged PR"
+                          rows.append((name(g), needs(g), why, "❌"))
+                          continue
+                      ok, got = verdict(g, approvals(repo, pr["number"], pr["head"]["sha"]))
+                      failed |= not ok
+                      rows.append((name(g), needs(g), f"#{pr['number']}: " + (", ".join(got) or "nobody"), "✅" if ok else "❌"))
+                  title = "Active grants on main"
+                  empty = "No active grants."
+
+              out = [f"## {title}", ""]
+              if rows:
+                  out += ["| Grant | Needs | Approved by | |", "| --- | --- | --- | --- |"]
+                  out += [f"| {a} | {b} | {c} | {d} |" for a, b, c, d in rows]
+              else:
+                  out.append(empty)
+              if failed and mode == "pr":
+                  out += ["", "Approve the PR's latest commit as one of the people above. The grantee's own approval never counts."]
+              if failed and mode == "main":
+                  out += ["", "A grant on main lacks the approvals its access_policy rule needs, so nothing is applied. Revert its line, or re-add it through a PR the right people approve."]
+              text = "\n".join(out) + "\n"
+              print(text)
+              with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+                  f.write(text)
+              if failed:
+                  print("::error::Access approval missing; see the job summary.")
+                  sys.exit(1)
+
+
+          if __name__ == "__main__":
+              cmd = sys.argv[1]
+              if cmd == "splice":
+                  splice(*sys.argv[2:5])
+              elif cmd == "scope":
+                  print(str(without(read(sys.argv[2]), "grants", "people") == without(read(sys.argv[3]), "grants", "people")).lower())
+              elif cmd == "check":
+                  check()
+              else:
+                  sys.exit(f"unknown command {cmd}")
+          PY
+
+      - name: What to check
+        id: configs
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = main ]; then
+            cp "$CONFIG" "$WORK/check.yaml"
+            exit 0
+          fi
+          # The PR brings only its grants; everything else comes from the base.
+          if ! git show "$BASE_SHA:$CONFIG" > "$WORK/base.yaml" 2> /dev/null; then
+            echo "No $CONFIG on the base branch yet: nothing to check." >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git show "$HEAD_SHA:$CONFIG" > "$WORK/head.yaml" 2> /dev/null || echo "grants: []" > "$WORK/head.yaml"
+          python3 "$WORK/access.py" splice "$WORK/base.yaml" "$WORK/head.yaml" "$WORK/check.yaml"
+
+      - name: Render the access policy
+        if: steps.configs.outputs.skip != 'true'
+        env:
+          CONFIG_MODULE: ${{ inputs.config_module }}
+        run: |
+          set -euo pipefail
+          source="$CONFIG_MODULE"
+          if [ -z "$source" ]; then
+            source=$(grep -hoE 'source *= *"[^"]*modules/config[^"]*"' "$INFRA_DIR"/foundation/identity/main.tf | head -n1 | sed -E 's/^source *= *"(.*)"$/\1/')
+          fi
+          [ -n "$source" ] || { echo "::error::Can't find the config module's source in $INFRA_DIR/foundation/identity/main.tf; pass config_module."; exit 1; }
+          root="$WORK/root"
+          mkdir -p "$root"
+          cat > "$root/main.tf" <<EOF
+          variable "config_file" { type = string }
+          module "config" {
+            source      = "$source"
+            config_file = var.config_file
+          }
+          output "access" { value = module.config.access }
+          EOF
+          terraform -chdir="$root" init -no-color > /dev/null
+          render() {
+            terraform -chdir="$root" plan -no-color -lock=false -out="$WORK/$2.tfplan" -var "config_file=$1" > "$WORK/$2.log" 2>&1 || return 1
+            terraform -chdir="$root" show -json "$WORK/$2.tfplan" | jq '.planned_values.outputs.access.value' > "$WORK/$2.json"
+          }
+          if ! render "$WORK/check.yaml" access; then
+            {
+              echo "## The grants don't pass the config's checks"
+              echo '```'
+              sed -n '/Error:/,$p' "$WORK/access.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            sed -n '/Error:/,$p' "$WORK/access.log"
+            echo "::error::The config refuses these grants; see the job summary."
+            exit 1
+          fi
+          if [ "$MODE" = pr ]; then
+            render "$WORK/base.yaml" base_access || rm -f "$WORK/base_access.json"
+          fi
+
+      - name: Check approvals
+        if: steps.configs.outputs.skip != 'true'
+        run: python3 "$WORK/access.py" check
+
+      - name: Access-only push?
+        id: scope
+        if: inputs.mode == 'main'
+        run: |
+          set -euo pipefail
+          only=false
+          if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
+            changed=$(git diff --name-only "$BEFORE" HEAD)
+            if [ "$changed" = "$CONFIG" ] && git show "$BEFORE:$CONFIG" > "$WORK/before.yaml" 2> /dev/null; then
+              only=$(python3 "$WORK/access.py" scope "$WORK/before.yaml" "$CONFIG")
+            fi
+          fi
+          stacks=""
+          for s in foundation/identity foundation/aws-sso foundation/github foundation/cloudflare; do
+            [ -f "$INFRA_DIR/$s/backend.hcl" ] && stacks="$stacks $s"
+          done
+          echo "access_only=$only" >> "$GITHUB_OUTPUT"
+          echo "access_stacks=${stacks# }" >> "$GITHUB_OUTPUT"
+          echo "Access-only push: $only" >> "$GITHUB_STEP_SUMMARY"

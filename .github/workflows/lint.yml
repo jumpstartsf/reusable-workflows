@@ -1,0 +1,30 @@
+# This repo's own CI: lint every workflow (actionlint runs shellcheck on each
+# run: script) before anything is tagged.
+name: lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint and shellcheck
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet "actionlint-py==${ACTIONLINT_VERSION}.*" shellcheck-py
+          actionlint -color
+
+  # This repo's commits, scanned for secrets with its own reusable workflow.
+  secrets:
+    uses: ./.github/workflows/secret-scan.yml

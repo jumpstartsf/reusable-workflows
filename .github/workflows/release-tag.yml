@@ -1,0 +1,431 @@
+# Reusable: cut a release once a reviewed PR to release.yaml merges.
+#
+# On the release PR itself it runs the same checks without tagging, so the
+# approvers see whether the release can go, and outputs plan_ref: the commit
+# the caller plans the release environments' infrastructure at.
+#
+# Called from a client repo's release.yml on every push to main that changes
+# release.yaml. That file names the version (vX.Y.Z) and, optionally, the
+# commit of main to release (default: the commit that merged the change).
+# CODEOWNERS and the default-branch ruleset make the PR need its approvals,
+# so a release is always a reviewed decision.
+#
+# Before tagging, every workflow that uses release-resolve.yml must have
+# succeeded on main at that commit or the newest commit before it that it
+# ran on: each service's deploy (built once, tested, scanned and deployed to
+# the source environment) and the infra apply (applied to dev). Runs still
+# going are waited for (wait_minutes). Then the release GitHub App creates
+# the tag and a GitHub release with generated notes; the tag push starts
+# each service's deploy to the environments that deploy from release tags,
+# and the infra apply of their stacks.
+#
+# Only the release app may create release tags (github.release_app_id in
+# Jumpstart's config), and its key is a secret of the `release` GitHub
+# environment, which deploys from main only, so no branch or pull request
+# can read it.
+name: release-tag
+
+on:
+  workflow_call:
+    inputs:
+      release_file:
+        type: string
+        default: release.yaml
+      app_client_id:
+        description: Client ID of the release GitHub App.
+        type: string
+        required: true
+      environment:
+        description: GitHub environment that holds RELEASE_APP_PRIVATE_KEY and deploys from main only.
+        type: string
+        default: release
+      wait_minutes:
+        description: How long to wait for deploy runs still going on main.
+        type: number
+        default: 30
+    # Read from the environment above; the caller passes nothing.
+    secrets:
+      release_app_private_key:
+        required: false
+    outputs:
+      release:
+        description: The tag created (on a PR, the tag the merge will create), or empty when the file asks for no release.
+        value: ${{ jobs.tag.outputs.release }}
+      commit:
+        description: The commit tagged. On a PR that names no commit, main's head, which the checks ran against.
+        value: ${{ jobs.tag.outputs.commit }}
+      plan_ref:
+        description: On a PR, what to plan the release at - the named commit, or empty for the PR's merge commit (what the merge will tag).
+        value: ${{ jobs.tag.outputs.plan_ref }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  tag:
+    name: ${{ github.event_name == 'pull_request' && 'Check the release' || 'Tag the release' }}
+    runs-on: ubuntu-24.04
+    # A PR run checks only, so it never gets the release app's key.
+    environment: ${{ github.event_name != 'pull_request' && inputs.environment || '' }}
+    concurrency:
+      group: jumpstart-release-${{ github.repository }}-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+      cancel-in-progress: false
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      release: ${{ steps.read.outputs.version }}
+      commit: ${{ steps.read.outputs.commit }}
+      plan_ref: ${{ steps.read.outputs.plan_ref }}
+    env:
+      RELEASE_FILE: ${{ inputs.release_file }}
+      WAIT_MINUTES: ${{ inputs.wait_minutes }}
+      MAIN_BRANCH: ${{ github.event.repository.default_branch }}
+      GITHUB_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      WORK: ${{ github.workspace }}/../release-tag
+    steps:
+      - name: Only from main, or a PR to main
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            [ "$BASE_REF" = "$MAIN_BRANCH" ] || { echo "::error::Release PRs go to $MAIN_BRANCH."; exit 1; }
+          else
+            [ "$GITHUB_REF" = "refs/heads/$MAIN_BRANCH" ] || { echo "::error::Releases are cut from $MAIN_BRANCH only."; exit 1; }
+          fi
+          mkdir -p "$WORK"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Release script
+        run: |
+          cat > "$WORK/release.py" <<'PY'
+          """Release checks for Jumpstart's release-resolve and release-tag workflows.
+
+            release.py resolve <tag> <workflow file>
+                The image a release environment deploys for <tag>: the newest run of
+                <workflow file> on main whose commit is the tagged commit or an
+                ancestor of it. That run must have succeeded (built, tested, scanned,
+                deployed to the source environment); its images are tagged
+                <commit>-<run id>-<attempt> in the source environment's registry.
+            release.py read <release file>
+                Prints the version and commit a release file asks for.
+            release.py check <commit>
+                Resolves every release workflow (one that uses release-resolve.yml:
+                each service's deploy, and the infra apply) at <commit>; fails unless
+                all succeeded.
+
+          Talks to the GitHub API with GITHUB_TOKEN (actions: read) and to git in the
+          current checkout, which needs full history and tags. Prints a Markdown
+          report to GITHUB_STEP_SUMMARY when set.
+          """
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          REPO = os.environ.get("GITHUB_REPOSITORY", "")
+          MAIN = os.environ.get("MAIN_BRANCH", "main")
+          SEMVER = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+          class Refusal(Exception):
+              pass
+
+
+          def summary(lines):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a", encoding="utf-8") as f:
+                      f.write("\n".join(lines) + "\n")
+
+
+          def api(path):
+              req = urllib.request.Request(API + path, headers={
+                  "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code < 500 or attempt == 2:
+                          raise Refusal(f"GitHub API {path} answered {e.code}") from e
+                  except urllib.error.URLError as e:
+                      if attempt == 2:
+                          raise Refusal(f"GitHub API {path} unreachable: {e.reason}") from e
+                  time.sleep(2 * (attempt + 1))
+              raise Refusal(f"GitHub API {path} failed")
+
+
+          def git(*args, check=True):
+              r = subprocess.run(["git", *args], capture_output=True, text=True)
+              if check and r.returncode != 0:
+                  raise Refusal(f"git {' '.join(args)}: {r.stderr.strip()}")
+              return r
+
+
+          def is_ancestor(a, b):
+              return git("merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+
+
+          def commit_of(ref):
+              r = git("rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False)
+              if r.returncode != 0:
+                  raise Refusal(f"{ref} is not a commit in this repository")
+              return r.stdout.strip()
+
+
+          def on_main(commit):
+              main = commit_of("refs/remotes/origin/" + MAIN)
+              if not is_ancestor(commit, main):
+                  raise Refusal(f"{commit[:12]} is not on {MAIN}; releases are cut from {MAIN} only")
+
+
+          def newest_run(workflow, commit):
+              """The newest run of workflow on main at commit or an ancestor of it."""
+              wf = urllib.parse.quote(workflow, safe="")
+              for page in range(1, 11):
+                  runs = api(f"/repos/{REPO}/actions/workflows/{wf}/runs?branch={MAIN}&per_page=100&page={page}")
+                  runs = runs.get("workflow_runs", [])
+                  for run in runs:
+                      if run.get("event") not in ("push", "workflow_dispatch"):
+                          continue
+                      if (run.get("head_repository") or {}).get("full_name") != REPO:
+                          continue
+                      # A hand run of only some infra stacks names itself "... (partial)"
+                      # (infra-apply.yml's run-name). It doesn't show the commit
+                      # applied, so look past it to the run before.
+                      if (run.get("display_title") or "").endswith("(partial)"):
+                          continue
+                      sha = run.get("head_sha", "")
+                      if SHA.match(sha) and is_ancestor(sha, commit):
+                          return run
+                  if len(runs) < 100:
+                      break
+              return None
+
+
+          def resolve(workflow, commit):
+              run = newest_run(workflow, commit)
+              if run is None:
+                  raise Refusal(f"{workflow} never ran on {MAIN} at or before {commit[:12]}, so nothing was built to release")
+              sha, rid = run["head_sha"], run["id"]
+              if run.get("status") != "completed":
+                  return {"state": "running", "build_commit": sha, "run_id": rid, "url": run.get("html_url", "")}
+              if run.get("conclusion") == "cancelled":
+                  raise Refusal(
+                      f"{workflow}'s run at {sha[:12]} was cancelled ({run.get('html_url', '')}), so that commit's image was never "
+                      f"deployed to the source environment. Release a later commit, or re-run it first")
+              if run.get("conclusion") != "success":
+                  raise Refusal(
+                      f"{workflow} at {sha[:12]} ended {run.get('conclusion')} ({run.get('html_url', '')}); "
+                      f"{MAIN} wasn't deployable there. Fix it on {MAIN} and release a later commit")
+              return {"state": "ok", "build_commit": sha, "run_id": rid, "tag_prefix": f"{sha}-{rid}-", "url": run.get("html_url", "")}
+
+
+          def cmd_resolve(tag, workflow):
+              commit = commit_of("refs/tags/" + tag)
+              on_main(commit)
+              r = resolve(workflow, commit)
+              if r["state"] != "ok":
+                  raise Refusal(f"{workflow} at {r['build_commit'][:12]} is still running ({r['url']}); re-run this deploy once it has finished")
+              out = {"release": tag, "commit": commit, "build_commit": r["build_commit"], "run_id": str(r["run_id"]), "tag_prefix": r["tag_prefix"]}
+              summary([
+                  f"### Release {tag}",
+                  "",
+                  f"- Tagged commit `{commit[:12]}`",
+                  f"- Image from the run of `{workflow}` at `{r['build_commit'][:12]}` on {MAIN}: {r['url']}",
+              ])
+              print(json.dumps(out))
+
+
+          def read_release(path):
+              text = open(path, encoding="utf-8").read()
+              values = {}
+              for line in text.splitlines():
+                  m = re.match(r"^(version|commit):\s*(.*?)\s*$", line.split("#", 1)[0])
+                  if m:
+                      values[m.group(1)] = m.group(2).strip().strip("'\"")
+              return values.get("version", ""), values.get("commit", "")
+
+
+          def deploy_workflows(commit):
+              names = git("ls-tree", "--name-only", f"{commit}:.github/workflows", check=False).stdout.split()
+              found = []
+              for n in sorted(names):
+                  if not n.endswith((".yml", ".yaml")):
+                      continue
+                  body = git("show", f"{commit}:.github/workflows/{n}", check=False).stdout
+                  if re.search(r"^\s*uses:\s*\S*/release-resolve\.yml@", body, re.M):
+                      found.append(n)
+              return found
+
+
+          def cmd_read(path):
+              version, commit = read_release(path)
+              print(json.dumps({"version": version, "commit": commit}))
+
+
+          def cmd_check(commit, wait_minutes):
+              commit = commit_of(commit)
+              on_main(commit)
+              workflows = deploy_workflows(commit)
+              deadline = time.time() + 60 * wait_minutes
+              rows = []
+              for wf in workflows:
+                  while True:
+                      r = resolve(wf, commit)
+                      if r["state"] == "ok" or time.time() > deadline:
+                          break
+                      print(f"{wf}: waiting for the run at {r['build_commit'][:12]} to finish", file=sys.stderr)
+                      time.sleep(30)
+                  if r["state"] != "ok":
+                      raise Refusal(f"{wf} at {r['build_commit'][:12]} was still running after {wait_minutes} minutes ({r['url']})")
+                  rows.append(f"| `{wf}` | `{r['build_commit'][:12]}` | {r['url']} |")
+              lines = [f"Every service deploy and infra apply at `{commit[:12]}` passed on {MAIN}:", "", "| Workflow | Last ran at | Run |", "| --- | --- | --- |", *rows]
+              if not workflows:
+                  lines = [f"No workflow uses release-resolve.yml at `{commit[:12]}`; the tag deploys nothing yet."]
+              summary(lines)
+              print(json.dumps({"commit": commit, "workflows": workflows}))
+
+
+          def newer_than_all(version, tags):
+              v = tuple(int(x) for x in SEMVER.match(version).groups())
+              for t in tags:
+                  m = SEMVER.match(t)
+                  if m and tuple(int(x) for x in m.groups()) >= v:
+                      return t
+              return None
+
+
+          def cmd_validate(version):
+              if not SEMVER.match(version):
+                  raise Refusal(f"version {version!r} must look like v1.4.0")
+              tags = git("tag", "--list", "v*").stdout.split()
+              if version in tags:
+                  raise Refusal(f"{version} already exists; release tags are never moved")
+              higher = newer_than_all(version, tags)
+              if higher:
+                  raise Refusal(f"{version} isn't newer than {higher}")
+              print(json.dumps({"version": version}))
+
+
+          def main(argv):
+              try:
+                  if argv[:1] == ["resolve"] and len(argv) == 3:
+                      cmd_resolve(argv[1], argv[2])
+                  elif argv[:1] == ["read"] and len(argv) == 2:
+                      cmd_read(argv[1])
+                  elif argv[:1] == ["check"] and len(argv) in (2, 3):
+                      cmd_check(argv[1], int(argv[2]) if len(argv) == 3 else 0)
+                  elif argv[:1] == ["validate"] and len(argv) == 2:
+                      cmd_validate(argv[1])
+                  else:
+                      print(__doc__, file=sys.stderr)
+                      return 2
+              except Refusal as e:
+                  print(f"::error::{e}")
+                  summary([f"### ❌ {e}"])
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main(sys.argv[1:]))
+          PY
+
+      - name: Read the release
+        id: read
+        run: |
+          set -euo pipefail
+          [ -f "$RELEASE_FILE" ] || { echo "::error::$RELEASE_FILE not found."; exit 1; }
+          out=$(python3 -I "$WORK/release.py" read "$RELEASE_FILE")
+          version=$(jq -r .version <<< "$out")
+          commit=$(jq -r .commit <<< "$out")
+          if [ -z "$version" ]; then
+            echo "::notice::$RELEASE_FILE names no version, so nothing is released."
+            exit 0
+          fi
+          plan_ref="$commit"
+          if [ -z "$commit" ]; then
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              # The merge commit doesn't exist yet; check main as it stands.
+              commit=$(git rev-parse "refs/remotes/origin/$MAIN_BRANCH")
+            else
+              commit="$GITHUB_SHA"
+            fi
+          fi
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit in $RELEASE_FILE must be a full 40-character commit SHA."; exit 1; }
+          existing=$(git rev-parse -q --verify "refs/tags/$version^{commit}" || true)
+          if [ -n "$existing" ]; then
+            if [ "$existing" = "$commit" ]; then
+              echo "::notice::$version already tags $commit; nothing to do."
+              exit 0
+            fi
+            echo "::error::$version already exists, on ${existing:0:12}. Release tags never move; pick the next version."
+            exit 1
+          fi
+          python3 -I "$WORK/release.py" validate "$version"
+          { echo "version=$version"; echo "commit=$commit"; echo "plan_ref=$plan_ref"; } >> "$GITHUB_OUTPUT"
+
+      - name: Check every service and infra apply passed on main
+        if: steps.read.outputs.version != ''
+        env:
+          COMMIT: ${{ steps.read.outputs.commit }}
+        run: python3 -I "$WORK/release.py" check "$COMMIT" "$WAIT_MINUTES"
+
+      - name: Ready to release
+        if: steps.read.outputs.version != '' && github.event_name == 'pull_request'
+        env:
+          VERSION: ${{ steps.read.outputs.version }}
+        run: |
+          {
+            echo
+            echo "**$VERSION can be released.** Approving and merging this PR tags it, which deploys the release environments."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Release app token
+        id: app
+        if: steps.read.outputs.version != '' && github.event_name != 'pull_request'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.release_app_private_key }}
+          permission-contents: write
+
+      # A tag created with the app's token (not GITHUB_TOKEN) starts the
+      # deploy workflows' tag runs.
+      - name: Tag and publish
+        if: steps.read.outputs.version != '' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.read.outputs.version }}
+          COMMIT: ${{ steps.read.outputs.commit }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$COMMIT" > /dev/null
+          url=$(gh api -X POST "repos/$REPO/releases" -f "tag_name=$VERSION" -f "name=$VERSION" \
+            -F generate_release_notes=true --jq .html_url)
+          {
+            echo "### Released $VERSION"
+            echo
+            echo "- Commit \`${COMMIT:0:12}\`"
+            echo "- $url"
+            echo "- The tag starts the infra apply and each service's deploy to the environments that deploy from release tags."
+          } >> "$GITHUB_STEP_SUMMARY"

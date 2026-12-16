@@ -1,0 +1,291 @@
+# Reusable: deploy one already-built image to one environment on ECS.
+#
+# Called from a client repo's deploy-<service>.yml, once per environment.
+# Nothing is built here. The image comes from one of two places:
+#   - an environment that deploys from main: the image archive container-build
+#     made in the same run (artifact, digest, tag);
+#   - an environment that deploys from release tags: the image the source
+#     environment ran for the tagged commit, copied from that environment's
+#     registry (the source_tag_prefix release-resolve finds).
+# Either way it lands in this environment's ECR with its digest unchanged and
+# is deployed by digest, so prod runs byte-for-byte what dev ran.
+#
+# The account, region and source environment come from the GitHub
+# environment's variables (AWS_ACCOUNT_ID, AWS_REGION, SOURCE_ENVIRONMENT,
+# SOURCE_AWS_ACCOUNT_ID), which Jumpstart's github stack sets; inputs of the
+# same meaning override them. Every AWS name comes from Jumpstart's naming
+# rules:
+#   role     aws-<env>-<service>-deploy-role    (trusts this repo's <env> GitHub environment)
+#   image    aws-<env>-<service>-ecr            (immutable tags)
+#   service  aws-<env>-<service>-svc in cluster aws-<env>-app-ecs
+#   task     aws-<env>-<service>-task, container <service>
+# Waits for the rollout; if ECS rolls it back (circuit breaker or an alarm),
+# the job fails.
+name: ecs-deploy
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Service name, as under services in jumpstart.yaml.
+        type: string
+        required: true
+      environment:
+        description: Jumpstart environment, and the GitHub environment of the same name.
+        type: string
+        required: true
+      aws_account_id:
+        description: The environment's workload account ID. Empty reads the GitHub environment's AWS_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      aws_region:
+        description: Empty reads the GitHub environment's AWS_REGION variable, else us-west-2.
+        type: string
+        default: ""
+      artifact:
+        description: container-build's artifact output. Not with source_tag_prefix.
+        type: string
+        default: ""
+      digest:
+        description: container-build's digest output. The deploy fails if ECR doesn't hold exactly this.
+        type: string
+        default: ""
+      tag:
+        description: container-build's tag output.
+        type: string
+        default: ""
+      source_environment:
+        description: For a release environment, the environment its images come from (config releases.source_env). Empty reads the GitHub environment's SOURCE_ENVIRONMENT variable.
+        type: string
+        default: ""
+      source_account_id:
+        description: That environment's workload account ID. Empty reads the GitHub environment's SOURCE_AWS_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      source_tag_prefix:
+        description: release-resolve's tag_prefix output, <commit>-<run id>-. Set for a release environment, never with artifact. The highest attempt with this prefix is the image the source environment ran.
+        type: string
+        default: ""
+      release:
+        description: The release tag, for the job summary.
+        type: string
+        default: ""
+      timeout_minutes:
+        description: How long to wait for the rollout, including blue-green bake time. At most 45.
+        type: number
+        default: 30
+      url:
+        description: Shown on the deployment in GitHub, for example https://api.example.com.
+        type: string
+        default: ""
+    outputs:
+      image:
+        description: The image deployed, by digest.
+        value: ${{ jobs.deploy.outputs.image }}
+      task_definition:
+        description: The task definition revision deployed.
+        value: ${{ jobs.deploy.outputs.task_definition }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.service }} to ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.url }}
+    concurrency:
+      group: jumpstart-deploy-${{ github.repository }}-${{ inputs.environment }}-${{ inputs.service }}
+      cancel-in-progress: false
+    # Covers the push plus the longest rollout wait (timeout_minutes, max 45).
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      task_definition: ${{ steps.release.outputs.arn }}
+    env:
+      SERVICE: ${{ inputs.service }}
+      ENV_NAME: ${{ inputs.environment }}
+      SOURCE_PREFIX: ${{ inputs.source_tag_prefix }}
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.source_tag_prefix == ''
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/image
+
+      - name: AWS sign-in (GitHub OIDC)
+        env:
+          DIGEST: ${{ inputs.digest }}
+          ARTIFACT: ${{ inputs.artifact }}
+          # Inputs win; otherwise the GitHub environment's variables.
+          ACCOUNT: ${{ inputs.aws_account_id || vars.AWS_ACCOUNT_ID }}
+          REGION: ${{ inputs.aws_region || vars.AWS_REGION || 'us-west-2' }}
+          SOURCE_ENV: ${{ inputs.source_environment || vars.SOURCE_ENVIRONMENT }}
+          SOURCE_ACCOUNT: ${{ inputs.source_account_id || vars.SOURCE_AWS_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::No account ID for $ENV_NAME: pass aws_account_id, or set the AWS_ACCOUNT_ID variable of the $ENV_NAME GitHub environment."; exit 1; }
+          [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || { echo "::error::aws_region must be a region name, like us-west-2."; exit 1; }
+          if [ -n "$SOURCE_PREFIX" ]; then
+            [ -z "$ARTIFACT" ] || { echo "::error::Pass artifact or source_tag_prefix, not both."; exit 1; }
+            [[ "$SOURCE_ENV" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::No source environment: pass source_environment, or set the SOURCE_ENVIRONMENT variable of the $ENV_NAME GitHub environment."; exit 1; }
+            [[ "$SOURCE_ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::No source account ID: pass source_account_id, or set the SOURCE_AWS_ACCOUNT_ID variable of the $ENV_NAME GitHub environment."; exit 1; }
+            [[ "$SOURCE_PREFIX" =~ ^[0-9a-f]{40}-[0-9]+-$ ]] || { echo "::error::source_tag_prefix must be release-resolve's tag_prefix output."; exit 1; }
+          else
+            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be a sha256 digest from container-build."; exit 1; }
+          fi
+          {
+            echo "ACCOUNT=$ACCOUNT"
+            echo "REGION=$REGION"
+            echo "SOURCE_ENV=$SOURCE_ENV"
+            echo "SOURCE_ACCOUNT=$SOURCE_ACCOUNT"
+          } >> "$GITHUB_ENV"
+          dir="$RUNNER_TEMP/oidc"
+          mkdir -p "$dir" && chmod 700 "$dir"
+          cat > "$dir/renew.sh" <<'EOS'
+          # GitHub's OIDC tokens last minutes; AWS sessions renew from this file.
+          set -uo pipefail
+          renew() {
+            curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -re .value > "$1.new" && mv "$1.new" "$1"
+          }
+          if [ "${2:-}" = once ]; then renew "$1"; exit; fi
+          while sleep 120; do renew "$1" || true; done
+          EOS
+          bash "$dir/renew.sh" "$dir/token" once
+          nohup bash "$dir/renew.sh" "$dir/token" > /dev/null 2>&1 &
+          {
+            echo "AWS_ROLE_ARN=arn:aws:iam::$ACCOUNT:role/aws-$ENV_NAME-$SERVICE-deploy-role"
+            echo "AWS_WEB_IDENTITY_TOKEN_FILE=$dir/token"
+            echo "AWS_ROLE_SESSION_NAME=deploy-$SERVICE-$GITHUB_RUN_ID"
+            echo "AWS_REGION=$REGION"
+            echo "AWS_DEFAULT_REGION=$REGION"
+          } >> "$GITHUB_ENV"
+
+      # A release environment's image: the newest attempt of the source run,
+      # which is what the source environment deployed last for that commit.
+      - name: Find the released image
+        id: source
+        if: inputs.source_tag_prefix != ''
+        run: |
+          set -euo pipefail
+          src_repo="aws-$SOURCE_ENV-$SERVICE-ecr"
+          aws ecr describe-images --registry-id "$SOURCE_ACCOUNT" --repository-name "$src_repo" \
+            --filter tagStatus=TAGGED --query 'imageDetails[].{d: imageDigest, t: imageTags}' --output json > "$RUNNER_TEMP/source.json"
+          pick=$(jq -r --arg p "$SOURCE_PREFIX" '
+            [ .[] | .d as $d | .t[] | select(startswith($p)) | {d: $d, t: ., a: (.[($p | length):] | tonumber? // -1)} ]
+            | max_by(.a) // empty | "\(.t) \(.d)"' "$RUNNER_TEMP/source.json")
+          if [ -z "$pick" ]; then
+            echo "::error::$src_repo in $SOURCE_ACCOUNT holds no image tagged $SOURCE_PREFIX*. It may have expired (releases.keep_images); release a newer commit."
+            exit 1
+          fi
+          read -r tag digest <<< "$pick"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Unexpected digest $digest."; exit 1; }
+          {
+            echo "tag=$tag"
+            echo "digest=$digest"
+            echo "image=$SOURCE_ACCOUNT.dkr.ecr.$REGION.amazonaws.com/$src_repo@$digest"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $src_repo:$tag ($digest)."
+
+      - name: Push the built image (digest unchanged)
+        id: push
+        env:
+          DIGEST: ${{ steps.source.outputs.digest || inputs.digest }}
+          TAG: ${{ steps.source.outputs.tag || inputs.tag }}
+          SOURCE_IMAGE: ${{ steps.source.outputs.image }}
+        run: |
+          set -euo pipefail
+          registry="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
+          repo="aws-$ENV_NAME-$SERVICE-ecr"
+          have=$(aws ecr describe-images --repository-name "$repo" --image-ids "imageTag=$TAG" \
+            --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)
+          if [ "$have" = "$DIGEST" ]; then
+            echo "ECR already holds $TAG at $DIGEST."
+          elif [ -n "$have" ] && [ "$have" != None ]; then
+            echo "::error::$repo:$TAG already holds $have, not $DIGEST."
+            exit 1
+          else
+            command -v skopeo > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+            aws ecr get-login-password | skopeo login --username AWS --password-stdin "$registry"
+            if [ -n "$SOURCE_IMAGE" ]; then
+              # One ECR login token works for every registry this role may read.
+              aws ecr get-login-password | skopeo login --username AWS --password-stdin "${SOURCE_IMAGE%%/*}"
+              from="docker://$SOURCE_IMAGE"
+            else
+              from="oci-archive:$RUNNER_TEMP/image/image.tar"
+            fi
+            # --preserve-digests fails rather than re-compress, so ECR gets the same bytes.
+            skopeo copy --preserve-digests --multi-arch all "$from" "docker://$registry/$repo:$TAG"
+            have=$(aws ecr describe-images --repository-name "$repo" --image-ids "imageTag=$TAG" \
+              --query 'imageDetails[0].imageDigest' --output text)
+            if [ "$have" != "$DIGEST" ]; then
+              echo "::error::ECR holds $have for $TAG, but the build produced $DIGEST."
+              exit 1
+            fi
+          fi
+          { echo "image=$registry/$repo@$DIGEST"; echo "digest=$DIGEST"; echo "tag=$TAG"; } >> "$GITHUB_OUTPUT"
+
+      - name: Register a task definition revision
+        id: release
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+        run: |
+          set -euo pipefail
+          family="aws-$ENV_NAME-$SERVICE-task"
+          aws ecs describe-task-definition --task-definition "$family" --query taskDefinition --output json > "$RUNNER_TEMP/current.json"
+          if ! jq -e --arg name "$SERVICE" '.containerDefinitions | any(.name == $name)' "$RUNNER_TEMP/current.json" > /dev/null; then
+            echo "::error::Task definition $family has no container named $SERVICE."
+            exit 1
+          fi
+          jq --arg name "$SERVICE" --arg image "$IMAGE" '
+            .containerDefinitions |= map(if .name == $name then .image = $image else . end)
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .deregisteredAt)' \
+            "$RUNNER_TEMP/current.json" > "$RUNNER_TEMP/next.json"
+          arn=$(aws ecs register-task-definition --cli-input-json "file://$RUNNER_TEMP/next.json" --query taskDefinition.taskDefinitionArn --output text)
+          echo "arn=$arn" >> "$GITHUB_OUTPUT"
+          echo "Registered $arn"
+
+      - name: Roll out
+        env:
+          ARN: ${{ steps.release.outputs.arn }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ steps.push.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cluster="aws-$ENV_NAME-app-ecs"
+          svc="aws-$ENV_NAME-$SERVICE-svc"
+          aws ecs update-service --cluster "$cluster" --service "$svc" --task-definition "$ARN" --query service.serviceName --output text
+          minutes=$(( TIMEOUT_MINUTES > 45 ? 45 : TIMEOUT_MINUTES ))
+          deadline=$(( $(date +%s) + minutes * 60 ))
+          # Stable means one deployment left and every task running. The
+          # waiter gives up after 10 minutes, so loop it to the deadline.
+          until aws ecs wait services-stable --cluster "$cluster" --services "$svc" 2>/dev/null; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::$svc did not settle within $minutes minutes."
+              exit 1
+            fi
+            sleep 5
+          done
+          # A rollback also ends stable, on the old revision.
+          live=$(aws ecs describe-services --cluster "$cluster" --services "$svc" \
+            --query "services[0].deployments[?status=='PRIMARY'].taskDefinition | [0]" --output text)
+          if [ "$live" != "$ARN" ]; then
+            echo "::error::ECS rolled back to $live. Check the service events and alarms."
+            exit 1
+          fi
+          {
+            echo "### ✅ $SERVICE deployed to $ENV_NAME${RELEASE:+ ($RELEASE)}"
+            echo
+            echo "- Image \`$DIGEST\` (tag \`$TAG\`)"
+            [ -z "$SOURCE_PREFIX" ] || echo "- The image $SOURCE_ENV ran for this release, copied from its registry"
+            echo "- Task definition \`${ARN##*/}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

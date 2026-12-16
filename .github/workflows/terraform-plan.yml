@@ -1,0 +1,408 @@
+# Reusable: plan every Terraform stack under infra/ on a pull request.
+#
+# Called from a client repo's .github/workflows/infra-plan.yml. Two kinds of
+# job, side by side:
+#   scan   Trivy checks the client's Terraform and looks for committed
+#          secrets. It holds no credentials at all.
+#   plan   one job per stack. Signs in with GitHub OIDC: the management
+#          account as aws-mgmt-terraform-plan-role (state and the org), and
+#          each member account a stack touches as that account's own
+#          aws-<scope>-terraform-plan-role. All read-only.
+# The plan goes to the job summary and to one PR comment per stack, updated
+# in place on every push. Also used nightly with fail_on_changes for drift,
+# and on a release PR to show what the release will apply to the
+# environments that deploy from release tags (only_envs, ref).
+name: terraform-plan
+
+on:
+  workflow_call:
+    inputs:
+      aws_account_id:
+        description: The client's AWS management account ID (holds the state bucket and CI roles). Empty reads the repository's AWS_MGMT_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      aws_region:
+        description: Primary region (client.regions.primary in jumpstart.yaml). Empty reads the repository's AWS_REGION variable, else us-west-2.
+        type: string
+        default: ""
+      infra_dir:
+        description: Folder that holds jumpstart.yaml and the stacks.
+        type: string
+        default: infra
+      stacks:
+        description: Space-separated stack folders relative to infra_dir. Empty plans every folder that has a backend.hcl.
+        type: string
+        default: ""
+      skip_envs:
+        description: Environments whose stacks to leave out, space-separated. A stack belongs to an environment when one of its path segments is the environment's name (envs/prod, services/api/prod).
+        type: string
+        default: ""
+      only_envs:
+        description: Plan only these environments' stacks, space-separated. Foundation stacks are left out.
+        type: string
+        default: ""
+      ref:
+        description: Commit, branch or tag to plan. Empty plans the commit the workflow runs on (a PR's merge commit). Nightly drift passes the latest release tag for release environments.
+        type: string
+        default: ""
+      terraform_version:
+        description: Terraform version. Jumpstart bumps this in its releases.
+        type: string
+        default: "1.17.2"
+      fail_on_changes:
+        description: Fail when any stack has changes. For scheduled drift checks.
+        type: boolean
+        default: false
+      comment_on_pr:
+        description: Post or update one comment per stack on the pull request.
+        type: boolean
+        default: true
+      scan_fail_on:
+        description: Fail the scan at this severity or above (CRITICAL, HIGH or MEDIUM). Empty reports without failing.
+        type: string
+        default: CRITICAL
+      gcp_workload_identity_provider:
+        description: Google Workload Identity provider for the identity stack. Empty skips Google sign-in.
+        type: string
+        default: ""
+      gcp_service_account:
+        description: Google service account the identity stack impersonates.
+        type: string
+        default: ""
+    # Read-only credentials for the github and cloudflare stacks. Pull
+    # request plans must never hold write access.
+    secrets:
+      cloudflare_api_token:
+        required: false
+      github_app_id:
+        required: false
+      github_app_installation_id:
+        required: false
+      github_app_private_key:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # Pinned by digest: Trivy's own release tags were hijacked in March 2026.
+  # Bump deliberately, a few weeks after a release.
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+
+jobs:
+  stacks:
+    name: Find stacks
+    runs-on: ubuntu-24.04
+    # Pull requests from forks get no OIDC token and must never reach these roles.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    outputs:
+      list: ${{ steps.find.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+      - id: find
+        env:
+          INFRA_DIR: ${{ inputs.infra_dir }}
+          STACKS: ${{ inputs.stacks }}
+          SKIP_ENVS: ${{ inputs.skip_envs }}
+          ONLY_ENVS: ${{ inputs.only_envs }}
+        run: |
+          set -euo pipefail
+          if [ -n "$STACKS" ]; then
+            read -ra wanted <<< "$STACKS"
+            list=$(printf '%s\n' "${wanted[@]}")
+          else
+            list=$(cd "$INFRA_DIR" && find . -name backend.hcl -not -path '*/.terraform/*' -printf '%h\n' | sed 's|^\./||' | sort)
+          fi
+          # A stack belongs to an environment when one of its path segments
+          # is the environment's name: envs/prod, services/api/prod.
+          read -ra skip_envs <<< "$SKIP_ENVS"
+          read -ra only_envs <<< "$ONLY_ENVS"
+          in_envs() {
+            local s="/$1/" e
+            shift
+            for e in "$@"; do [[ "$s" == *"/$e/"* ]] && return 0; done
+            return 1
+          }
+          kept=""
+          while IFS= read -r st; do
+            [ -n "$st" ] || continue
+            if [ "${#only_envs[@]}" -gt 0 ] && ! in_envs "$st" "${only_envs[@]}"; then continue; fi
+            if [ "${#skip_envs[@]}" -gt 0 ] && in_envs "$st" "${skip_envs[@]}"; then continue; fi
+            kept+="$st"$'\n'
+          done <<< "$list"
+          json=$(printf '%s' "$kept" | jq -R . | jq -cs 'map(select(length > 0))')
+          echo "list=$json" >> "$GITHUB_OUTPUT"
+          echo "Stacks: $json"
+
+  scan:
+    name: Scan Terraform and secrets
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # No cloud credentials and no secrets: a compromised scanner gets nothing.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+
+      - name: Scanner cache key
+        id: day
+        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trivy-cache
+          key: trivy-${{ runner.os }}-${{ steps.day.outputs.day }}
+          restore-keys: trivy-${{ runner.os }}-
+
+      - name: Trivy
+        env:
+          SCAN_DIRS: ${{ inputs.infra_dir }} .github
+          FAIL_ON: ${{ inputs.scan_fail_on }}
+          CACHE: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/trivy-out"
+          mkdir -p "$out" "$CACHE"
+          read -ra dirs <<< "$SCAN_DIRS"
+          # Jumpstart's own modules are scanned in Jumpstart's CI; here, only
+          # this repo's code counts.
+          scanners=misconfig,secret
+          args=(fs --scanners "$scanners" --format json --quiet --tf-exclude-downloaded-modules)
+          [ -f .trivyignore.yaml ] && args+=(--ignorefile .trivyignore.yaml)
+          : > "$out/findings.json"
+          for d in "${dirs[@]}"; do
+            [ -d "$d" ] || continue
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$out:/out" -v "$CACHE:/cache" -w /src \
+              "$TRIVY_IMAGE" "${args[@]}" --cache-dir /cache --output /out/report.json "$d"
+            jq -c '.Results[]? | .Target as $t |
+              ((.Misconfigurations // [])[] | {sev: .Severity, id: (.AVDID // .ID), title: .Title, at: "\($t):\(.CauseMetadata.StartLine // "")"}),
+              ((.Secrets // [])[] | {sev: .Severity, id: .RuleID, title: .Title, at: "\($t):\(.StartLine // "")"})' \
+              "$out/report.json" >> "$out/findings.json"
+          done
+          rank='{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1}'
+          {
+            echo "## Trivy: Terraform and secrets"
+            echo
+            if [ -s "$out/findings.json" ]; then
+              echo "| Severity | Check | Where | Finding |"
+              echo "| --- | --- | --- | --- |"
+              jq -rs --argjson r "$rank" 'unique | sort_by(-($r[.sev] // 0)) | .[] | "| \(.sev) | \(.id) | `\(.at)` | \(.title) |"' "$out/findings.json"
+              echo
+              echo "Fix it, or put \`#trivy:ignore:<check>\` above the resource with the reason."
+            else
+              echo "No findings."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$FAIL_ON" ]; then
+            over=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select(($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
+            if [ "$over" -gt 0 ]; then
+              echo "::error title=Trivy::$over finding(s) at $FAIL_ON or above. See the job summary."
+              exit 1
+            fi
+          fi
+
+  plan:
+    name: Plan ${{ matrix.stack }}
+    needs: stacks
+    if: needs.stacks.outputs.list != '[]'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: ${{ fromJSON(needs.stacks.outputs.list) }}
+    env:
+      STACK: ${{ matrix.stack }}
+      STACK_DIR: ${{ inputs.infra_dir }}/${{ matrix.stack }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token }}
+      GITHUB_APP_ID: ${{ secrets.github_app_id }}
+      GITHUB_APP_INSTALLATION_ID: ${{ secrets.github_app_installation_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Provider cache
+        run: |
+          mkdir -p "$HOME/.terraform.d/plugin-cache"
+          echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+
+      # Terraform checks cached providers against the committed lock files.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.terraform.d/plugin-cache
+          key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
+          restore-keys: terraform-${{ runner.os }}-${{ runner.arch }}-
+
+      # One token file, renewed in the background for the whole job. The
+      # management account uses it through AWS_ROLE_ARN; each member-account
+      # provider uses it with its own role (TF_VAR_ci_role, TF_VAR_oidc_token_file).
+      - name: AWS sign-in (GitHub OIDC)
+        env:
+          ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
+          REGION: ${{ inputs.aws_region || vars.AWS_REGION || 'us-west-2' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::No management account ID: pass aws_account_id, or set the repository's AWS_MGMT_ACCOUNT_ID variable."
+            exit 1
+          fi
+          ROLE_ARN="arn:aws:iam::$ACCOUNT_ID:role/aws-mgmt-terraform-plan-role"
+          dir="$RUNNER_TEMP/oidc"
+          mkdir -p "$dir" && chmod 700 "$dir"
+          cat > "$dir/renew.sh" <<'EOS'
+          # GitHub's OIDC tokens last minutes; AWS sessions renew from this file.
+          set -uo pipefail
+          renew() {
+            curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -re .value > "$1.new" && mv "$1.new" "$1"
+          }
+          if [ "${2:-}" = once ]; then renew "$1"; exit; fi
+          while sleep 120; do renew "$1" || true; done
+          EOS
+          bash "$dir/renew.sh" "$dir/token" once
+          nohup bash "$dir/renew.sh" "$dir/token" > /dev/null 2>&1 &
+          {
+            echo "AWS_ROLE_ARN=$ROLE_ARN"
+            echo "AWS_WEB_IDENTITY_TOKEN_FILE=$dir/token"
+            echo "AWS_ROLE_SESSION_NAME=plan-$GITHUB_RUN_ID"
+            echo "AWS_REGION=$REGION"
+            echo "AWS_DEFAULT_REGION=$REGION"
+            echo "TF_VAR_ci_role=plan"
+            echo "TF_VAR_oidc_token_file=$dir/token"
+          } >> "$GITHUB_ENV"
+          AWS_ROLE_ARN="$ROLE_ARN" AWS_WEB_IDENTITY_TOKEN_FILE="$dir/token" AWS_ROLE_SESSION_NAME=check \
+            aws sts get-caller-identity --query Arn --output text
+
+      - name: Google sign-in (identity stack only)
+        if: inputs.gcp_workload_identity_provider != '' && contains(matrix.stack, 'identity')
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
+          service_account: ${{ inputs.gcp_service_account }}
+
+      # The GitHub provider reads the key itself, not a path, from
+      # GITHUB_APP_PEM_FILE.
+      - name: GitHub App key (github stack only)
+        if: contains(matrix.stack, 'github')
+        env:
+          KEY: ${{ secrets.github_app_private_key }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEY" ]; then
+            {
+              echo "GITHUB_APP_PEM_FILE<<__JUMPSTART_PEM__"
+              printf '%s\n' "$KEY"
+              echo "__JUMPSTART_PEM__"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Format
+        run: terraform -chdir="$STACK_DIR" fmt -check -diff
+
+      - name: Init
+        run: terraform -chdir="$STACK_DIR" init -backend-config=backend.hcl -lock-timeout=5m
+
+      - name: Validate
+        run: terraform -chdir="$STACK_DIR" validate -no-color
+
+      - name: Plan
+        id: plan
+        run: |
+          set +e -uo pipefail  # the runner starts bash with -e; plan exits 2 when it has changes
+          terraform -chdir="$STACK_DIR" plan -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan > "$RUNNER_TEMP/plan.log" 2>&1
+          code=$?
+          cat "$RUNNER_TEMP/plan.log"
+          if [ "$code" -eq 1 ]; then
+            echo "outcome=failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          terraform -chdir="$STACK_DIR" show -no-color tfplan > "$RUNNER_TEMP/plan.txt"
+          # The JSON plan holds sensitive values in clear: read it here, never upload it.
+          terraform -chdir="$STACK_DIR" show -json tfplan > "$RUNNER_TEMP/plan.json"
+          jq -r '[.resource_changes[]? | .change.actions | join(",")] |
+            "add=\(map(select(. == "create")) | length) change=\(map(select(. == "update")) | length) replace=\(map(select(. == "delete,create" or . == "create,delete")) | length) destroy=\(map(select(. == "delete")) | length)"' \
+            "$RUNNER_TEMP/plan.json" | tr ' ' '\n' >> "$GITHUB_OUTPUT"
+          jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | .address' "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/deletes.txt"
+          rm -f "$RUNNER_TEMP/plan.json"
+          echo "outcome=$([ "$code" -eq 2 ] && echo changes || echo none)" >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        if: always() && steps.plan.outputs.outcome != ''
+        env:
+          OUTCOME: ${{ steps.plan.outputs.outcome }}
+          ADD: ${{ steps.plan.outputs.add }}
+          CHANGE: ${{ steps.plan.outputs.change }}
+          REPLACE: ${{ steps.plan.outputs.replace }}
+          DESTROY: ${{ steps.plan.outputs.destroy }}
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/comment.md"
+          fence='```'
+          {
+            echo "<!-- jumpstart-plan:$STACK -->"
+            case "$OUTCOME" in
+              failed)  echo "### ❌ \`$STACK\`: plan failed" ;;
+              none)    echo "### ✅ \`$STACK\`: no changes" ;;
+              changes) echo "### \`$STACK\`: $ADD to add, $CHANGE to change, $REPLACE to replace, $DESTROY to destroy" ;;
+            esac
+            if [ -s "$RUNNER_TEMP/deletes.txt" ]; then
+              echo
+              echo "**⚠️ Destroys or replaces:** read these before approving. Apply refuses them unless run by hand with allow_destroy."
+              echo
+              while IFS= read -r address; do echo "- ${fence:0:1}${address}${fence:0:1}"; done < "$RUNNER_TEMP/deletes.txt"
+            fi
+            echo
+            echo "<details><summary>Plan output</summary>"
+            echo
+            echo "$fence"
+            src="$RUNNER_TEMP/plan.txt"; [ -f "$src" ] || src="$RUNNER_TEMP/plan.log"
+            head -c 60000 "$src"
+            echo "$fence"
+            echo "</details>"
+            echo
+            commit=$(git rev-parse --short=7 HEAD)
+            echo "_Commit ${commit}, run [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})._"
+          } > "$body"
+          cat "$body" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on the pull request
+        if: always() && inputs.comment_on_pr && github.event_name == 'pull_request' && steps.plan.outputs.outcome != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          marker="<!-- jumpstart-plan:$STACK -->"
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq ".[] | select(.body | startswith(\"$marker\")) | .id")
+          id=${ids%%$'\n'*}
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
+          fi
+
+      - name: Fail on drift
+        if: inputs.fail_on_changes && steps.plan.outputs.outcome == 'changes'
+        run: |
+          echo "::error title=Drift in $STACK::Live infrastructure no longer matches the code. See the job summary."
+          exit 1
