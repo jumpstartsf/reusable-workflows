@@ -3,6 +3,14 @@
 Callers use `@latest`, which moves to each release once it has run on a
 sandbox client. Each release below is also an immutable tag `vX.Y.Z`.
 
+## v1.1.0
+
+- Runner classes: every job runs on the label its class (`light`,
+  `terraform`, `docker`, `build`) has in the caller's `JUMPSTART_RUNNERS`
+  repository variable, and on the `runner` input when the variable or the
+  class is missing. `{0}` and `{1}` in a label become the run ID and attempt,
+  for CodeBuild-hosted runners. No change for callers without the variable.
+
 ## v1.0.0 (unreleased)
 
 - New `jumpstart-report.yml`: the nightly Google and Cloudflare status report

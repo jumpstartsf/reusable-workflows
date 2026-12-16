@@ -52,7 +52,7 @@ permissions:
 jobs:
   report:
     name: report
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     permissions:

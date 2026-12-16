@@ -74,7 +74,7 @@ on:
         type: string
         default: ""
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS).
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
         type: string
         default: ubuntu-24.04
       timeout_minutes:
@@ -107,7 +107,7 @@ env:
 jobs:
   stacks:
     name: Find stacks
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     # Pull requests from forks get no OIDC token and must never reach these roles.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -155,7 +155,7 @@ jobs:
 
   scan:
     name: Scan Terraform and secrets
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # No cloud credentials and no secrets: a compromised scanner gets nothing.
@@ -229,7 +229,7 @@ jobs:
     name: Plan ${{ matrix.stack }}
     needs: stacks
     if: needs.stacks.outputs.list != '[]'
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read

@@ -24,7 +24,7 @@ on:
         type: string
         default: CRITICAL
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS).
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
         type: string
         default: ubuntu-24.04
       timeout_minutes:
@@ -42,7 +42,7 @@ env:
 jobs:
   test:
     name: Format, validate, test
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
       TF_IN_AUTOMATION: "true"
@@ -122,7 +122,7 @@ jobs:
 
   scan:
     name: Scan modules and secrets
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     permissions:
       contents: read

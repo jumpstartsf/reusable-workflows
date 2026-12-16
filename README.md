@@ -170,8 +170,29 @@ root.
 
 | Input | Default | Notes |
 | --- | --- | --- |
-| `runner` | `ubuntu-24.04` | Runner label for the jobs (`scan_runner` for `container-build`'s scan). A self-hosted runner needs the tools of GitHub's image |
+| `runner` | `ubuntu-24.04` | Runner label for the jobs (`scan_runner` for `container-build`'s scan). A self-hosted runner needs the tools of GitHub's image. A class in `JUMPSTART_RUNNERS` overrides it |
 | `timeout_minutes` | per workflow | `terraform-plan` (60, per stack), `terraform-apply` (360), `terraform-module-test` (60). `ecs-deploy`'s is the rollout wait |
+
+### Runner classes
+
+Every job belongs to one class. When the caller's repository has a
+`JUMPSTART_RUNNERS` variable, a job runs on the label its class names there,
+and on the workflow's `runner` (or `scan_runner`) input otherwise. Jumpstart's
+github stack sets the variable from `ci.runners` in `jumpstart.yaml`; with
+the default `github` package it sets nothing, and every job runs where it
+does today.
+
+| Class | Jobs | Needs |
+| --- | --- | --- |
+| `light` | `access-approval`, `access-cleanup`, `jumpstart-report`, `release-resolve`, `release-tag`, `secret-scan`, `terraform-plan`'s stack list | No Docker, no root, under 15 minutes |
+| `terraform` | `terraform-plan`'s plans, `terraform-apply`, `terraform-module-test`'s tests | Can run for an hour; holds state locks |
+| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test` and `container-build`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
+| `build` | `container-build`'s build and test | Docker, native arm64 |
+
+The variable is a JSON object from class to one runner label, for example
+`{"light":"codebuild-aws-shared-ci-light-cb-{0}-{1}"}`. `{0}` and `{1}` become
+the run ID and attempt, which a CodeBuild-hosted runner's label must carry.
+A class that is missing uses the input.
 
 AWS regions in GovCloud (`us-gov-*`) work; role ARNs use the region's
 partition. China regions are refused.
