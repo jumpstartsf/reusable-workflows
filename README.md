@@ -297,12 +297,15 @@ Caller permissions: `contents: read`, `actions: read`.
 | `release_file` | `release.yaml` | `version: vX.Y.Z` and, optionally, `commit:` (a commit of `main`; default the merge commit) |
 | `app_client_id` | required | Client ID of the release GitHub App |
 | `environment` | `release` | GitHub environment holding `RELEASE_APP_PRIVATE_KEY`; deploys from `main` only |
+| `tag` | `true` | Tag and publish here. `false`: only check, and output `release` and `commit` for the caller to tag in its own job in the `release` environment. Callers in another org than this repo need `false`: GitHub gives a cross-org called workflow none of the environment's secrets, and `secrets: inherit` doesn't cross orgs |
 | `wait_minutes` | `30` | How long to wait for deploy and infra apply runs still going on `main` |
 
 The app's key is read from the `environment`'s secret
 `RELEASE_APP_PRIVATE_KEY`, never a repository secret, because pull requests
-can read repository secrets. The caller passes `secrets: inherit`: without it
-GitHub hands a called workflow empty environment secrets. The app needs Contents write on the code repo
+can read repository secrets. A caller in the same org passes `secrets: inherit`:
+without it GitHub hands a called workflow empty environment secrets. A caller
+in another org (every client) sets `tag: false` and tags in its own job in
+the `release` environment, as the starter's `release.yml` does. The app needs Contents write on the code repo
 only, and Jumpstart's tag ruleset lets only it create release tags. It
 refuses a version that isn't semver, already exists or isn't higher than
 every release tag, a commit not on `main`, and any workflow that calls

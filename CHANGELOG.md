@@ -10,7 +10,10 @@ are on the GitHub release (README, "Releases and `v1`"). Callers use `@v1`.
   Callers move from `@latest` or a SHA to `@v1`.
 - `release-tag.yml` reads `RELEASE_APP_PRIVATE_KEY` from the `release`
   environment and no longer declares a `release_app_private_key` secret,
-  which came through empty. Callers pass `secrets: inherit`.
+  which came through empty. Callers in the same org pass `secrets: inherit`.
+- `release-tag.yml` takes `tag` (default `true`). Clients, which call it from
+  another org and so can't pass `secrets: inherit`, set `tag: false` and tag
+  in their own `release` environment job (Jumpstart starter's `release.yml`).
 
 ## v1.1.0
 
