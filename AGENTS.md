@@ -26,7 +26,10 @@ this file adds what is specific to this repo.
   permissions.
 - Expressions have no arithmetic. Do sums in the script.
 - Names of AWS roles, repositories, clusters and services come from the
-  `iac-devops` naming rules. Never add an input for a name Jumpstart derives.
+  `iac-devops` naming rules by default. A client with other names overrides
+  them through optional inputs (`role_name`, `ecr_repository`, `cluster`, ...)
+  that default to empty, meaning the derived name. Validate every override
+  against the AWS name rules before using it.
 - Checkout always uses `persist-credentials: false`.
 - Write credentials (apply, deploy) only ever come from a GitHub environment
   that deploys from `main`, or, for an environment that deploys from release

@@ -43,6 +43,10 @@ on:
         description: How long to wait for deploy runs still going on main.
         type: number
         default: 30
+      runner:
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS).
+        type: string
+        default: ubuntu-24.04
     # Read from the environment above; the caller passes nothing.
     secrets:
       release_app_private_key:
@@ -65,7 +69,7 @@ permissions:
 jobs:
   tag:
     name: ${{ github.event_name == 'pull_request' && 'Check the release' || 'Tag the release' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
     # A PR run checks only, so it never gets the release app's key.
     environment: ${{ github.event_name != 'pull_request' && inputs.environment || '' }}
     concurrency:

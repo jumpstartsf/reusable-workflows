@@ -5,6 +5,26 @@ sandbox client. Each release below is also an immutable tag `vX.Y.Z`.
 
 ## v1.0.0 (unreleased)
 
+- Name overrides: `ecs-deploy.yml` takes `role_name`, `ecr_repository`,
+  `source_ecr_repository`, `task_family`, `container_name`, `cluster` and
+  `ecs_service`; `terraform-plan.yml` and `terraform-apply.yml` take
+  `role_name`. Empty keeps Jumpstart's names. Each is validated.
+- `access-approval.yml`: on a pull request, the config module's source is
+  read from the base branch, so a PR can no longer point the approval check
+  at a module of its own (it could set its own approvers). A PR that changes
+  the source gets a warning. A failed `init` now prints why.
+- `terraform-plan.yml`, `terraform-apply.yml`, `access-approval.yml`: optional
+  secret `modules_ssh_key`, a read-only deploy key for Jumpstart's private
+  modules. Kept in `RUNNER_TEMP`, checked, and used with GitHub's published
+  host keys only.
+- Every workflow: `runner` input (`scan_runner` in `container-build`) for
+  larger or self-hosted runners. `terraform-plan`, `terraform-apply` and
+  `terraform-module-test`: every job has a timeout, the main one set by
+  `timeout_minutes`.
+- `terraform-plan`, `terraform-apply`: `aws_region` is validated. Role ARNs
+  use the region's partition, so GovCloud regions work; China regions fail
+  with a clear error.
+- `terraform-plan`: the PR comment step edits only its own comments.
 - `terraform-apply.yml`, `terraform-plan.yml`, `terraform-module-test.yml`:
   the loops that read exit codes now turn off `-e`. The runner starts
   `bash -e`, so `plan -detailed-exitcode` returning 2 (changes to make)

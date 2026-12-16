@@ -20,9 +20,10 @@ jobs:
       - name: actionlint and shellcheck
         env:
           ACTIONLINT_VERSION: "1.7.12"
+          SHELLCHECK_VERSION: "0.12.0.1"
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet "actionlint-py==${ACTIONLINT_VERSION}.*" shellcheck-py
+          python3 -m pip install --quiet "actionlint-py==${ACTIONLINT_VERSION}.*" "shellcheck-py==${SHELLCHECK_VERSION}"
           actionlint -color
 
   # This repo's commits, scanned for secrets with its own reusable workflow.
