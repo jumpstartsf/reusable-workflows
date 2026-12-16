@@ -12,6 +12,8 @@
 #               (the Directory API, as the identity stack's terraform_admin,
 #               with the admin.directory.user scope the client already granted)
 #   Cloudflare  zones: SSL mode, minimum TLS, Always Use HTTPS, DNSSEC
+#               tunnels: status, and per replica its cloudflared version,
+#               platform and edge locations (needs Cloudflare Tunnel Read)
 #
 # With jumpstart.mode: self-managed in jumpstart.yaml it writes nothing and
 # succeeds. A part whose credentials aren't passed is left out. A part that
@@ -235,12 +237,47 @@ jobs:
                   report["cloudflare"] = {"zones": sorted(out, key=lambda z: z["name"])}
               except Exception as e:
                   report["errors"].append(f"cloudflare: {type(e).__name__}: {e}")
+              # Tunnels (Jumpstart's docs/tunnels.md), apart from zones: an
+              # older read token without Cloudflare Tunnel Read records one
+              # error here and keeps the zones.
+              try:
+                  base = "https://api.cloudflare.com/client/v4"
+                  tunnels, page = [], 1
+                  while True:
+                      data = get(f"{base}/accounts/{account}/cfd_tunnel?is_deleted=false&per_page=50&page={page}", cf)
+                      tunnels += data.get("result", [])
+                      if page >= data.get("result_info", {}).get("total_pages", 1):
+                          break
+                      page += 1
+                  out = []
+                  for t in tunnels:
+                      # One connector per replica; each holds several edge connections.
+                      replicas = {}
+                      for c in t.get("connections") or []:
+                          r = replicas.setdefault(c.get("client_id"), {
+                              "version": c.get("client_version"),
+                              "opened_at": c.get("opened_at"),
+                              "edge": [],
+                          })
+                          if c.get("colo_name"):
+                              r["edge"].append(c["colo_name"])
+                      out.append({
+                          "name": t.get("name"),
+                          "id": t.get("id"),
+                          "status": t.get("status"),
+                          "replicas": len(replicas),
+                          "connectors": [{**r, "edge": sorted(set(r["edge"]))} for r in replicas.values()],
+                      })
+                  report.setdefault("cloudflare", {})["tunnels"] = sorted(out, key=lambda t: t["name"] or "")
+              except Exception as e:
+                  report["errors"].append(f"cloudflare tunnels: {type(e).__name__}: {e}")
 
           with open(os.environ["OUT"], "w", encoding="utf-8") as f:
               json.dump(report, f, indent=2)
           g = report.get("google", {})
           print(f"google: {g.get('active', '-')} active, {len(g.get('without_2sv', []))} without 2SV; "
-                f"cloudflare: {len(report.get('cloudflare', {}).get('zones', []))} zones; errors: {len(report['errors'])}")
+                f"cloudflare: {len(report.get('cloudflare', {}).get('zones', []))} zones, "
+                f"{len(report.get('cloudflare', {}).get('tunnels', []))} tunnels; errors: {len(report['errors'])}")
           PY
 
       - name: Keep the report
