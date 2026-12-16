@@ -148,7 +148,9 @@ immutable and a rebuild produces a new digest.
 ## Scanning
 
 Trivy runs from its container image pinned by digest
-(`aquasec/trivy:0.76.2@sha256:...`), never from `trivy-action` or a moving
+(`ghcr.io/aquasecurity/trivy:0.76.2@sha256:...`, the same digest Docker Hub
+serves, pulled from GitHub's registry so Docker Hub's limits can't fail a
+scan), never from `trivy-action` or a moving
 tag: in March 2026 attackers force-pushed nearly every `trivy-action` and
 `setup-trivy` tag and published a poisoned binary. Every scan job also runs
 without cloud credentials or secrets, so even a compromised scanner gets
