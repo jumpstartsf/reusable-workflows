@@ -5,6 +5,7 @@ sandbox client. Each release below is also an immutable tag `vX.Y.Z`.
 
 ## v1.0.0 (unreleased)
 
+- Licensed under the Elastic License 2.0 (`LICENSE`).
 - Name overrides: `ecs-deploy.yml` takes `role_name`, `ecr_repository`,
   `source_ecr_repository`, `task_family`, `container_name`, `cluster` and
   `ecs_service`; `terraform-plan.yml` and `terraform-apply.yml` take
