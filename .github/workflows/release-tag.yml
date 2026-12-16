@@ -39,6 +39,10 @@ on:
         description: GitHub environment that holds RELEASE_APP_PRIVATE_KEY and deploys from main only.
         type: string
         default: release
+      tag:
+        description: Create the tag and GitHub release here. A caller in another org than this repo sets false and tags in its own job in the release environment (GitHub hands a cross-org called workflow no environment secrets); this workflow then only checks and outputs release and commit.
+        type: boolean
+        default: true
       wait_minutes:
         description: How long to wait for deploy runs still going on main.
         type: number
@@ -49,7 +53,9 @@ on:
         default: ubuntu-24.04
     # No secrets: RELEASE_APP_PRIVATE_KEY is read from the environment above.
     # GitHub only exposes an environment's secrets to a called workflow when
-    # the caller passes `secrets: inherit` (actions/runner#4453).
+    # the caller passes `secrets: inherit` (actions/runner#4453), which works
+    # only within one org. Callers in other orgs set tag: false and tag in
+    # their own job in the release environment (the starter's release.yml).
     outputs:
       release:
         description: The tag created (on a PR, the tag the merge will create), or empty when the file asks for no release.
@@ -70,7 +76,7 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && 'Check the release' || 'Tag the release' }}
     runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     # A PR run checks only, so it never gets the release app's key.
-    environment: ${{ github.event_name != 'pull_request' && inputs.environment || '' }}
+    environment: ${{ github.event_name != 'pull_request' && inputs.tag && inputs.environment || '' }}
     concurrency:
       group: jumpstart-release-${{ github.repository }}-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
       cancel-in-progress: false
@@ -403,9 +409,19 @@ jobs:
             echo "**$VERSION can be released.** Approving and merging this PR tags it, which deploys the release environments."
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Ready for the caller to tag
+        if: steps.read.outputs.version != '' && github.event_name != 'pull_request' && !inputs.tag
+        env:
+          VERSION: ${{ steps.read.outputs.version }}
+        run: |
+          {
+            echo
+            echo "**$VERSION passed every check.** The calling workflow tags it in its release environment (tag: false)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Release app token
         id: app
-        if: steps.read.outputs.version != '' && github.event_name != 'pull_request'
+        if: steps.read.outputs.version != '' && github.event_name != 'pull_request' && inputs.tag
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ inputs.app_client_id }}
@@ -415,7 +431,7 @@ jobs:
       # A tag created with the app's token (not GITHUB_TOKEN) starts the
       # deploy workflows' tag runs.
       - name: Tag and publish
-        if: steps.read.outputs.version != '' && github.event_name != 'pull_request'
+        if: steps.read.outputs.version != '' && github.event_name != 'pull_request' && inputs.tag
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           VERSION: ${{ steps.read.outputs.version }}
