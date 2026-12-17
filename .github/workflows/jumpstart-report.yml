@@ -11,9 +11,14 @@
 #   Google      users: suspended, 2-Step Verification, admin, last sign-in
 #               (the Directory API, as the identity stack's terraform_admin,
 #               with the admin.directory.user scope the client already granted)
-#   Cloudflare  zones: SSL mode, minimum TLS, Always Use HTTPS, DNSSEC
-#               tunnels: status, and per replica its cloudflared version,
-#               platform and edge locations (needs Cloudflare Tunnel Read)
+#   Cloudflare  zones: plan, SSL mode, minimum TLS, TLS 1.3, Always Use HTTPS,
+#               automatic HTTPS rewrites, HSTS, DNSSEC, Bot Fight Mode, and
+#               DNS record counts by type
+#               tunnels: status, the hostnames each publishes, and per
+#               replica its cloudflared version and edge locations
+#               Pages: each project's domains and latest production deploy
+#               Access: each app's name, domain, type and session length
+#               (all within the terraform read-only token's permissions)
 #
 # With jumpstart.mode: self-managed in jumpstart.yaml it writes nothing and
 # succeeds. A part whose credentials aren't passed is left out. A part that
@@ -225,14 +230,28 @@ jobs:
                   out = []
                   for z in zones:
                       setting = lambda name: get(f"{base}/zones/{z['id']}/settings/{name}", cf).get("result", {}).get("value")
+                      # Each extra read is optional: an older token without the
+                      # permission leaves that field null instead of the zone out.
+                      def maybe(read):
+                          try:
+                              return read()
+                          except Exception:
+                              return None
+                      hsts = maybe(lambda: (setting("security_header") or {}).get("strict_transport_security", {}).get("enabled"))
+                      records = maybe(lambda: [r.get("type") for r in get(f"{base}/zones/{z['id']}/dns_records?per_page=500", cf).get("result", [])])
                       out.append({
                           "name": z["name"],
                           "status": z.get("status"),
                           "plan": z.get("plan", {}).get("name"),
                           "ssl": setting("ssl"),
                           "min_tls_version": setting("min_tls_version"),
+                          "tls_1_3": maybe(lambda: setting("tls_1_3")),
                           "always_use_https": setting("always_use_https"),
+                          "automatic_https_rewrites": maybe(lambda: setting("automatic_https_rewrites")),
+                          "hsts": hsts,
                           "dnssec": get(f"{base}/zones/{z['id']}/dnssec", cf).get("result", {}).get("status"),
+                          "bot_fight_mode": maybe(lambda: get(f"{base}/zones/{z['id']}/bot_management", cf).get("result", {}).get("fight_mode")),
+                          "dns_records": None if records is None else {t: records.count(t) for t in sorted(set(records))},
                       })
                   report["cloudflare"] = {"zones": sorted(out, key=lambda z: z["name"])}
               except Exception as e:
@@ -261,23 +280,68 @@ jobs:
                           })
                           if c.get("colo_name"):
                               r["edge"].append(c["colo_name"])
+                      # The hostnames it publishes, from its remotely managed config.
+                      try:
+                          ingress = get(f"{base}/accounts/{account}/cfd_tunnel/{t.get('id')}/configurations", cf).get("result", {}).get("config", {}).get("ingress", [])
+                          hosts = [{"hostname": i["hostname"], "service": i.get("service")} for i in ingress if i.get("hostname")]
+                      except Exception:
+                          hosts = None
                       out.append({
                           "name": t.get("name"),
                           "id": t.get("id"),
                           "status": t.get("status"),
                           "replicas": len(replicas),
                           "connectors": [{**r, "edge": sorted(set(r["edge"]))} for r in replicas.values()],
+                          "hostnames": hosts,
                       })
                   report.setdefault("cloudflare", {})["tunnels"] = sorted(out, key=lambda t: t["name"] or "")
               except Exception as e:
                   report["errors"].append(f"cloudflare tunnels: {type(e).__name__}: {e}")
+              # Pages projects and their latest production deploy.
+              try:
+                  base = "https://api.cloudflare.com/client/v4"
+                  projects = get(f"{base}/accounts/{account}/pages/projects?per_page=50", cf).get("result", [])
+                  out = []
+                  for p in projects:
+                      d = p.get("latest_deployment") or {}
+                      stage = d.get("latest_stage") or {}
+                      out.append({
+                          "name": p.get("name"),
+                          "subdomain": p.get("subdomain"),
+                          "domains": p.get("domains", []),
+                          "branch": (p.get("source") or {}).get("config", {}).get("production_branch"),
+                          "latest": {
+                              "environment": d.get("environment"),
+                              "branch": (d.get("deployment_trigger") or {}).get("metadata", {}).get("branch"),
+                              "status": stage.get("status"),
+                              "at": d.get("created_on"),
+                          } if d else None,
+                      })
+                  report.setdefault("cloudflare", {})["pages"] = sorted(out, key=lambda p: p["name"] or "")
+              except Exception as e:
+                  report["errors"].append(f"cloudflare pages: {type(e).__name__}: {e}")
+              # Access apps: what sits behind sign-in, and for how long a session lasts.
+              try:
+                  base = "https://api.cloudflare.com/client/v4"
+                  apps = get(f"{base}/accounts/{account}/access/apps?per_page=100", cf).get("result", [])
+                  report.setdefault("cloudflare", {})["access_apps"] = sorted(({
+                      "name": a.get("name"),
+                      "domain": a.get("domain"),
+                      "type": a.get("type"),
+                      "session": a.get("session_duration"),
+                      "bypass": any(pol.get("decision") == "bypass" for pol in a.get("policies") or []),
+                  } for a in apps), key=lambda a: a["name"] or "")
+              except Exception as e:
+                  report["errors"].append(f"cloudflare access: {type(e).__name__}: {e}")
 
           with open(os.environ["OUT"], "w", encoding="utf-8") as f:
               json.dump(report, f, indent=2)
           g = report.get("google", {})
           print(f"google: {g.get('active', '-')} active, {len(g.get('without_2sv', []))} without 2SV; "
                 f"cloudflare: {len(report.get('cloudflare', {}).get('zones', []))} zones, "
-                f"{len(report.get('cloudflare', {}).get('tunnels', []))} tunnels; errors: {len(report['errors'])}")
+                f"{len(report.get('cloudflare', {}).get('tunnels', []))} tunnels, "
+                f"{len(report.get('cloudflare', {}).get('pages', []))} Pages projects, "
+                f"{len(report.get('cloudflare', {}).get('access_apps', []))} Access apps; errors: {len(report['errors'])}")
           PY
 
       - name: Keep the report
