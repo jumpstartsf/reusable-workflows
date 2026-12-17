@@ -253,7 +253,8 @@ jobs:
                           "bot_fight_mode": maybe(lambda: get(f"{base}/zones/{z['id']}/bot_management", cf).get("result", {}).get("fight_mode")),
                           "dns_records": None if records is None else {t: records.count(t) for t in sorted(set(records))},
                       })
-                  report["cloudflare"] = {"zones": sorted(out, key=lambda z: z["name"])}
+                  # The account ID lets the console link straight into the dashboard.
+                  report["cloudflare"] = {"account": account, "zones": sorted(out, key=lambda z: z["name"])}
               except Exception as e:
                   report["errors"].append(f"cloudflare: {type(e).__name__}: {e}")
               # Tunnels (Jumpstart's docs/tunnels.md), apart from zones: an
