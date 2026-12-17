@@ -113,6 +113,9 @@ on:
       console_github_app_private_key:
         description: Private key of Jumpstart's client GitHub App (Jumpstart-sf), which Jumpstart's console uses to read clients' infra repos (cloudflare stack).
         required: false
+      app_google_client_secret:
+        description: The Google OAuth client secret Jumpstart's client app signs people in with (cloudflare stack).
+        required: false
 
 permissions:
   contents: read
@@ -141,6 +144,7 @@ jobs:
       GITHUB_APP_INSTALLATION_ID: ${{ secrets.github_app_installation_id }}
       TF_VAR_google_idp_client_secret: ${{ secrets.google_idp_client_secret }}
       TF_VAR_console_github_app_private_key: ${{ secrets.console_github_app_private_key }}
+      TF_VAR_app_google_client_secret: ${{ secrets.app_google_client_secret }}
     steps:
       - name: Only from main, or a release tag for release environments
         env:
