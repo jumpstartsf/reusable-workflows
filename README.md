@@ -16,18 +16,18 @@ next run with nothing to change on their side.
 | [`release-resolve.yml`](.github/workflows/release-resolve.yml) | For a release tag, finds the run on `main` that built, tested and deployed the service (or applied the infra) at that commit, so the release deploys that image, and refuses if it failed | `deploy-<service>.yml` and `infra-apply.yml`, on release tags |
 | [`release-tag.yml`](.github/workflows/release-tag.yml) | On a PR to `release.yaml`, checks the release can go. After the reviewed PR merges, checks every service and the infra apply passed on `main` at that commit, then tags it with the release app and publishes a GitHub release | `release.yml` |
 | [`semver-release.yml`](.github/workflows/semver-release.yml) | On each commit to `main`, tags the next `vX.Y.Z` from the commit messages, publishes a GitHub release and moves the major tag (`v1`) with the release app | Jumpstart's `modules` and this repo's `release.yml` |
-| [`terraform-module-test.yml`](.github/workflows/terraform-module-test.yml) | `fmt`, `validate`, `terraform test` and a Trivy scan across a repo of modules. No cloud credentials | Jumpstart's own `ci.yml` |
+| [`terraform-module-test.yml`](.github/workflows/terraform-module-test.yml) | `fmt`, `validate`, `terraform test` and a Trivy scan across a repo of modules. No cloud credentials | `modules`' and Jumpstart's own `ci.yml` |
 | [`access-approval.yml`](.github/workflows/access-approval.yml) | The `access / approval` check: each new grant in `jumpstart.yaml` needs approvals from the teams its `access_policy` rule names. Before apply, checks every active grant on `main` again and says whether the push changed only access | `infra-access.yml`, `infra-apply.yml`, `infra-nightly.yml` |
 | [`access-cleanup.yml`](.github/workflows/access-cleanup.yml) | Opens a PR that deletes lapsed grant lines | `infra-access-cleanup.yml` |
 | [`secret-scan.yml`](.github/workflows/secret-scan.yml) | Scans every commit in a pull request (or a push to `main`) for secrets with gitleaks, using the base branch's rules. The required check `secrets / scan` | `secrets.yml` |
-| [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone SSL, TLS, DNSSEC), with the client's own read credentials, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
+| [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone TLS, HTTPS, HSTS, DNSSEC and Bot Fight Mode; tunnels, Pages projects and Access apps), with the client's own read credentials, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
 
 The [`skills/`](skills/) folder holds agent skills that client workflows load
 at run time, at the same tag: `jumpstart-access-request`, which the client's
 `access-request.yml` uses to turn a portal request into a grants PR.
 
-The caller templates are in the Jumpstart repo under
-`starter/.github/workflows/`. Copy them into the client's repo with
+The caller templates are in [jumpstartsf/modules](https://github.com/jumpstartsf/modules)
+under `starter/.github/workflows/`. Copy them into the client's repo with
 `starter/infra/`.
 
 ## This repo must be public
@@ -38,19 +38,24 @@ one org (or one enterprise) only. Clients each have their own org, so this
 repo is public. Nothing in it is secret: every client value and credential
 stays in the client's repo.
 
-### Settings to turn on when it goes public
+### Settings on this repo
 
-Rulesets and several protections need the repo to be public (or a paid plan),
-so turn these on the moment it is:
+It is public, and Jumpstart's github stack (`gh-org`, `auto_release: true`)
+keeps these on:
 
-- A tag ruleset on `v*`: only the release app may create, update or
-  delete them.
-- A branch ruleset on `main`: a reviewed pull request, passing `lint` and
+- A tag ruleset on `v*`: only the `jumpstart-release` app may create,
+  update or delete them.
+- A branch ruleset on `main`: a pull request, passing `lint` and
   `secrets / scan`, no force pushes, no deletion.
-- Actions: require approval to run workflows for all outside contributors'
-  pull requests.
-- Security: private vulnerability reporting (see [SECURITY.md](SECURITY.md)),
-  secret scanning with push protection, Dependabot alerts.
+- The `release` environment, deploying from `main` only, which holds the
+  release app's key.
+
+Also on, by hand: private vulnerability reporting (see
+[SECURITY.md](SECURITY.md)). Check that
+[Settings > Actions](https://github.com/jumpstartsf/reusable-workflows/settings/actions)
+requires approval for outside contributors' pull requests, and that
+[Settings > Code security](https://github.com/jumpstartsf/reusable-workflows/settings/security_analysis)
+has secret scanning with push protection and Dependabot alerts on.
 
 ## Releases and `v1`
 
@@ -91,7 +96,7 @@ minutes (GitHub's tokens last minutes). Everything reads that file:
   and `-apply-role`, put there by a StackSet from `aws-org`. A stack's
   provider for that account signs in directly with the same token file
   (`TF_VAR_ci_role`, `TF_VAR_oidc_token_file`), never through another
-  account. See `starter/infra/foundation/logs/main.tf` in Jumpstart.
+  account. See `starter/infra/foundation/logs/main.tf` in `modules`.
 - Service deploys sign in as `aws-<env>-<service>-deploy-role` in that
   environment's account.
 
@@ -205,8 +210,9 @@ AWS regions in GovCloud (`us-gov-*`) work; role ARNs use the region's
 partition. China regions are refused.
 
 Secret `modules_ssh_key` (`terraform-plan`, `terraform-apply`,
-`access-approval`): the client's read-only deploy key for Jumpstart's private
-modules, when module sources are `git::ssh`. It lives in `RUNNER_TEMP` and
+`access-approval`): a read-only deploy key, only for module sources that are
+`git::ssh` (a client's private mirror). Jumpstart's modules are public and
+read over HTTPS, so most callers leave it out. It lives in `RUNNER_TEMP` and
 ssh trusts only GitHub's published host keys.
 
 ### terraform-plan.yml

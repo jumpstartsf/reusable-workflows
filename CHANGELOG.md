@@ -1,9 +1,9 @@
 # Changelog
 
-From v1.1.1 on, each merge to `main` is released automatically and its notes
+From v1.2.0 on, each merge to `main` is released automatically and its notes
 are on the GitHub release (README, "Releases and `v1`"). Callers use `@v1`.
 
-## Unreleased
+## v1.2.0 to v1.4.0
 
 - New `semver-release.yml` and `release.yml`: every commit on `main` that
   passes lint gets the next `vX.Y.Z` tag, a GitHub release, and moves `v1`.
@@ -28,7 +28,7 @@ are on the GitHub release (README, "Releases and `v1`"). Callers use `@v1`.
   class is missing. `{0}` and `{1}` in a label become the run ID and attempt,
   for CodeBuild-hosted runners. No change for callers without the variable.
 
-## v1.0.0 (unreleased)
+## v1.0.0 (`jumpstart-report.yml` and the license shipped in v1.1.0)
 
 - New `jumpstart-report.yml`: the nightly Google and Cloudflare status report
   Jumpstart's console reads, written with the client's own read credentials
