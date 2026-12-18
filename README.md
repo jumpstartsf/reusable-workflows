@@ -20,7 +20,7 @@ next run with nothing to change on their side.
 | [`access-approval.yml`](.github/workflows/access-approval.yml) | The `access / approval` check: each new grant in `jumpstart.yaml` needs approvals from the teams its `access_policy` rule names. Before apply, checks every active grant on `main` again and says whether the push changed only access | `infra-access.yml`, `infra-apply.yml`, `infra-nightly.yml` |
 | [`access-cleanup.yml`](.github/workflows/access-cleanup.yml) | Opens a PR that deletes lapsed grant lines | `infra-access-cleanup.yml` |
 | [`secret-scan.yml`](.github/workflows/secret-scan.yml) | Scans every commit in a pull request (or a push to `main`) for secrets with gitleaks, using the base branch's rules. The required check `secrets / scan` | `secrets.yml` |
-| [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone TLS, HTTPS, HSTS, DNSSEC and Bot Fight Mode; tunnels, Pages projects and Access apps), with the client's own read credentials, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
+| [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone TLS, HTTPS, HSTS, DNSSEC and Bot Fight Mode; tunnels, Pages projects and Access apps), with the client's own read credentials, and the SOC 2 grades of `jumpstart.yaml`, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
 
 The [`skills/`](skills/) folder holds agent skills that client workflows load
 at run time, at the same tag: `jumpstart-access-request`, which the client's
@@ -457,10 +457,19 @@ Caller permissions: `contents: read`.
 | `gcp_workload_identity_provider` | `""` | The identity stack's provider. Empty leaves Google out |
 | `environment` | `""` | Run in this GitHub environment, when the Google provider trusts only one (`infra` for the identity stack's). The job reads none of its secrets |
 | `gcp_service_account` | `""` | The identity stack's service account. It reads users as `identity.terraform_admin`, with the `admin.directory.user` scope the client already granted. The account signs the delegation JWT as itself, as the identity stack's provider does, so no new grant is needed |
+| `terraform_version` | `"1.17.2"` | For the SOC 2 grades. Bumped with `terraform-plan`'s |
 
 Secret: `cloudflare_api_token`, the read-only token the nightly drift check
 uses. Empty leaves Cloudflare out. The Cloudflare account comes from
 `cloudflare.account_id` in `jumpstart.yaml`.
+
+SOC 2 (modules' `docs/soc2.md`): the report plans a root holding only the
+config module, from the source most of the client's stacks name (a GitHub
+`git::` source only), and keeps its `compliance` output under `compliance`,
+with that source as `module`. The plan has no providers, backend or state,
+so it needs no credentials. It sets the module's `grade_only`, so an
+enforced config with gaps is reported rather than failing, and plans
+without it for a module from before `grade_only`.
 
 Read-only: nothing is written to any cloud. The report stays in the
 client's repo for 14 days; Jumpstart reads it only through its GitHub App,

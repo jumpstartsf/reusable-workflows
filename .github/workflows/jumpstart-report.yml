@@ -19,6 +19,10 @@
 #               Pages: each project's domains and latest production deploy
 #               Access: each app's name, domain, type and session length
 #               (all within the terraform read-only token's permissions)
+#   SOC 2       the config module's compliance grades for jumpstart.yaml
+#               (modules' docs/soc2.md), from the module version the stacks
+#               use; a plan of a root with no providers or state, so no
+#               credentials
 #
 # With jumpstart.mode: self-managed in jumpstart.yaml it writes nothing and
 # succeeds. A part whose credentials aren't passed is left out. A part that
@@ -45,9 +49,13 @@ on:
         type: string
         default: ""
       runner:
-        description: Runner label for this workflow's jobs. It needs python3 and curl, as on GitHub's ubuntu-24.04 image.
+        description: Runner label for this workflow's jobs. It needs python3, curl and git, as on GitHub's ubuntu-24.04 image.
         type: string
         default: ubuntu-24.04
+      terraform_version:
+        description: Terraform version for the SOC 2 grades. Jumpstart bumps this in its releases, with terraform-plan's.
+        type: string
+        default: "1.17.2"
     secrets:
       cloudflare_api_token:
         description: A read-only Cloudflare token (the nightly drift check's CLOUDFLARE_API_TOKEN_READONLY). Empty leaves Cloudflare out.
@@ -119,6 +127,77 @@ jobs:
         if: steps.settings.outputs.mode == 'self-managed'
         run: echo "::notice::jumpstart.mode is self-managed, so no report is written."
 
+      # SOC 2 (modules' docs/soc2.md): grade jumpstart.yaml with the config
+      # module the stacks use, the one most of them name. Only a GitHub git
+      # source counts; anything else leaves SOC 2 out of the report.
+      - name: Find the config module
+        id: compliance
+        if: steps.settings.outputs.mode == 'managed'
+        env:
+          INFRA_DIR: ${{ inputs.infra_dir }}
+        run: |
+          python3 - <<'PY'
+          import collections, os, pathlib, re
+
+          found = collections.Counter()
+          for path in sorted(pathlib.Path(os.environ["INFRA_DIR"]).rglob("*.tf")):
+              if ".terraform" in path.parts:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="replace")
+              for m in re.finditer(r'source\s*=\s*"([^"]*//modules/config(?:\?ref=[^"]*)?)"', text):
+                  found[m.group(1)] += 1
+          source = found.most_common(1)[0][0] if found else ""
+          if source and not re.fullmatch(r"git::https://github\.com/[A-Za-z0-9-]+/modules\.git//modules/config(\?ref=[A-Za-z0-9._/-]+)?", source):
+              source = ""
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"source={source}\n")
+          print(f"config module: {source or 'none found'}")
+          PY
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: steps.compliance.outputs.source != ''
+        continue-on-error: true
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # A root with only the config module: no providers, no backend, no
+      # state. grade_only reports an enforced config's gaps instead of
+      # failing on them; a module from before grade_only is planned without
+      # it. Any failure is recorded under errors by the next step.
+      - name: Grade SOC 2
+        if: steps.compliance.outputs.source != ''
+        continue-on-error: true
+        env:
+          SOURCE: ${{ steps.compliance.outputs.source }}
+        run: |
+          root="$RUNNER_TEMP/compliance"
+          log="$RUNNER_TEMP/compliance.log"
+          mkdir -p "$root"
+          write_root() {
+            {
+              echo 'module "config" {'
+              echo "  source      = \"$SOURCE\""
+              echo "  config_file = \"$GITHUB_WORKSPACE/$CONFIG\""
+              [ "$1" = grade ] && echo '  grade_only  = true'
+              echo '}'
+              echo 'output "compliance" {'
+              echo '  value = module.config.compliance'
+              echo '}'
+            } > "$root/main.tf"
+          }
+          plan() {
+            terraform -chdir="$root" plan -input=false -lock=false -no-color -out=grade.tfplan >> "$log" 2>&1
+          }
+          write_root grade
+          terraform -chdir="$root" init -input=false -backend=false -no-color > "$log" 2>&1
+          if ! plan; then
+            grep -q 'An argument named "grade_only" is not expected' "$log" || exit 1
+            write_root plain
+            plan
+          fi
+          terraform -chdir="$root" show -json grade.tfplan > "$RUNNER_TEMP/compliance.json"
+
       - name: Google sign-in
         id: google
         if: steps.settings.outputs.mode == 'managed' && inputs.gcp_workload_identity_provider != '' && steps.settings.outputs.google_admin != ''
@@ -141,6 +220,7 @@ jobs:
           GOOGLE_SIGN_IN: ${{ steps.google.outcome }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token }}
           CLOUDFLARE_ACCOUNT: ${{ steps.settings.outputs.cloudflare_account }}
+          COMPLIANCE_SOURCE: ${{ steps.compliance.outputs.source }}
         run: |
           mkdir -p "$(dirname "$OUT")"
           python3 - <<'PY'
@@ -214,6 +294,23 @@ jobs:
                   }
               except Exception as e:  # recorded, never fatal
                   report["errors"].append(f"google: {type(e).__name__}: {e}")
+
+          # SOC 2 grades from the step above; the plan's error when it failed.
+          if os.environ.get("COMPLIANCE_SOURCE"):
+              temp = os.environ["RUNNER_TEMP"]
+              try:
+                  with open(os.path.join(temp, "compliance.json"), encoding="utf-8") as f:
+                      grades = json.load(f)["planned_values"]["outputs"]["compliance"]["value"]
+                  report["compliance"] = {**grades, "module": os.environ["COMPLIANCE_SOURCE"]}
+              except Exception:
+                  try:
+                      with open(os.path.join(temp, "compliance.log"), encoding="utf-8") as f:
+                          lines = [l.strip() for l in f if l.strip()]
+                      at = next((i for i, l in enumerate(lines) if l.startswith("Error:")), max(len(lines) - 3, 0))
+                      why = " ".join(lines[at:at + 4])[:500]
+                  except OSError:
+                      why = "Terraform didn't run"
+                  report["errors"].append(f"compliance: {why}")
 
           cf = os.environ.get("CLOUDFLARE_API_TOKEN", "")
           account = os.environ.get("CLOUDFLARE_ACCOUNT", "")
@@ -342,7 +439,9 @@ jobs:
                 f"cloudflare: {len(report.get('cloudflare', {}).get('zones', []))} zones, "
                 f"{len(report.get('cloudflare', {}).get('tunnels', []))} tunnels, "
                 f"{len(report.get('cloudflare', {}).get('pages', []))} Pages projects, "
-                f"{len(report.get('cloudflare', {}).get('access_apps', []))} Access apps; errors: {len(report['errors'])}")
+                f"{len(report.get('cloudflare', {}).get('access_apps', []))} Access apps; "
+                f"soc2: {report.get('compliance', {}).get('soc2', {}).get('mode', '-')}, "
+                f"{len(report.get('compliance', {}).get('soc2', {}).get('gaps', []))} gaps; errors: {len(report['errors'])}")
           PY
 
       - name: Keep the report
