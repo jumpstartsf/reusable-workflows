@@ -9,6 +9,6 @@ for it.
 Include the workflow file, the input or event that triggers the problem, and
 what an attacker would gain. We aim to answer within three working days.
 
-Supported versions: the release `latest` points at. Fixes ship as a new
-`vX.Y.Z` and `latest` moves to it, so every caller on `@latest` gets the fix
-on its next run.
+Supported versions: the release `v1` points at. Fixes ship as a new
+`vX.Y.Z` and `v1` moves to it, so every caller on `@v1` gets the fix on its
+next run. The old `latest` tag is frozen at v1.0.0; move off it.

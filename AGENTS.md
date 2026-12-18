@@ -90,7 +90,7 @@ this file adds what is specific to this repo.
 
 ## Keep in step
 
-- The caller templates in the Jumpstart repo, `starter/.github/workflows/`,
+- The caller templates in the `modules` repo, `starter/.github/workflows/`,
   and the CI section of Jumpstart's `docs/plan.md` and `docs/runbook.md`.
 - Jumpstart's config module (`modules/config`): role names, OIDC subjects
   and the deploy naming the workflows assume. The member-account provider
