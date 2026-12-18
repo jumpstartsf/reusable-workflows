@@ -1,0 +1,436 @@
+# Reusable: the SOC 2 evidence locker's nightly snapshot ("The evidence
+# locker" in docs/soc2.md of Jumpstart's modules repo).
+#
+# A Type 2 auditor picks dates across the observation window and asks what
+# was true on each. With the locker on (compliance.evidence_locker: true, or
+# compliance.soc2: enforced), this writes one JSON snapshot a night to the
+# locker's bucket in the log account, where Object Lock keeps anyone from
+# changing or deleting it for compliance.evidence_days:
+#
+#   access   everyone in people with their teams, and every grant in force
+#            with the merged PR that added it and who approved it (CC6.2,
+#            CC6.3)
+#   changes  every PR merged into the default branch over the two UTC days
+#            before the run, with its approving reviews and the checks on
+#            its head commit, and each release tag made then (CC8.1). Two
+#            days, so one missed night leaves no gap; a PR can appear twice
+#   soc2     the config module's grades at this commit (CC4.1)
+#   report   this run's Jumpstart report (jumpstart-report), when there is one
+#
+# It signs in to aws-security-evidence-role, which may add objects to the
+# locker and nothing else, through GitHub OIDC from main. With the locker
+# off it writes nothing and succeeds. A part that fails is recorded in
+# "errors" and the snapshot is still written; a snapshot that can't be
+# written fails the job, because a missing night is a gap in the record.
+#
+# Changes cover this repo with the job's own token. Pass github_token (a
+# read-only GitHub App token with Pull requests and Checks read) to cover
+# every repo the config manages.
+name: jumpstart-evidence
+
+on:
+  workflow_call:
+    inputs:
+      infra_dir:
+        type: string
+        default: infra
+      terraform_version:
+        description: Terraform version for reading the config. Jumpstart bumps this in its releases, with terraform-plan's.
+        type: string
+        default: "1.17.2"
+      report_artifact:
+        description: The artifact this run's jumpstart-report job keeps, included in the snapshot when it exists.
+        type: string
+        default: jumpstart-report
+      runner:
+        description: Runner label for this workflow's jobs. It needs python3, git, curl and the AWS CLI, as on GitHub's ubuntu-24.04 image.
+        type: string
+        default: ubuntu-24.04
+    secrets:
+      github_token:
+        description: Optional. A token that can read pull requests, reviews and checks on every repo in the config's github.repos. Empty covers this repo only.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    name: evidence
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write       # signs in to the locker's add-only role
+      pull-requests: read   # merged PRs, their reviews, and the PR behind each grant
+      checks: read          # the checks on each merged PR's head commit
+    env:
+      CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+      INFRA_DIR: ${{ inputs.infra_dir }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      # The locker's role trusts main only, and the record is of main.
+      - name: Main only
+        id: main
+        run: |
+          echo "WORK=$RUNNER_TEMP/evidence" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/evidence"
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The evidence locker takes snapshots from main only, so this run on $GITHUB_REF writes nothing."
+          fi
+
+      # Full history and tags: each grant's line is blamed to find its PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.main.outputs.on == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The config module the stacks use, the one most of them name. Only a
+      # GitHub git source counts.
+      - name: Find the config module
+        id: module
+        if: steps.main.outputs.on == 'true'
+        run: |
+          python3 - <<'PY'
+          import collections, os, pathlib, re
+
+          found = collections.Counter()
+          for path in sorted(pathlib.Path(os.environ["INFRA_DIR"]).rglob("*.tf")):
+              if ".terraform" in path.parts:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="replace")
+              for m in re.finditer(r'source\s*=\s*"([^"]*//modules/config(?:\?ref=[^"]*)?)"', text):
+                  found[m.group(1)] += 1
+          source = found.most_common(1)[0][0] if found else ""
+          if source and not re.fullmatch(r"git::https://github\.com/[A-Za-z0-9-]+/modules\.git//modules/config(\?ref=[A-Za-z0-9._/-]+)?", source):
+              source = ""
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"source={source}\n")
+          print(f"config module: {source or 'none found'}")
+          PY
+
+      - name: No config module
+        if: steps.main.outputs.on == 'true' && steps.module.outputs.source == ''
+        run: echo "::notice::No stack names a GitHub source for Jumpstart's config module, so there is no evidence locker to write to."
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: steps.module.outputs.source != ''
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # A root with only the config module: no providers, backend or state.
+      # grade_only reads an enforced config's gaps instead of failing on
+      # them. A module from before grade_only predates the locker too.
+      - name: Read the config
+        id: config
+        if: steps.module.outputs.source != ''
+        env:
+          SOURCE: ${{ steps.module.outputs.source }}
+        run: |
+          root="$WORK/config"
+          log="$WORK/config.log"
+          mkdir -p "$root"
+          cat > "$root/main.tf" <<EOF
+          module "config" {
+            source      = "$SOURCE"
+            config_file = "$GITHUB_WORKSPACE/$CONFIG"
+            grade_only  = true
+          }
+          output "compliance" { value = module.config.compliance }
+          output "access" { value = module.config.access }
+          output "people" { value = module.config.people }
+          output "github" { value = { org = module.config.github.org, repos = keys(module.config.github.repos) } }
+          EOF
+          terraform -chdir="$root" init -input=false -backend=false -no-color > "$log" 2>&1 || { cat "$log"; exit 1; }
+          if ! terraform -chdir="$root" plan -input=false -lock=false -no-color -out=config.tfplan >> "$log" 2>&1; then
+            if grep -q 'An argument named "grade_only" is not expected' "$log"; then
+              echo "::notice::This config module predates the evidence locker, so there is nothing to write."
+              echo "on=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cat "$log"
+            exit 1
+          fi
+          terraform -chdir="$root" show -json config.tfplan > "$WORK/plan.json"
+          python3 - <<'PY'
+          import json, os
+          outputs = json.load(open(os.path.join(os.environ["WORK"], "plan.json")))["planned_values"]["outputs"]
+          values = {k: v.get("value") for k, v in outputs.items()}
+          json.dump(values, open(os.path.join(os.environ["WORK"], "config.json"), "w"))
+          locker = (values["compliance"] or {}).get("soc2", {}).get("evidence")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"on={'true' if locker else 'false'}\n")
+              if locker:
+                  f.write(f"role={locker['role']}\n")
+                  f.write(f"bucket_format={locker['bucket_format']}\n")
+                  f.write(f"prefix={locker['prefix']}\n")
+                  f.write(f"region={locker['region']}\n")
+                  f.write(f"account_variable={locker['account_variable']}\n")
+          print(f"evidence locker: {'on' if locker else 'off'}")
+          PY
+
+      - name: Locker off
+        if: steps.config.outputs.on == 'false'
+        run: echo "::notice::The evidence locker is off (compliance.evidence_locker), so no snapshot is written."
+
+      - name: Find the locker
+        id: locker
+        if: steps.config.outputs.on == 'true'
+        env:
+          VARS: ${{ toJSON(vars) }}
+          ACCOUNT_VARIABLE: ${{ steps.config.outputs.account_variable }}
+          ROLE: ${{ steps.config.outputs.role }}
+          BUCKET_FORMAT: ${{ steps.config.outputs.bucket_format }}
+          REGION: ${{ steps.config.outputs.region }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          name = os.environ["ACCOUNT_VARIABLE"]
+          account = json.loads(os.environ["VARS"] or "{}").get(name, "")
+          if not re.fullmatch(r"[0-9]{12}", account):
+              print(f"::error::The evidence locker is on, but this repo has no {name} variable. Apply the logs stack, then the github stack, which sets it.")
+              sys.exit(1)
+          if not re.fullmatch(r"[a-z]{2}(-[a-z]+)+-[0-9]", os.environ["REGION"]):
+              print(f"::error::The config gives no valid region for the evidence locker ({os.environ['REGION']!r}).")
+              sys.exit(1)
+          if not re.fullmatch(r"[a-z0-9.-]+%s[a-z0-9.-]*", os.environ["BUCKET_FORMAT"]) or not re.fullmatch(r"[A-Za-z0-9+=,.@_-]{1,64}", os.environ["ROLE"]):
+              print("::error::The config's evidence locker bucket format or role name isn't valid.")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"bucket={os.environ['BUCKET_FORMAT'].replace('%s', account)}\n")
+              f.write(f"role_arn=arn:aws:iam::{account}:role/{os.environ['ROLE']}\n")
+          PY
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.config.outputs.on == 'true'
+        continue-on-error: true
+        with:
+          name: ${{ inputs.report_artifact }}
+          path: ${{ runner.temp }}/evidence/report
+
+      - name: Snapshot
+        id: snapshot
+        if: steps.config.outputs.on == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.github_token || github.token }}
+          ALL_REPOS: ${{ secrets.github_token != '' }}
+          SOURCE: ${{ steps.module.outputs.source }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          PREFIX: ${{ steps.config.outputs.prefix }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json, os, pathlib, re, subprocess, urllib.request
+
+          work = pathlib.Path(os.environ["WORK"])
+          config = json.load(open(work / "config.json"))
+          repo, sha, path = os.environ["REPO"], os.environ["SHA"], os.environ["CONFIG"]
+          now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+          day = now.replace(hour=0, minute=0, second=0)
+          start = day - dt.timedelta(days=2)
+          stamp = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
+          errors = []
+          api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+
+          def api(route, pages=True):
+              items, page = [], 1
+              while True:
+                  sep = "&" if "?" in route else "?"
+                  req = urllib.request.Request(
+                      f"{api_url}/{route}{sep}per_page=100&page={page}",
+                      headers={
+                          "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      data = json.load(r)
+                  if not isinstance(data, list):
+                      return data
+                  items += data
+                  if len(data) < 100 or not pages:
+                      return items
+                  page += 1
+
+          def when(s):
+              return dt.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc) if s else None
+
+          def reviews(full, number):
+              return [{"user": r["user"]["login"] if r.get("user") else None, "state": r.get("state"),
+                       "submitted_at": r.get("submitted_at"), "commit": r.get("commit_id")}
+                      for r in api(f"repos/{full}/pulls/{number}/reviews")]
+
+          def approvers(revs, head):
+              latest = {}
+              for r in revs:
+                  if r["user"] and r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                      latest[r["user"].lower()] = r
+              return sorted(u for u, r in latest.items() if r["state"] == "APPROVED" and r["commit"] == head)
+
+          def pr_record(full, p):
+              p = api(f"repos/{full}/pulls/{p['number']}", pages=False)  # the list leaves out merged_by
+              revs = reviews(full, p["number"])
+              head = p["head"]["sha"]
+              try:
+                  runs = api(f"repos/{full}/commits/{head}/check-runs").get("check_runs", [])
+                  checks = [{"name": c["name"], "app": (c.get("app") or {}).get("slug"), "conclusion": c.get("conclusion"),
+                             "completed_at": c.get("completed_at")} for c in runs]
+              except Exception as e:
+                  checks = None
+                  errors.append(f"checks for {full}#{p['number']}: {e}")
+              return {"repo": full, "number": p["number"], "title": p["title"], "url": p["html_url"],
+                      "author": (p.get("user") or {}).get("login"), "merged_at": p["merged_at"],
+                      "merged_by": (p.get("merged_by") or {}).get("login"), "base": p["base"]["ref"],
+                      "head_sha": head, "merge_commit_sha": p.get("merge_commit_sha"),
+                      "approved_by": approvers(revs, head), "reviews": revs, "checks": checks}
+
+          # ---- access: people, and each grant in force with the PR that added it
+          access = {"people": [], "grants": []}
+          try:
+              for email, p in sorted((config.get("people") or {}).items()):
+                  access["people"].append({k: p.get(k) for k in ("email", "github", "teams", "suspended", "jumpstart") if k in p} | {"email": email})
+              # One flow-style line per grant (access-approval refuses others),
+              # so a grant's index is its line under grants.
+              lines = open(path, encoding="utf-8").read().splitlines()
+              start_i = next((i for i, l in enumerate(lines) if re.match(r"^grants\s*:", l)), None)
+              numbers = []
+              if start_i is not None:
+                  for i in range(start_i + 1, len(lines)):
+                      if re.match(r"^[A-Za-z_][\w-]*\s*:", lines[i]):
+                          break
+                      if re.match(r"^\s+-\s*\{.*\}\s*(#.*)?$", lines[i]):
+                          numbers.append(i + 1)
+              for g in (config.get("access") or {}).get("grants", []):
+                  if not g.get("active"):
+                      continue
+                  record = {k: g.get(k) for k in ("person", "system", "scope", "role", "expires", "ticket", "approvers", "approvals")}
+                  try:
+                      n = numbers[g["index"]]
+                      blame = subprocess.run(["git", "blame", "-L", f"{n},{n}", "--porcelain", "HEAD", "--", path],
+                                             check=True, capture_output=True, text=True).stdout
+                      commit = blame.split()[0]
+                      pulls = [p for p in api(f"repos/{repo}/commits/{commit}/pulls") if p.get("merged_at")]
+                      pr = next((p for p in pulls if p.get("merge_commit_sha") == commit), pulls[0] if pulls else None)
+                      if pr:
+                          revs = reviews(repo, pr["number"])
+                          record["added_in"] = {"commit": commit, "pr": pr["number"], "url": pr["html_url"],
+                                                "author": (pr.get("user") or {}).get("login"), "merged_at": pr["merged_at"],
+                                                "approved_by": approvers(revs, pr["head"]["sha"])}
+                      else:
+                          record["added_in"] = {"commit": commit, "pr": None}
+                  except Exception as e:
+                      errors.append(f"grant {g.get('person')} {g.get('system')}/{g.get('scope')}/{g.get('role')}: {e}")
+                  access["grants"].append(record)
+          except Exception as e:
+              errors.append(f"access: {e}")
+
+          # ---- changes: PRs merged into each default branch, and release tags
+          changes = {"from": stamp(start), "to": stamp(day), "repos": [], "pull_requests": [], "tags": []}
+          gh = config.get("github") or {}
+          repos = [repo]
+          if os.environ.get("ALL_REPOS") == "true" and gh.get("org"):
+              repos = sorted({repo} | {f"{gh['org']}/{r}" for r in gh.get("repos", [])})
+          for full in repos:
+              try:
+                  base = api(f"repos/{full}", pages=False)["default_branch"]
+                  page = 1
+                  while True:
+                      batch = api(f"repos/{full}/pulls?state=closed&base={base}&sort=updated&direction=desc&page={page}", pages=False)
+                      for p in batch:
+                          m = when(p.get("merged_at"))
+                          if m and start <= m < day:
+                              changes["pull_requests"].append(pr_record(full, p))
+                      if len(batch) < 100 or when(batch[-1]["updated_at"]) < start:
+                          break
+                      page += 1
+                  changes["repos"].append(full)
+              except Exception as e:
+                  errors.append(f"changes in {full}: {e}")
+          try:
+              out = subprocess.run(["git", "for-each-ref", "refs/tags", "--format=%(refname:short)\t%(objectname)\t%(*objectname)\t%(creatordate:iso-strict)"],
+                                   check=True, capture_output=True, text=True).stdout
+              for line in out.splitlines():
+                  name, obj, peeled, created = line.split("\t")
+                  t = dt.datetime.fromisoformat(created).astimezone(dt.timezone.utc)
+                  if start <= t < day:
+                      changes["tags"].append({"repo": repo, "name": name, "commit": peeled or obj, "created_at": stamp(t)})
+          except Exception as e:
+              errors.append(f"tags: {e}")
+
+          # ---- soc2 grades, and this run's report
+          soc2 = (config.get("compliance") or {}).get("soc2") or {}
+          report = None
+          found = sorted((work / "report").glob("*.json")) if (work / "report").is_dir() else []
+          if found:
+              try:
+                  report = json.load(open(found[0]))
+              except Exception as e:
+                  errors.append(f"report: {e}")
+
+          snapshot = {
+              "schema": "jumpstart-evidence/1",
+              "date": day.strftime("%Y-%m-%d"),
+              "generated_at": stamp(now),
+              "repo": repo,
+              "commit": sha,
+              "run": os.environ["RUN_URL"],
+              "config_module": os.environ["SOURCE"],
+              "soc2": {k: soc2.get(k) for k in ("mode", "gaps", "ready")} | {
+                  "checks": [{k: c.get(k) for k in ("id", "criteria", "pass")} for c in soc2.get("checks", [])]},
+              "access": access,
+              "changes": changes,
+              "report": report,
+              "errors": errors,
+          }
+          out = work / "snapshot.json"
+          out.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          key = f"{os.environ['PREFIX']}{day:%Y/%m/%d}/{repo.replace('/', '-')}-{os.environ['RUN_ID']}-{os.environ['RUN_ATTEMPT']}.json"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"key={key}\n")
+          summary = (f"Evidence snapshot {snapshot['date']}: {len(access['people'])} people, {len(access['grants'])} grants in force, "
+                     f"{len(changes['pull_requests'])} merged PRs and {len(changes['tags'])} tags since {changes['from'][:10]}, "
+                     f"SOC 2 {soc2.get('mode')} with {len(soc2.get('gaps') or [])} gaps, {len(errors)} errors.")
+          print(summary)
+          for e in errors:
+              print(f"::warning::{e}")
+          with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+              f.write(summary + "\n")
+          PY
+
+      # One OIDC token, traded for the add-only role. The snapshot goes in
+      # with a checksum, which Object Lock buckets require.
+      - name: Write to the locker
+        if: steps.config.outputs.on == 'true'
+        env:
+          AWS_ROLE_ARN: ${{ steps.locker.outputs.role_arn }}
+          AWS_WEB_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/evidence/oidc-token
+          AWS_ROLE_SESSION_NAME: evidence-${{ github.run_id }}
+          AWS_REGION: ${{ steps.config.outputs.region }}
+          BUCKET: ${{ steps.locker.outputs.bucket }}
+          KEY: ${{ steps.snapshot.outputs.key }}
+        run: |
+          set -euo pipefail
+          curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c 'import json, sys; print(json.load(sys.stdin)["value"])' > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          aws s3api put-object --bucket "$BUCKET" --key "$KEY" --body "$WORK/snapshot.json" \
+            --content-type application/json --checksum-algorithm SHA256 \
+            --query '{version: VersionId, lock_until: ObjectLockRetainUntilDate}' --output json
+          rm -f "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          echo "Wrote s3://$BUCKET/$KEY" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.snapshot.outcome == 'success'
+        with:
+          name: jumpstart-evidence
+          path: ${{ runner.temp }}/evidence/snapshot.json
+          retention-days: 14
+          if-no-files-found: error
