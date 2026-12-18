@@ -427,7 +427,9 @@ jobs:
           PY
 
       # One OIDC token, traded for the add-only role. The snapshot goes in
-      # with a checksum, which Object Lock buckets require.
+      # with a checksum, which Object Lock buckets require. The bucket's
+      # default retention locks it; PutObject's answer doesn't echo the lock,
+      # and the role can't read it back, so only the version is printed.
       - name: Write to the locker
         if: steps.config.outputs.on == 'true'
         env:
@@ -443,7 +445,7 @@ jobs:
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c 'import json, sys; print(json.load(sys.stdin)["value"])' > "$AWS_WEB_IDENTITY_TOKEN_FILE"
           aws s3api put-object --bucket "$BUCKET" --key "$KEY" --body "$WORK/snapshot.json" \
             --content-type application/json --checksum-algorithm SHA256 \
-            --query '{version: VersionId, lock_until: ObjectLockRetainUntilDate}' --output json
+            --query VersionId --output text
           rm -f "$AWS_WEB_IDENTITY_TOKEN_FILE"
           echo "Wrote s3://$BUCKET/$KEY" | tee -a "$GITHUB_STEP_SUMMARY"
 
