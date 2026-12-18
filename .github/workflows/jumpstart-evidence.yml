@@ -23,9 +23,9 @@
 # "errors" and the snapshot is still written; a snapshot that can't be
 # written fails the job, because a missing night is a gap in the record.
 #
-# Changes cover this repo with the job's own token. Pass github_token (a
-# read-only GitHub App token with Pull requests and Checks read) to cover
-# every repo the config manages.
+# Changes cover this repo with the job's own token. Pass a GitHub App with
+# Pull requests and Checks read on the org (app_client_id, app_private_key)
+# to cover every repo the config manages.
 name: jumpstart-evidence
 
 on:
@@ -46,9 +46,13 @@ on:
         description: Runner label for this workflow's jobs. It needs python3, git, curl and the AWS CLI, as on GitHub's ubuntu-24.04 image.
         type: string
         default: ubuntu-24.04
+      app_client_id:
+        description: Optional. Client ID of a GitHub App installed on the org with Pull requests and Checks read, so changes cover every repo in github.repos. Empty covers this repo only.
+        type: string
+        default: ""
     secrets:
-      github_token:
-        description: Optional. A token that can read pull requests, reviews and checks on every repo in the config's github.repos. Empty covers this repo only.
+      app_private_key:
+        description: That app's private key.
         required: false
 
 permissions:
@@ -215,12 +219,26 @@ jobs:
           name: ${{ inputs.report_artifact }}
           path: ${{ runner.temp }}/evidence/report
 
+      # Read only, on every repo the app is installed on.
+      - name: App token
+        id: app
+        if: steps.config.outputs.on == 'true' && inputs.app_client_id != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.app_private_key }}
+          owner: ${{ github.repository_owner }}
+          permission-pull-requests: read
+          permission-checks: read
+
       - name: Snapshot
         id: snapshot
         if: steps.config.outputs.on == 'true'
         env:
-          GH_TOKEN: ${{ secrets.github_token || github.token }}
-          ALL_REPOS: ${{ secrets.github_token != '' }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          ALL_REPOS: ${{ steps.app.outputs.token != '' }}
+          APP_TOKEN: ${{ steps.app.outcome }}
           SOURCE: ${{ steps.module.outputs.source }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
           RUN_ID: ${{ github.run_id }}
@@ -238,6 +256,8 @@ jobs:
           start = day - dt.timedelta(days=2)
           stamp = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
           errors = []
+          if os.environ.get("APP_TOKEN") == "failure":
+              errors.append("app token: the GitHub App's token failed, so changes cover this repo only")
           api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 
           def api(route, pages=True):

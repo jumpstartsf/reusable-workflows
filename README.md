@@ -487,10 +487,10 @@ Caller permissions: `contents: read`, `id-token: write`.
 | `infra_dir` | `infra` | |
 | `terraform_version` | `"1.17.2"` | For reading the config. Bumped with `terraform-plan`'s |
 | `report_artifact` | `jumpstart-report` | This run's report, included when the report job ran before this one (`needs: report`) |
+| `app_client_id` | `""` | A GitHub App installed on the org with Pull requests and Checks read. Changes then cover every repo in `github.repos`; empty covers the calling repo only, with the job's own token |
 
-Secret: `github_token`, optional. A token that reads pull requests, reviews
-and checks on every repo in `github.repos` (a read-only GitHub App's, for
-example). Empty covers the calling repo only, with the job's own token.
+Secret: `app_private_key`, that app's private key. If the app's token
+fails, the snapshot covers the calling repo and says so under `errors`.
 
 The SOC 2 evidence locker (modules' `docs/soc2.md`, "The evidence locker").
 It reads the config the way `jumpstart-report` grades it: a root holding
