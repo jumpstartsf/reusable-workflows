@@ -186,8 +186,10 @@ jobs:
                                  check=True, capture_output=True)
                   try:
                       locks[name] = json.loads(aws("s3api", "get-object-retention", "--bucket", bucket, "--key", key))["Retention"]
-                  except subprocess.CalledProcessError:
+                      print(f"{key}: locked ({locks[name].get('Mode')}) until {locks[name].get('RetainUntilDate')}")
+                  except subprocess.CalledProcessError as e:
                       locks[name] = None
+                      print(f"::warning::{key}: couldn't read its lock: {(e.stderr or '').strip()[:300]}")
               day += dt.timedelta(days=1)
           (work / "locks.json").write_text(json.dumps(locks, indent=2, sort_keys=True))
           print(f"{len(locks)} snapshots from {a} to {b}")
