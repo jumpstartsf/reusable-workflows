@@ -22,6 +22,7 @@ next run with nothing to change on their side.
 | [`secret-scan.yml`](.github/workflows/secret-scan.yml) | Scans every commit in a pull request (or a push to `main`) for secrets with gitleaks, using the base branch's rules. The required check `secrets / scan` | `secrets.yml` |
 | [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone TLS, HTTPS, HSTS, DNSSEC and Bot Fight Mode; tunnels, Pages projects and Access apps), with the client's own read credentials, and the SOC 2 grades of `jumpstart.yaml`, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
 | [`jumpstart-evidence.yml`](.github/workflows/jumpstart-evidence.yml) | Writes the SOC 2 evidence locker's nightly snapshot (access and the PR behind each grant, merged PRs with their reviews and checks, the SOC 2 grades, and the night's report) to the client's locked bucket, through an add-only role. Writes nothing when the locker is off | `infra-nightly.yml` |
+| [`jumpstart-evidence-export.yml`](.github/workflows/jumpstart-evidence-export.yml) | The auditor export of the SOC 2 evidence locker: every snapshot from one day to another, with the date each stays locked until, an `index.csv` by Trust Services Criteria ID and a `pull_requests.csv`, as one artifact. Reads through the locker's read-only role | `infra-evidence-export.yml` |
 | [`access-review.yml`](.github/workflows/access-review.yml) | Opens the quarterly access review PR: everyone's AWS, GitHub, Cloudflare and Google admin access and grants from `jumpstart.yaml`, with what changed since the last review, for the `compliance.access_reviewers` teams to sign off by approving | `infra-access-review.yml` |
 
 The [`skills/`](skills/) folder holds agent skills that client workflows load
@@ -198,7 +199,7 @@ does today.
 
 | Class | Jobs | Needs |
 | --- | --- | --- |
-| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-report`, `release-resolve`, `release-tag`, `secret-scan`, `terraform-plan`'s stack list | No Docker, no root, under 15 minutes |
+| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `secret-scan`, `terraform-plan`'s stack list | No Docker, no root, under 15 minutes |
 | `terraform` | `terraform-plan`'s plans, `terraform-apply`, `terraform-module-test`'s tests | Can run for an hour; holds state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test` and `container-build`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test | Docker, native arm64 |
@@ -539,6 +540,39 @@ record. It is also kept as the artifact `jumpstart-evidence` for 14 days.
 
 Caller permissions: `contents: read`, `id-token: write`, `pull-requests:
 read`, `checks: read`.
+
+### jumpstart-evidence-export.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `from` | required | First day, `YYYY-MM-DD` (UTC) |
+| `to` | required | Last day, `YYYY-MM-DD` (UTC), on or after `from` and at most 400 days later |
+| `infra_dir` | `infra` | |
+| `terraform_version` | `"1.17.2"` | For reading the config. Bumped with `terraform-plan`'s |
+
+The auditor export (modules' `docs/soc2.md`, "Exporting for the auditor").
+It finds the locker the way `jumpstart-evidence` does, then signs in to
+`aws-security-evidence-reader-role`, which can list and read snapshots and
+their locks and nothing else, so it runs from main only. It downloads each
+snapshot dated `from` to `to` and keeps one artifact,
+`evidence-<from>-<to>`, for 7 days:
+
+- `snapshots/`: the snapshots as written. Each one's row in the index
+  gives its Object Lock mode and the date it is locked until.
+- `index.csv`: one row per piece of evidence (`criteria`, `date`, `kind`,
+  `item`, `detail`, `file`): each snapshot (CC4.1), person (CC6.2), grant
+  with the PR that added it (CC6.2, CC6.3), merged PR and tag (CC8.1),
+  SOC 2 check under each of its criteria, and Google 2-Step Verification
+  (CC6.1).
+- `pull_requests.csv`: each PR merged in the range once, with who merged
+  and approved it and its checks.
+- `README.txt`.
+
+Cells that start like a spreadsheet formula get a leading `'`. It fails
+with a clear error when the locker is off or the config module is older
+than the reader role.
+
+Caller permissions: `contents: read`, `id-token: write`.
 
 ## Calling a workflow
 
