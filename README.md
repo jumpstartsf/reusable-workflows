@@ -21,6 +21,7 @@ next run with nothing to change on their side.
 | [`access-cleanup.yml`](.github/workflows/access-cleanup.yml) | Opens a PR that deletes lapsed grant lines | `infra-access-cleanup.yml` |
 | [`secret-scan.yml`](.github/workflows/secret-scan.yml) | Scans every commit in a pull request (or a push to `main`) for secrets with gitleaks, using the base branch's rules. The required check `secrets / scan` | `secrets.yml` |
 | [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone TLS, HTTPS, HSTS, DNSSEC and Bot Fight Mode; tunnels, Pages projects and Access apps), with the client's own read credentials, and the SOC 2 grades of `jumpstart.yaml`, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
+| [`jumpstart-evidence.yml`](.github/workflows/jumpstart-evidence.yml) | Writes the SOC 2 evidence locker's nightly snapshot (access and the PR behind each grant, merged PRs with their reviews and checks, the SOC 2 grades, and the night's report) to the client's locked bucket, through an add-only role. Writes nothing when the locker is off | `infra-nightly.yml` |
 
 The [`skills/`](skills/) folder holds agent skills that client workflows load
 at run time, at the same tag: `jumpstart-access-request`, which the client's
@@ -196,7 +197,7 @@ does today.
 
 | Class | Jobs | Needs |
 | --- | --- | --- |
-| `light` | `access-approval`, `access-cleanup`, `jumpstart-report`, `release-resolve`, `release-tag`, `secret-scan`, `terraform-plan`'s stack list | No Docker, no root, under 15 minutes |
+| `light` | `access-approval`, `access-cleanup`, `jumpstart-evidence`, `jumpstart-report`, `release-resolve`, `release-tag`, `secret-scan`, `terraform-plan`'s stack list | No Docker, no root, under 15 minutes |
 | `terraform` | `terraform-plan`'s plans, `terraform-apply`, `terraform-module-test`'s tests | Can run for an hour; holds state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test` and `container-build`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test | Docker, native arm64 |
@@ -478,6 +479,41 @@ it writes nothing. A part that fails is listed under `errors` and the job
 still succeeds.
 
 Caller permissions: `contents: read`, `id-token: write`.
+
+### jumpstart-evidence.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `terraform_version` | `"1.17.2"` | For reading the config. Bumped with `terraform-plan`'s |
+| `report_artifact` | `jumpstart-report` | This run's report, included when the report job ran before this one (`needs: report`) |
+| `app_client_id` | `""` | A GitHub App installed on the org with Pull requests and Checks read. Changes then cover every repo in `github.repos`; empty covers the calling repo only, with the job's own token |
+
+Secret: `app_private_key`, that app's private key. If the app's token
+fails, the snapshot covers the calling repo and says so under `errors`.
+
+The SOC 2 evidence locker (modules' `docs/soc2.md`, "The evidence locker").
+It reads the config the way `jumpstart-report` grades it: a root holding
+only the config module, from the source most stacks name. With the locker
+off (`compliance.evidence_locker`, or `soc2` not enforced), or off main, it
+writes nothing and succeeds. On, it writes one JSON snapshot to
+`aws-security-evidence-logs-<account>-s3` under
+`snapshots/<yyyy>/<mm>/<dd>/`, signing in to `aws-security-evidence-role`
+in the account the `AWS_EVIDENCE_ACCOUNT_ID` variable names (the github
+stack sets it). That role can only add objects; Object Lock keeps each one
+for `compliance.evidence_days`.
+
+The snapshot: `access` (people with their teams, and each grant in force
+with the merged PR that added it and who approved it), `changes` (PRs merged
+into each default branch over the two UTC days before the run, with
+`merged_by`, reviews, `approved_by` and the checks on the head commit, and
+this repo's tags made then), `soc2` (the grades) and `report`. A part that
+fails goes under `errors` and the snapshot is still written. If the
+snapshot can't be written, the job fails: a missing night is a gap in the
+record. It is also kept as the artifact `jumpstart-evidence` for 14 days.
+
+Caller permissions: `contents: read`, `id-token: write`, `pull-requests:
+read`, `checks: read`.
 
 ## Calling a workflow
 
