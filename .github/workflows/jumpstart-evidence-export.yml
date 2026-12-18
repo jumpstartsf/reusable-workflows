@@ -1,0 +1,275 @@
+# Reusable: the auditor export of the SOC 2 evidence locker ("The evidence
+# locker" in docs/soc2.md of Jumpstart's modules repo).
+#
+# Reads every nightly snapshot dated from..to (UTC, inclusive) from the
+# locker, with the date each one stays locked until, and keeps them as one
+# artifact (evidence-<from>-<to>, 7 days) with:
+#
+#   index.csv          one row per piece of evidence, by Trust Services
+#                      Criteria ID: criteria, date, kind, item, detail, file
+#   pull_requests.csv  every PR merged in the range, once each, with who
+#                      merged and approved it and its checks (CC8.1)
+#   snapshots/         the snapshots themselves, as written
+#   README.txt         what each file is
+#
+# Signs in to aws-security-evidence-reader-role, which can list and read
+# snapshots and nothing else. Run from main; the caller is usually a
+# workflow_dispatch with the two dates.
+name: jumpstart-evidence-export
+
+on:
+  workflow_call:
+    inputs:
+      from:
+        description: First day to export, YYYY-MM-DD (UTC).
+        type: string
+        required: true
+      to:
+        description: Last day to export, YYYY-MM-DD (UTC). At most 400 days after from.
+        type: string
+        required: true
+      infra_dir:
+        type: string
+        default: infra
+      terraform_version:
+        description: Terraform version for reading the config. Jumpstart bumps this in its releases, with terraform-plan's.
+        type: string
+        default: "1.17.2"
+      runner:
+        description: Runner label for this workflow's jobs. It needs python3, curl and the AWS CLI, as on GitHub's ubuntu-24.04 image.
+        type: string
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    name: export
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write   # the locker's read-only role
+    env:
+      CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+      INFRA_DIR: ${{ inputs.infra_dir }}
+      FROM: ${{ inputs.from }}
+      TO: ${{ inputs.to }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    outputs:
+      artifact: ${{ steps.range.outputs.artifact }}
+    steps:
+      - name: Range
+        id: range
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::The locker's read-only role trusts main only (this run is on $GITHUB_REF)."; exit 1; }
+          echo "WORK=$RUNNER_TEMP/export" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/export"
+          python3 - <<'PY'
+          import datetime as dt, os, sys
+          try:
+              a = dt.date.fromisoformat(os.environ["FROM"])
+              b = dt.date.fromisoformat(os.environ["TO"])
+          except ValueError:
+              print("::error::from and to must be dates, YYYY-MM-DD.")
+              sys.exit(1)
+          if b < a or (b - a).days > 400:
+              print("::error::to must be on or after from, and at most 400 days later.")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"artifact=evidence-{a}-{b}\n")
+          PY
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Find the config module
+        id: module
+        run: |
+          python3 - <<'PY'
+          import collections, os, pathlib, re, sys
+
+          found = collections.Counter()
+          for path in sorted(pathlib.Path(os.environ["INFRA_DIR"]).rglob("*.tf")):
+              if ".terraform" in path.parts:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="replace")
+              for m in re.finditer(r'source\s*=\s*"([^"]*//modules/config(?:\?ref=[^"]*)?)"', text):
+                  found[m.group(1)] += 1
+          source = found.most_common(1)[0][0] if found else ""
+          if not re.fullmatch(r"git::https://github\.com/[A-Za-z0-9-]+/modules\.git//modules/config(\?ref=[A-Za-z0-9._/-]+)?", source):
+              print("::error::No stack names a GitHub source for Jumpstart's config module, so the locker can't be found.")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"source={source}\n")
+          PY
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Find the locker
+        id: locker
+        env:
+          SOURCE: ${{ steps.module.outputs.source }}
+          VARS: ${{ toJSON(vars) }}
+        run: |
+          root="$WORK/config"
+          mkdir -p "$root"
+          cat > "$root/main.tf" <<EOF
+          module "config" {
+            source      = "$SOURCE"
+            config_file = "$GITHUB_WORKSPACE/$CONFIG"
+            grade_only  = true
+          }
+          output "evidence" { value = module.config.compliance.soc2.evidence }
+          EOF
+          terraform -chdir="$root" init -input=false -backend=false -no-color > "$WORK/config.log" 2>&1 || { cat "$WORK/config.log"; exit 1; }
+          terraform -chdir="$root" plan -input=false -lock=false -no-color -out=config.tfplan >> "$WORK/config.log" 2>&1 || { cat "$WORK/config.log"; exit 1; }
+          terraform -chdir="$root" show -json config.tfplan > "$WORK/plan.json"
+          python3 - <<'PY'
+          import json, os, re, sys
+          locker = json.load(open(os.path.join(os.environ["WORK"], "plan.json")))["planned_values"]["outputs"]["evidence"].get("value")
+          if not locker or not locker.get("reader_role"):
+              print("::error::The evidence locker is off, or this config module has no export role yet.")
+              sys.exit(1)
+          account = json.loads(os.environ["VARS"] or "{}").get(locker["account_variable"], "")
+          if not re.fullmatch(r"[0-9]{12}", account):
+              print(f"::error::This repo has no {locker['account_variable']} variable; the github stack sets it once the locker is on.")
+              sys.exit(1)
+          if not re.fullmatch(r"[a-z]{2}(-[a-z]+)+-[0-9]", locker["region"]) or not re.fullmatch(r"[A-Za-z0-9+=,.@_-]{1,64}", locker["reader_role"]) \
+                  or not re.fullmatch(r"[a-z0-9.-]+%s[a-z0-9.-]*", locker["bucket_format"]) or not re.fullmatch(r"[a-z0-9/-]*", locker["prefix"]):
+              print("::error::The config's evidence locker settings aren't valid.")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"bucket={locker['bucket_format'].replace('%s', account)}\n")
+              f.write(f"role_arn=arn:aws:iam::{account}:role/{locker['reader_role']}\n")
+              f.write(f"region={locker['region']}\n")
+              f.write(f"prefix={locker['prefix']}\n")
+          PY
+
+      - name: Download the snapshots
+        env:
+          AWS_ROLE_ARN: ${{ steps.locker.outputs.role_arn }}
+          AWS_WEB_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/export/oidc-token
+          AWS_ROLE_SESSION_NAME: evidence-export-${{ github.run_id }}
+          AWS_REGION: ${{ steps.locker.outputs.region }}
+          BUCKET: ${{ steps.locker.outputs.bucket }}
+          PREFIX: ${{ steps.locker.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c 'import json, sys; print(json.load(sys.stdin)["value"])' > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          python3 - <<'PY'
+          import datetime as dt, json, os, pathlib, subprocess
+
+          work = pathlib.Path(os.environ["WORK"])
+          out = work / "bundle" / "snapshots"
+          out.mkdir(parents=True, exist_ok=True)
+          bucket, prefix = os.environ["BUCKET"], os.environ["PREFIX"]
+          a, b = dt.date.fromisoformat(os.environ["FROM"]), dt.date.fromisoformat(os.environ["TO"])
+
+          def aws(*args):
+              return subprocess.run(["aws", *args, "--output", "json"], check=True, capture_output=True, text=True).stdout
+
+          locks, day = {}, a
+          while day <= b:
+              listed = json.loads(aws("s3api", "list-objects-v2", "--bucket", bucket, "--prefix", f"{prefix}{day:%Y/%m/%d}/") or "{}")
+              for obj in listed.get("Contents", []):
+                  key = obj["Key"]
+                  name = key[len(prefix):].replace("/", "-")
+                  subprocess.run(["aws", "s3api", "get-object", "--bucket", bucket, "--key", key, str(out / name)],
+                                 check=True, capture_output=True)
+                  try:
+                      locks[name] = json.loads(aws("s3api", "get-object-retention", "--bucket", bucket, "--key", key))["Retention"]
+                  except subprocess.CalledProcessError:
+                      locks[name] = None
+              day += dt.timedelta(days=1)
+          (work / "locks.json").write_text(json.dumps(locks, indent=2, sort_keys=True))
+          print(f"{len(locks)} snapshots from {a} to {b}")
+          PY
+          rm -f "$AWS_WEB_IDENTITY_TOKEN_FILE"
+
+      - name: Index
+        run: |
+          python3 - <<'PY'
+          import csv, json, os, pathlib
+
+          work = pathlib.Path(os.environ["WORK"])
+          bundle = work / "bundle"
+          locks = json.load(open(work / "locks.json"))
+          rows, prs = [], {}
+
+          def cell(v):
+              # PR titles and the like are anyone's text: keep a spreadsheet
+              # from reading one as a formula.
+              v = "" if v is None else str(v)
+              return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+          def add(criteria, date, kind, item, detail, file):
+              for c in criteria:
+                  rows.append({k: cell(v) for k, v in
+                               {"criteria": c, "date": date, "kind": kind, "item": item, "detail": detail, "file": file}.items()})
+
+          for path in sorted((bundle / "snapshots").glob("*.json")):
+              s = json.load(open(path))
+              date, file = s.get("date", ""), f"snapshots/{path.name}"
+              lock = locks.get(path.name) or {}
+              add(["CC4.1"], date, "snapshot", path.name,
+                  f"written {s.get('generated_at')} by {s.get('run')}; locked ({lock.get('Mode', 'unknown')}) until {lock.get('RetainUntilDate', 'unknown')}", file)
+              for p in s.get("access", {}).get("people", []):
+                  add(["CC6.2"], date, "person", p.get("email"), f"teams: {', '.join(p.get('teams') or []) or 'none'}" + ("; suspended" if p.get("suspended") else ""), file)
+              for g in s.get("access", {}).get("grants", []):
+                  added = g.get("added_in") or {}
+                  via = f"added in #{added['pr']} ({added.get('url')}), approved by {', '.join(added.get('approved_by') or []) or 'nobody'}" if added.get("pr") else "no merged PR found"
+                  add(["CC6.2", "CC6.3"], date, "grant", g.get("person"), f"{g.get('system')}/{g.get('scope')}/{g.get('role')} until {g.get('expires')} ({g.get('ticket')}); {via}", file)
+              for pr in s.get("changes", {}).get("pull_requests", []):
+                  prs.setdefault((pr["repo"], pr["number"]), pr)
+                  checks = pr.get("checks") or []
+                  ok = sum(1 for c in checks if c.get("conclusion") in ("success", "skipped", "neutral"))
+                  add(["CC8.1"], date, "pull request", f"{pr['repo']}#{pr['number']}",
+                      f"merged {pr.get('merged_at')} by {pr.get('merged_by')}; approved by {', '.join(pr.get('approved_by') or []) or 'nobody'}; checks {ok}/{len(checks)} passed", file)
+              for t in s.get("changes", {}).get("tags", []):
+                  add(["CC8.1"], date, "tag", f"{t.get('repo')}@{t.get('name')}", f"{t.get('commit')} at {t.get('created_at')}", file)
+              for c in s.get("soc2", {}).get("checks", []):
+                  add(c.get("criteria") or [], date, "soc2 check", c.get("id"), "pass" if c.get("pass") else "fail", file)
+              google = (s.get("report") or {}).get("google")
+              if google:
+                  add(["CC6.1"], date, "google users", "2-Step Verification",
+                      f"{google.get('active')} active; without 2SV: {', '.join(google.get('without_2sv') or []) or 'none'}", file)
+
+          rows.sort(key=lambda r: (r["criteria"], r["date"], r["kind"], str(r["item"])))
+          with open(bundle / "index.csv", "w", newline="", encoding="utf-8") as f:
+              w = csv.DictWriter(f, fieldnames=["criteria", "date", "kind", "item", "detail", "file"])
+              w.writeheader()
+              w.writerows(rows)
+          with open(bundle / "pull_requests.csv", "w", newline="", encoding="utf-8") as f:
+              w = csv.writer(f)
+              w.writerow(["repo", "number", "title", "url", "author", "merged_at", "merged_by", "approved_by", "checks_passed", "checks"])
+              for (repo, n), pr in sorted(prs.items(), key=lambda kv: kv[1].get("merged_at") or ""):
+                  checks = pr.get("checks") or []
+                  ok = sum(1 for c in checks if c.get("conclusion") in ("success", "skipped", "neutral"))
+                  w.writerow([cell(v) for v in (repo, n, pr.get("title"), pr.get("url"), pr.get("author"), pr.get("merged_at"),
+                                                pr.get("merged_by"), " ".join(pr.get("approved_by") or []), ok, len(checks))])
+          (bundle / "README.txt").write_text(
+              f"SOC 2 evidence, {os.environ['FROM']} to {os.environ['TO']} (UTC), from {os.environ.get('GITHUB_REPOSITORY')}.\n\n"
+              "snapshots/         each night's snapshot as written to the evidence locker, which keeps it under Object Lock\n"
+              "index.csv          one row per piece of evidence, by Trust Services Criteria ID, with the snapshot it is in\n"
+              "pull_requests.csv  every pull request merged in the range, once, with who merged and approved it and its checks\n",
+              encoding="utf-8")
+          summary = f"{len(locks)} snapshots, {len(rows)} index rows, {len(prs)} merged pull requests."
+          print(summary)
+          with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+              f.write(summary + "\n")
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.range.outputs.artifact }}
+          path: ${{ runner.temp }}/export/bundle
+          retention-days: 7
+          if-no-files-found: error
