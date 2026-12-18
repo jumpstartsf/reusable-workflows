@@ -22,6 +22,7 @@ next run with nothing to change on their side.
 | [`secret-scan.yml`](.github/workflows/secret-scan.yml) | Scans every commit in a pull request (or a push to `main`) for secrets with gitleaks, using the base branch's rules. The required check `secrets / scan` | `secrets.yml` |
 | [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone TLS, HTTPS, HSTS, DNSSEC and Bot Fight Mode; tunnels, Pages projects and Access apps), with the client's own read credentials, and the SOC 2 grades of `jumpstart.yaml`, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
 | [`jumpstart-evidence.yml`](.github/workflows/jumpstart-evidence.yml) | Writes the SOC 2 evidence locker's nightly snapshot (access and the PR behind each grant, merged PRs with their reviews and checks, the SOC 2 grades, and the night's report) to the client's locked bucket, through an add-only role. Writes nothing when the locker is off | `infra-nightly.yml` |
+| [`access-review.yml`](.github/workflows/access-review.yml) | Opens the quarterly access review PR: everyone's AWS, GitHub, Cloudflare and Google admin access and grants from `jumpstart.yaml`, with what changed since the last review, for the `compliance.access_reviewers` teams to sign off by approving | `infra-access-review.yml` |
 
 The [`skills/`](skills/) folder holds agent skills that client workflows load
 at run time, at the same tag: `jumpstart-access-request`, which the client's
@@ -197,7 +198,7 @@ does today.
 
 | Class | Jobs | Needs |
 | --- | --- | --- |
-| `light` | `access-approval`, `access-cleanup`, `jumpstart-evidence`, `jumpstart-report`, `release-resolve`, `release-tag`, `secret-scan`, `terraform-plan`'s stack list | No Docker, no root, under 15 minutes |
+| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-report`, `release-resolve`, `release-tag`, `secret-scan`, `terraform-plan`'s stack list | No Docker, no root, under 15 minutes |
 | `terraform` | `terraform-plan`'s plans, `terraform-apply`, `terraform-module-test`'s tests | Can run for an hour; holds state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test` and `container-build`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test | Docker, native arm64 |
@@ -479,6 +480,30 @@ it writes nothing. A part that fails is listed under `errors` and the job
 still succeeds.
 
 Caller permissions: `contents: read`, `id-token: write`.
+
+### access-review.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `terraform_version` | `"1.17.2"` | For reading the config. Bumped with `terraform-plan`'s |
+| `app_client_id` | required | The GitHub App that opens the PR, with Contents and Pull requests write (the access agent's, as `access-cleanup` uses) |
+
+Secret: `app_private_key`, required.
+
+SOC 2 CC6.2 and CC6.3 (modules' `docs/soc2.md`, "Access reviews"). On main,
+it reads the config like `jumpstart-report` and writes
+`<infra_dir>/access-reviews/<yyyy>-q<n>.md`: each person's teams, AWS groups,
+GitHub org role, teams and repo grants, Cloudflare roles, Google admin roles
+and grants in force, plus what changed since the last review (people added,
+removed or suspended; access added or removed). A `.json` copy beside it is
+what the next review diffs against. It opens a PR from
+`jumpstart/access-review-<yyyy>-q<n>` and asks the `team-<team>` GitHub teams
+of `compliance.access_reviewers` to review. Approving and merging it is the
+sign-off. If that quarter's file is on main or its PR is open, it does
+nothing.
+
+Caller permissions: `contents: read`.
 
 ### jumpstart-evidence.yml
 
