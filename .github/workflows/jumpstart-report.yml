@@ -398,7 +398,15 @@ jobs:
               # Pages projects and their latest production deploy.
               try:
                   base = "https://api.cloudflare.com/client/v4"
-                  projects = get(f"{base}/accounts/{account}/pages/projects?per_page=50", cf).get("result", [])
+                  # The Pages list takes at most 10 a page and rejects more.
+                  projects, page = [], 1
+                  while True:
+                      data = get(f"{base}/accounts/{account}/pages/projects?per_page=10&page={page}", cf)
+                      batch = data.get("result") or []
+                      projects += batch
+                      if len(batch) < 10 or page >= (data.get("result_info") or {}).get("total_pages", page):
+                          break
+                      page += 1
                   out = []
                   for p in projects:
                       d = p.get("latest_deployment") or {}
