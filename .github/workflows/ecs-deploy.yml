@@ -127,7 +127,7 @@ permissions:
 jobs:
   deploy:
     name: Deploy ${{ inputs.service }} to ${{ inputs.environment }}
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
     environment:
       name: ${{ inputs.environment }}
       url: ${{ inputs.url }}

@@ -1,0 +1,73 @@
+"""Runs runner-fallback.yml's script against a stand-in for `gh`.
+
+A run is moved only when all it does is wait for one of the client's machines.
+
+    python3 -m unittest discover -s tests -v
+"""
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+from test_cancel import script
+
+GH = r"""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+state = pathlib.Path(os.environ["FAKE_GITHUB"])
+run = json.loads(state.read_text())
+args = sys.argv[2:]
+jq = args[args.index("--jq") + 1] if "--jq" in args else "."
+if "POST" in args:
+    action = next(a for a in args if "/actions/runs/" in a).rsplit("/", 1)[1]
+    run["did"].append(action)
+    run["status"] = "completed"
+    state.write_text(json.dumps(run))
+else:
+    subprocess.run(["jq", "-r", jq], input=json.dumps(run), text=True, check=True)
+"""
+
+OWN, HOSTED = ["jumpstart-pc"], ["ubuntu-24.04"]
+
+
+def job(status, labels):
+    return {"status": status, "labels": labels}
+
+
+class RunnerFallback(unittest.TestCase):
+    def did(self, jobs, run_id="5", **run):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            gh = tmp / "gh"
+            gh.write_text(GH)
+            gh.chmod(0o755)
+            state = tmp / "run.json"
+            state.write_text(json.dumps({"status": "queued", "run_attempt": 1, "html_url": "u", "jobs": jobs, "did": [], **run}))
+            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "FAKE_GITHUB": str(state), "REPO": "acme/web",
+                   "RUN_ID": run_id, "GH_TOKEN": "t", "GITHUB_STEP_SUMMARY": str(tmp / "summary.md")}
+            done = subprocess.run(["bash", "-c", script("runner-fallback.yml", "move", "Run the waiting jobs again")], env=env, capture_output=True, text=True)
+            return json.loads(state.read_text())["did"], done.returncode
+
+    def test_moves_a_run_that_only_waits(self):
+        jobs = [job("completed", HOSTED), job("queued", OWN), job("queued", HOSTED)]
+        self.assertEqual(self.did(jobs), (["cancel", "rerun-failed-jobs"], 0))
+
+    def test_leaves_other_runs_alone(self):
+        for name, jobs, run in [
+            ("a job is running", [job("queued", OWN), job("in_progress", HOSTED)], {}),
+            ("an approval is open", [job("queued", OWN), job("waiting", HOSTED)], {}),
+            ("a machine took the job", [job("in_progress", OWN)], {}),
+            ("it waits for GitHub", [job("queued", HOSTED)], {}),
+            ("it is a second attempt", [job("queued", OWN)], {"run_attempt": 2}),
+            ("it finished", [job("completed", OWN)], {"status": "completed"}),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(self.did(jobs, **run), ([], 0))
+
+    def test_refuses_an_id_that_is_not_a_number(self):
+        self.assertEqual(self.did([job("queued", OWN)], run_id="5/../6"), ([], 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

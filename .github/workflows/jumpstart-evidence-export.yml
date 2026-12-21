@@ -46,7 +46,7 @@ permissions:
 jobs:
   export:
     name: export
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     permissions:
       contents: read
