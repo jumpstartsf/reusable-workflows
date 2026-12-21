@@ -371,11 +371,15 @@ jobs:
             wait "$follow"
             return "$code"
           }
-          # Who holds the lock, when that is why Terraform failed.
+          # Who holds the lock and where it is, when that is why Terraform failed.
+          backend() { sed -n "s/^ *$1 *= *\"\([^\"]*\)\".*/\1/p" "$dir/backend.hcl"; }
           lock_holder() {
+            local bucket region
             grep -q 'Error acquiring the state lock' "$run/log" || return 0
-            echo "  Its state is locked. If the run or person below is done, clear the lock"
-            echo "  ([how](https://github.com/jumpstartsf/reusable-workflows#a-stack-stays-locked)):"
+            bucket=$(backend bucket)
+            region=$(backend region)
+            echo "  Its state is locked. If the run or person below is done, [clear the lock](https://github.com/jumpstartsf/reusable-workflows#a-stack-stays-locked)."
+            [ -z "$bucket" ] || echo "  It is [this file in S3](https://$region.console.aws.amazon.com/s3/object/$bucket?region=$region&prefix=$(backend key).tflock)."
             echo '  ```'
             sed -n '/Lock Info:/,/Created:/p' "$run/log" | sed 's/^[^A-Za-z]*/  /'
             echo '  ```'

@@ -5,8 +5,8 @@
 # version from the commits since then, and with the release GitHub App:
 #
 #   - creates the immutable tag vX.Y.Z on the pushed commit,
-#   - publishes a GitHub release with generated notes,
-#   - moves the major tag vX (v1, v2, ...) to it.
+#   - moves the major tag vX (v1, v2, ...) to it,
+#   - publishes a GitHub release with generated notes.
 #
 # Callers float on the major tag (`@v1`, `?ref=v1`), so every patch and minor
 # release reaches them on their next run with nothing to bump. A breaking
@@ -18,6 +18,10 @@
 #   minor  any feat: or feat(scope): commit
 #   patch  anything else
 # A commit whose message has [skip release] is released with the next one.
+#
+# Safe to cancel: every waiting run gets its turn. The GitHub release comes
+# last, so a tag without one means its run was cut off, and re-running that
+# run does what is missing.
 #
 # Only the release app may create v* tags or move a major tag (the tag
 # rulesets let it bypass), so nothing else can change what clients run. Its
@@ -67,6 +71,7 @@ jobs:
     concurrency:
       group: jumpstart-semver-release-${{ github.repository }}
       cancel-in-progress: false
+      queue: max   # an older commit's run must not replace a newer one's
     permissions:
       contents: read
     outputs:
@@ -91,6 +96,8 @@ jobs:
 
       - name: Next version
         id: next
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git fetch --quiet --force --tags origin
@@ -102,7 +109,15 @@ jobs:
 
           last=$(git tag --list 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n1 || true)
           if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$COMMIT" ]; then
-            echo "::notice::$COMMIT is already $last."; exit 0
+            # The release is published last, so with it there, all is done. Don't
+            # look at the major tag: an admin may have moved it back since.
+            if gh api "repos/$REPO/releases/tags/$last" > /dev/null 2>&1; then
+              echo "::notice::$COMMIT is already $last."; exit 0
+            fi
+            echo "::notice::The run that tagged $last was cut off. Finishing it."
+            before=$(git tag --list 'v*' --merged "$COMMIT" | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | grep -vxF "$last" | sort -V | tail -n1 || true)
+            { echo "version=$last"; echo "major=${last%%.*}"; echo "last=$before"; echo "bump=finished"; } >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [ -n "$last" ] && ! git merge-base --is-ancestor "$last" "$COMMIT"; then
             echo "::notice::$last is newer than $COMMIT; a later run released it."; exit 0
@@ -165,16 +180,20 @@ jobs:
           BUMP: ${{ steps.next.outputs.bump }}
         run: |
           set -euo pipefail
-          gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$COMMIT" > /dev/null
-          notes=(-F generate_release_notes=true)
-          [ -n "$LAST" ] && notes+=(-f "previous_tag_name=$LAST")
-          url=$(gh api -X POST "repos/$REPO/releases" -f "tag_name=$VERSION" -f "name=$VERSION" \
-            "${notes[@]}" -f make_latest=true --jq .html_url)
+          # A cancel leaves 10 seconds, enough for these few calls to end.
+          trap '' INT TERM
+          if ! git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then
+            gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$COMMIT" > /dev/null
+          fi
           if gh api "repos/$REPO/git/ref/tags/$MAJOR" > /dev/null 2>&1; then
             gh api -X PATCH "repos/$REPO/git/refs/tags/$MAJOR" -f "sha=$COMMIT" -F force=true > /dev/null
           else
             gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$MAJOR" -f "sha=$COMMIT" > /dev/null
           fi
+          notes=(-F generate_release_notes=true)
+          [ -n "$LAST" ] && notes+=(-f "previous_tag_name=$LAST")
+          url=$(gh api -X POST "repos/$REPO/releases" -f "tag_name=$VERSION" -f "name=$VERSION" \
+            "${notes[@]}" -f make_latest=true --jq .html_url)
           {
             echo "### Released $VERSION ($BUMP)"
             echo

@@ -23,6 +23,9 @@
 # Jumpstart's config), and its key is a secret of the `release` GitHub
 # environment, which deploys from main only, so no branch or pull request
 # can read it.
+#
+# Safe to cancel: every waiting run gets its turn, and re-running one that was
+# cut off after the tag publishes the GitHub release that is missing.
 name: release-tag
 
 on:
@@ -80,6 +83,7 @@ jobs:
     concurrency:
       group: jumpstart-release-${{ github.repository }}-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
       cancel-in-progress: false
+      queue: max   # each release PR names its own version, so none may be dropped
     timeout-minutes: 50
     permissions:
       contents: read
@@ -361,6 +365,8 @@ jobs:
 
       - name: Read the release
         id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [ -f "$RELEASE_FILE" ] || { echo "::error::$RELEASE_FILE not found."; exit 1; }
@@ -384,7 +390,12 @@ jobs:
           existing=$(git rev-parse -q --verify "refs/tags/$version^{commit}" || true)
           if [ -n "$existing" ]; then
             if [ "$existing" = "$commit" ]; then
-              echo "::notice::$version already tags $commit; nothing to do."
+              if [ "$GITHUB_EVENT_NAME" = pull_request ] || gh api "repos/$REPO/releases/tags/$version" > /dev/null 2>&1; then
+                echo "::notice::$version already tags $commit; nothing to do."
+                exit 0
+              fi
+              echo "::notice::The run that tagged $version was cut off before its GitHub release. Finishing it."
+              { echo "version=$version"; echo "commit=$commit"; echo "plan_ref=$plan_ref"; } >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "::error::$version already exists, on ${existing:0:12}. Release tags never move; pick the next version."
@@ -438,7 +449,11 @@ jobs:
           COMMIT: ${{ steps.read.outputs.commit }}
         run: |
           set -euo pipefail
-          gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$COMMIT" > /dev/null
+          # A cancel leaves 10 seconds, enough for these two calls to end.
+          trap '' INT TERM
+          if ! git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then
+            gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$COMMIT" > /dev/null
+          fi
           url=$(gh api -X POST "repos/$REPO/releases" -f "tag_name=$VERSION" -f "name=$VERSION" \
             -F generate_release_notes=true --jq .html_url)
           {
