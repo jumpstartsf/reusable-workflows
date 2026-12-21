@@ -24,6 +24,7 @@ next run with nothing to change on their side.
 | [`jumpstart-evidence.yml`](.github/workflows/jumpstart-evidence.yml) | Writes the SOC 2 evidence locker's nightly snapshot (access and the PR behind each grant, merged PRs with their reviews and checks, the SOC 2 grades, and the night's report) to the client's locked bucket, through an add-only role. Writes nothing when the locker is off | `infra-nightly.yml` |
 | [`jumpstart-evidence-export.yml`](.github/workflows/jumpstart-evidence-export.yml) | The auditor export of the SOC 2 evidence locker: every snapshot from one day to another, with the date each stays locked until, an `index.csv` by Trust Services Criteria ID and a `pull_requests.csv`, as one artifact. Reads through the locker's read-only role | `infra-evidence-export.yml` |
 | [`access-review.yml`](.github/workflows/access-review.yml) | Opens the quarterly access review PR: everyone's AWS, GitHub, Cloudflare and Google admin access and grants from `jumpstart.yaml`, with what changed since the last review, for the `compliance.access_reviewers` teams to sign off by approving | `infra-access-review.yml` |
+| [`runner-fallback.yml`](.github/workflows/runner-fallback.yml) | Runs a run's waiting jobs again on GitHub's runners when none of the client's own machines took them within 5 minutes. Jumpstart's monitoring API starts it | `runner-fallback.yml`, in every repo whose jobs can run on the client's machines |
 
 The [`skills/`](skills/) folder holds agent skills that client workflows load
 at run time, at the same tag: `jumpstart-access-request`, which the client's
@@ -263,6 +264,16 @@ The variable is a JSON object from class to one runner label, for example
 the run ID and attempt, which a CodeBuild-hosted runner's label must carry.
 A class that is missing uses the input.
 
+`JUMPSTART_RUNNERS_FIRST_TRY` has the same form and wins on a run's first
+attempt. Jumpstart's github stack puts the client's own machines only there,
+so running a job again, by hand or through
+[`runner-fallback.yml`](#runner-fallbackyml), never waits for a machine that
+is off. A workflow of the client's own picks its runner the same way:
+
+```yaml
+runs-on: ${{ fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').check || 'ubuntu-24.04' }}
+```
+
 AWS regions in GovCloud (`us-gov-*`) work; role ARNs use the region's
 partition. China regions are refused.
 
@@ -485,6 +496,23 @@ requests write on the client's code repo only. GitHub runs no workflows on a
 PR opened with `GITHUB_TOKEN`, so the cleanup PR uses the app.
 
 Caller permissions: `contents: read`.
+
+### runner-fallback.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `run_id` | required | The run to move, in the caller's repo |
+
+GitHub keeps a job waiting up to a day for a runner with its label and has no
+fallback. So Jumpstart's monitoring API looks every minute for jobs that have
+waited 5 minutes for the client's own machines, and sends the repo a
+`jumpstart-runner-fallback` event. This workflow then cancels the run and runs
+the cancelled jobs again as attempt 2, on GitHub's runners. Jobs that passed
+aren't repeated.
+
+It leaves a run alone while any of its jobs is running or waits for an
+approval, and it only moves a first attempt. The caller's job needs
+`actions: write`. Each move takes under a minute on a GitHub-hosted runner.
 
 ### secret-scan.yml
 

@@ -1,0 +1,64 @@
+# Reusable: moves a run to GitHub-hosted runners when none of the client's own
+# machines (ci.runners.onprem) took its jobs. It cancels the run and runs the
+# cancelled jobs again as attempt 2, which skips JUMPSTART_RUNNERS_FIRST_TRY.
+# Jobs that already passed keep their result.
+#
+# Jumpstart's monitoring API starts it, by repository_dispatch, once a job has
+# waited 5 minutes. GitHub has no such fallback of its own: a job waits for a
+# label's runner for a day, then fails.
+#
+# It only touches a run whose unfinished jobs all wait for a runner, so no
+# running job is interrupted, and only its first attempt.
+name: runner-fallback
+
+on:
+  workflow_call:
+    inputs:
+      run_id:
+        description: The run to move, in the caller's repo.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  move:
+    name: Move to GitHub's runners
+    # Never on the client's machines: it runs because none is free.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # cancels the run and runs its jobs again
+    steps:
+      - name: Run the waiting jobs again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run_id must be a number."; exit 1; }
+          run="repos/$REPO/actions/runs/$RUN_ID"
+          state() { gh api "$run" --jq '"\(.status) \(.run_attempt) \(.html_url)"'; }
+
+          read -r status attempt url <<< "$(state)"
+          if [ "$status" = completed ] || [ "$attempt" != 1 ]; then
+            echo "::notice::Nothing to do: $url is $status, attempt $attempt."
+            exit 0
+          fi
+          waiting=$(gh api "$run/jobs?per_page=100" --paginate --jq '.jobs[] | select(.status != "completed")' |
+            jq -s 'length > 0 and all(.[]; .status == "queued") and any(.[].labels[]; startswith("jumpstart-"))')
+          if [ "$waiting" != true ]; then
+            echo "::notice::Left alone: $url has a job running, or none that waits for your machines."
+            exit 0
+          fi
+
+          gh api -X POST "$run/cancel" --silent
+          for _ in $(seq 60); do
+            read -r status attempt url <<< "$(state)"
+            [ "$status" != completed ] || break
+            sleep 2
+          done
+          [ "$status" = completed ] || { echo "::error::$url didn't stop within 2 minutes."; exit 1; }
+          gh api -X POST "$run/rerun-failed-jobs" --silent
+          echo "No machine of yours took this run's jobs within 5 minutes, so they moved to GitHub's runners: $url" >> "$GITHUB_STEP_SUMMARY"

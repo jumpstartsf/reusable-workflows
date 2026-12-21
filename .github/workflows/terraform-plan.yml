@@ -113,7 +113,7 @@ env:
 jobs:
   stacks:
     name: Find stacks
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').check || fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').check || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     # Pull requests from forks get no OIDC token and must never reach these roles.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -161,7 +161,7 @@ jobs:
 
   scan:
     name: Scan Terraform and secrets
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # No cloud credentials and no secrets: a compromised scanner gets nothing.
@@ -235,7 +235,7 @@ jobs:
     name: Plan ${{ matrix.stack }}
     needs: stacks
     if: needs.stacks.outputs.list != '[]'
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read

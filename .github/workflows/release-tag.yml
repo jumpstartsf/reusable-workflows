@@ -77,7 +77,7 @@ permissions:
 jobs:
   tag:
     name: ${{ github.event_name == 'pull_request' && 'Check the release' || 'Tag the release' }}
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     # A PR run checks only, so it never gets the release app's key.
     environment: ${{ github.event_name != 'pull_request' && inputs.tag && inputs.environment || '' }}
     concurrency:
