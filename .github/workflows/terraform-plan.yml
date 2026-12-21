@@ -12,6 +12,12 @@
 # in place on every push. Also used nightly with fail_on_changes for drift,
 # and on a release PR to show what the release will apply to the
 # environments that deploy from release tags (only_envs, ref).
+#
+# Safe to cancel, so a caller can set cancel-in-progress. Plans take no state
+# lock: nothing here changes state, so there is nothing to protect, and a plan
+# that dies can't leave a lock behind or hold up an apply. The price is that a
+# plan made while that stack is being applied can show changes the apply is
+# about to make; the apply plans again for itself.
 name: terraform-plan
 
 on:
@@ -377,7 +383,7 @@ jobs:
         id: plan
         run: |
           set +e -uo pipefail  # the runner starts bash with -e; plan exits 2 when it has changes
-          terraform -chdir="$STACK_DIR" plan -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan > "$RUNNER_TEMP/plan.log" 2>&1
+          terraform -chdir="$STACK_DIR" plan -no-color -lock=false -detailed-exitcode -out=tfplan > "$RUNNER_TEMP/plan.log" 2>&1
           code=$?
           cat "$RUNNER_TEMP/plan.log"
           if [ "$code" -eq 1 ]; then
@@ -395,7 +401,7 @@ jobs:
           echo "outcome=$([ "$code" -eq 2 ] && echo changes || echo none)" >> "$GITHUB_OUTPUT"
 
       - name: Summary
-        if: always() && steps.plan.outputs.outcome != ''
+        if: ${{ !cancelled() && steps.plan.outputs.outcome != '' }}
         env:
           OUTCOME: ${{ steps.plan.outputs.outcome }}
           ADD: ${{ steps.plan.outputs.add }}
@@ -434,7 +440,7 @@ jobs:
           cat "$body" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment on the pull request
-        if: always() && inputs.comment_on_pr && github.event_name == 'pull_request' && steps.plan.outputs.outcome != ''
+        if: ${{ !cancelled() && inputs.comment_on_pr && github.event_name == 'pull_request' && steps.plan.outputs.outcome != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}

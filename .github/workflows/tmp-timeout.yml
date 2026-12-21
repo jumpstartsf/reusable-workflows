@@ -1,0 +1,45 @@
+name: tmp-timeout
+on:
+  push:
+    branches:
+    - claude/project-thread-rmbrg9
+permissions:
+  contents: read
+jobs:
+  timeout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    env:
+      INFRA_DIR: infra
+      TF_IN_AUTOMATION: 'true'
+      TF_INPUT: 'false'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+      with:
+        terraform_version: 1.17.2
+        terraform_wrapper: false
+    - name: Set up
+      run: 'pip install -q pyyaml
+
+        nohup python3 tmp/server.py 0 > server.log 2>&1 &
+
+        sleep 4; ls infra'
+    - name: Plan and apply each stack
+      env:
+        ALLOW_DESTROY: 'false'
+        ACCESS_REMOVAL_TYPES: ''
+      run: "set +e -uo pipefail  # the runner starts bash with -e; this loop reads exit codes itself\nsummary=\"$GITHUB_STEP_SUMMARY\"\nrun=\"$RUNNER_TEMP/terraform-run\"\nmkdir -p \"$run\"\nstopping=\"\"\ntrap 'stopping=1' INT TERM\ntf() {\n  local pid follow code\n  [ -z \"$stopping\" ] || exit 130\n  : > \"$run/log\"\n  setsid terraform \"$@\" > \"$run/log\" 2>&1 < /dev/null &\n  pid=$!\n  echo \"$pid\" > \"$run/pid\"\n  tail -n +1 -s 0.5 -f --pid=\"$pid\" \"$run/log\" &\n  follow=$!\n  wait \"$pid\"\n  code=$?\n  if [ -n \"$stopping\" ]; then kill \"$follow\"; exit 130; fi\n  rm -f \"$run/pid\"\n  wait \"$follow\"\n  return \"$code\"\n}\n# Who holds the lock, when that is why Terraform failed.\nlock_holder() {\n  grep -q 'Error acquiring the state lock' \"$run/log\" || return 0\n  echo \"  Its state is locked. If the run or person below is done, clear the lock\"\n  echo \"  ([how](https://github.com/jumpstartsf/reusable-workflows#a-stack-stays-locked)):\"\n  echo '  ```'\n  sed -n '/Lock Info:/,/Created:/p' \"$run/log\" | sed 's/^[^A-Za-z]*/  /'\n  echo '  ```'\n}\necho \"## Apply\" >> \"$summary\"\n# Read the list on fd 3 so nothing terraform runs can swallow it.\nwhile IFS= read -r stack <&3; do\n  [ -z \"$stopping\" ] || exit 130\n  dir=\"$INFRA_DIR/$stack\"\n  echo \"$stack\" > \"$run/stack\"\n  echo planning > \"$run/phase\"\n  echo \"::group::$stack\"\n  terraform -chdir=\"$dir\" init -backend-config=backend.hcl -lock-timeout=5s || { echo \"- \u274C \\`$stack\\`: init failed\" >> \"$summary\"; exit 1; }\n  tf -chdir=\"$dir\" plan -no-color -lock-timeout=5s -detailed-exitcode -out=tfplan\n  code=$?\n  if [ \"$code\" -ne 0 ] && [ \"$code\" -ne 2 ]; then\n    { echo \"- \u274C \\`$stack\\`: plan failed\"; lock_holder; } >> \"$summary\"\n    exit 1\n  fi\n  if [ \"$code\" -eq 0 ]; then\n    echo finished > \"$run/phase\"\n    echo \"- \\`$stack\\`: no changes\" >> \"$summary\"\n    echo \"::endgroup::\"\n    continue\n  fi\n  terraform -chdir=\"$dir\" show -json tfplan > \"$RUNNER_TEMP/plan.json\"\n  # Removing access (a lapsed grant, someone leaving a team) is routine;\n  # destroying anything else needs a person.\n  ok_types=$(jq -cn --arg t \"$ACCESS_REMOVAL_TYPES\" '$t | split(\" \") | map(select(length > 0))')\n  deletes=$(jq -r --argjson ok \"$ok_types\" '.resource_changes[]? | select(.change.actions | index(\"delete\")) | select(.type as $t | $ok | index($t) | not) | .address' \"$RUNNER_TEMP/plan.json\")\n  removals=$(jq -r --argjson ok \"$ok_types\" '.resource_changes[]? | select(.change.actions | index(\"delete\")) | select(.type as $t | $ok | index($t)) | .address' \"$RUNNER_TEMP/plan.json\")\n  rm -f \"$RUNNER_TEMP/plan.json\"\n  if [ -n \"$removals\" ]; then\n    {\n      echo \"- \\`$stack\\`: removes access:\"\n      while IFS= read -r a; do echo \"  - \\`$a\\`\"; done <<< \"$removals\"\n    } >> \"$summary\"\n  fi\n  if [ -n \"$deletes\" ] && [ \"$ALLOW_DESTROY\" != true ]; then\n    {\n      echo \"- \u26D4 \\`$stack\\`: stopped. The plan destroys or replaces:\"\n      while IFS= read -r a; do echo \"  - \\`$a\\`\"; done <<< \"$deletes\"\n      echo \"  If that is intended, run this workflow by hand with allow_destroy.\"\n    } >> \"$summary\"\n    echo \"::error title=$stack would destroy resources::Stopped before applying. See the job summary.\"\n    exit 1\n  fi\n  echo applying > \"$run/phase\"\n  if ! tf -chdir=\"$dir\" apply -no-color -lock-timeout=5s tfplan; then\n    { echo \"- \u274C \\`$stack\\`: apply failed\"; lock_holder; } >> \"$summary\"\n    exit 1\n  fi\n  echo finished > \"$run/phase\"\n  echo \"- \u2705 \\`$stack\\`: applied\" >> \"$summary\"\n  echo \"::endgroup::\"\ndone 3< \"$RUNNER_TEMP/stacks.txt\"\nrm -rf \"$run\"\n"
+    - name: Stop Terraform cleanly
+      if: always()
+      env:
+        JOB_STATUS: ${{ job.status }}
+        GRACE_SECONDS: '240'
+      run: "set +e -uo pipefail  # the runner starts bash with -e; this step must get to its end\nrun=\"$RUNNER_TEMP/terraform-run\"\n[ -f \"$run/stack\" ] || exit 0\nstack=$(cat \"$run/stack\")\nphase=$(cat \"$run/phase\")\npid=$(cat \"$run/pid\" 2> /dev/null || true)\nrunning() { [ -n \"$pid\" ] && grep -qsv ') Z ' \"/proc/$pid/stat\"; }\nwait_for() {  # seconds\n  local end=$((SECONDS + $1))\n  while running && [ \"$SECONDS\" -lt \"$end\" ]; do sleep 1; done\n}\nend=clean\nif running; then\n  echo \"::warning title=Stopping Terraform::Stopped while $phase $stack. Waiting for Terraform to save its state and release its lock.\"\n  tail -n 20 -s 0.5 -f --pid=\"$pid\" \"$run/log\" &\n  follow=$!\n  kill -INT \"$pid\"\n  wait_for \"$GRACE_SECONDS\"\n  if running; then\n    end=forced\n    kill -INT \"$pid\"\n    wait_for 20\n  fi\n  sleep 1\n  kill \"$follow\" 2> /dev/null\nelif [ \"$JOB_STATUS\" != cancelled ]; then\n  exit 0\nfi\nif running || grep -qsE 'Error releasing the state lock|Failed to (save|persist) state' \"$run/log\"; then end=locked; fi\n{\n  case \"$phase:$end\" in\n    finished:*) echo \"- \u26A0\uFE0F Stopped after \\`$stack\\`.\" ;;\n    *:locked)\n      echo \"- \u274C \\`$stack\\`: stopped while $phase, and Terraform couldn't save its state or release its lock.\"\n      echo \"  Read the log, check by hand what it was changing, then [clear the lock](https://github.com/jumpstartsf/reusable-workflows#a-stack-stays-locked).\" ;;\n    planning:*) echo \"- \u26A0\uFE0F \\`$stack\\`: stopped while planning. Nothing in it changed, and it isn't locked.\" ;;\n    *:clean)\n      echo \"- \u26A0\uFE0F \\`$stack\\`: stopped while applying. Terraform saved its state and released its lock.\"\n      echo \"  A resource it was still creating is replaced next time, so that plan may need allow_destroy.\" ;;\n    *:forced)\n      echo \"- \u274C \\`$stack\\`: cut off while applying, because Terraform didn't stop in time. It may have left its lock behind, and changes its state doesn't have.\"\n      echo \"  Read the log, check by hand what it was still changing, then [clear the lock](https://github.com/jumpstartsf/reusable-workflows#a-stack-stays-locked) if the next apply finds one.\" ;;\n  esac\n  left=$(awk -v s=\"$stack\" 'found; $0 == s { found = 1 }' \"$RUNNER_TEMP/stacks.txt\" | paste -sd' ')\n  [ -z \"$left\" ] || echo \"- Not reached: \\`${left// /\\`, \\`}\\`\"\n  echo \"- To finish, run this workflow by hand on \\`$GITHUB_REF_NAME\\`.\"\n} >> \"$GITHUB_STEP_SUMMARY\"\ncat \"$GITHUB_STEP_SUMMARY\"\n"
+    - name: What was left behind
+      if: always()
+      env:
+        JOB_STATUS: ${{ job.status }}
+      run: 'date -u +%T; echo "job.status=$JOB_STATUS"; echo "LEFT: $(curl -s --noproxy "*" http://127.0.0.1:5555/dump)"; pgrep -ax terraform || echo "terraform is gone"; cat server.log'
