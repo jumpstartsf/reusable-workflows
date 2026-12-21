@@ -42,7 +42,7 @@ env:
 jobs:
   test:
     name: Format, validate, test
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
       TF_IN_AUTOMATION: "true"

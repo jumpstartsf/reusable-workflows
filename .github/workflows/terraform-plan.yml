@@ -113,7 +113,7 @@ env:
 jobs:
   stacks:
     name: Find stacks
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').check || fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     # Pull requests from forks get no OIDC token and must never reach these roles.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -235,7 +235,7 @@ jobs:
     name: Plan ${{ matrix.stack }}
     needs: stacks
     if: needs.stacks.outputs.list != '[]'
-    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read

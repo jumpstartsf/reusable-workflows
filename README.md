@@ -244,10 +244,19 @@ does today.
 
 | Class | Jobs | Needs |
 | --- | --- | --- |
-| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `secret-scan`, `terraform-plan`'s stack list | No Docker, no root, under 15 minutes |
-| `terraform` | `terraform-plan`'s plans, `terraform-apply`, `terraform-module-test`'s tests | Can run for an hour; holds state locks |
+| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `semver-release`, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
+| `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
+| `terraform` | `terraform-apply`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
+| `plan` | `terraform-plan`'s plans, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test` and `container-build`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test | Docker, native arm64 |
+
+`check` and `plan` are the parts of `light` and `terraform` that change
+nothing: no write credentials, no release key, and a run that is lost can
+simply be run again. Give only these two a label to put them on a machine
+that isn't always on, and applies, releases and the nightly reports stay on
+GitHub-hosted runners. Without a label of their own they follow `light` and
+`terraform`.
 
 The variable is a JSON object from class to one runner label, for example
 `{"light":"codebuild-aws-shared-ci-light-cb-{0}-{1}"}`. `{0}` and `{1}` become
