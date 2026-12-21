@@ -158,6 +158,51 @@ another account's registry; its deploy role may only pull from the source
 environment's repository to copy a release. Tags are `<commit>-<run>-<attempt>` because ECR tags are
 immutable and a rebuild produces a new digest.
 
+## Cancelling a run
+
+Any run can be cancelled, by hand, by a newer push or by its timeout. GitHub
+signals only the running step's shell, kills it 10 seconds later, and ends the
+job after 5 minutes
+([workflow cancellation](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)),
+so each workflow is built for that:
+
+- **Plans take no state lock** (`-lock=false`). They change nothing, so a
+  plan can be cancelled at any point, and callers can set
+  `cancel-in-progress: true`. A plan made while its stack is being applied can
+  show changes that apply is about to make.
+- **An apply stops cleanly.** Terraform runs out of the runner's reach. The
+  step "Stop Terraform cleanly" interrupts it and gives it 4 minutes to save
+  its state and release its lock. The summary says which stack it stopped in
+  and which it never reached. To finish, run the apply workflow by hand.
+- **Applies and releases wait their turn** (`queue: max`). Without it, GitHub
+  keeps one waiting run per concurrency group and cancels the others.
+- **A release that was cut off finishes when re-run.** Re-run the cancelled
+  job; it does only what is missing.
+- **A deploy carries on in ECS.** Cancelling during the rollout stops only the
+  watching. The summary says so.
+
+`tests/` cancels the plan and apply steps the way GitHub does, and cuts
+releases off after each call; the `lint` workflow runs it on every PR.
+
+### A stack stays locked
+
+One case is left: an apply whose runner died, or that someone force-cancelled,
+gets no chance to clean up. The next apply of that stack then fails after 5
+minutes, and its summary shows who holds the lock, since when, and a link to
+the lock file. Nothing clears it automatically, because the stack may have
+changes its state doesn't know about.
+
+1. Make sure the holder is done. `runner@...` is a CI run: look in the repo's
+   Actions tab for an apply still going. Anything else is a person's machine.
+2. Read the log of the run that left it, and check by hand what it was
+   changing when it stopped.
+3. Delete the lock file, `<key>.tflock` in the state bucket (both are in the
+   stack's `backend.hcl`), or run
+   `terraform -chdir=infra/<stack> force-unlock <ID>` signed in to the
+   management account.
+4. Run the apply workflow by hand. If it wants to create something that
+   already exists, import it first.
+
 ## Scanning
 
 Trivy runs from its container image pinned by digest
@@ -186,7 +231,7 @@ root.
 | Input | Default | Notes |
 | --- | --- | --- |
 | `runner` | `ubuntu-24.04` | Runner label for the jobs (`scan_runner` for `container-build`'s scan). A self-hosted runner needs the tools of GitHub's image. A class in `JUMPSTART_RUNNERS` overrides it |
-| `timeout_minutes` | per workflow | `terraform-plan` (60, per stack), `terraform-apply` (360), `terraform-module-test` (60). `ecs-deploy`'s is the rollout wait |
+| `timeout_minutes` | per workflow | `terraform-plan` (60, per stack), `terraform-apply` (350), `terraform-module-test` (60). `ecs-deploy`'s is the rollout wait |
 
 ### Runner classes
 
@@ -638,6 +683,8 @@ jobs:
 - `actionlint` (which runs `shellcheck` on every script) must pass:
   `pip install actionlint-py shellcheck-py && actionlint`. The `lint`
   workflow runs it on every PR.
+- The cancel tests must pass, with `terraform` on the path:
+  `pip install pyyaml && python3 -m unittest discover -s tests -v`.
 - Releases are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 

@@ -21,6 +21,9 @@
 #   task     aws-<env>-<service>-task, container <service>
 # Waits for the rollout; if ECS rolls it back (circuit breaker or an alarm),
 # the job fails.
+#
+# Safe to cancel: each step can run again, and once ECS has the new revision
+# it finishes the rollout, or rolls it back, by itself. The summary says so.
 name: ecs-deploy
 
 on:
@@ -326,6 +329,7 @@ jobs:
           echo "Registered $arn"
 
       - name: Roll out
+        id: rollout
         env:
           ARN: ${{ steps.release.outputs.arn }}
           TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
@@ -336,6 +340,7 @@ jobs:
           cluster="$ECS_CLUSTER"
           svc="$ECS_SERVICE"
           aws ecs update-service --cluster "$cluster" --service "$svc" --task-definition "$ARN" --query service.serviceName --output text
+          echo "started=true" >> "$GITHUB_OUTPUT"
           minutes=$(( TIMEOUT_MINUTES > 45 ? 45 : TIMEOUT_MINUTES ))
           deadline=$(( $(date +%s) + minutes * 60 ))
           # Stable means one deployment left and every task running. The
@@ -360,4 +365,16 @@ jobs:
             echo "- Image \`$DIGEST\` (tag \`$TAG\`)"
             [ -z "$SOURCE_PREFIX" ] || echo "- The image $SOURCE_ENV ran for this release, copied from its registry"
             echo "- Task definition \`${ARN##*/}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cancelled during the rollout
+        if: cancelled() && steps.rollout.outputs.started == 'true'
+        env:
+          ARN: ${{ steps.release.outputs.arn }}
+        run: |
+          {
+            echo "### ⚠️ Cancelled, but ECS is still rolling out $SERVICE to $ENV_NAME"
+            echo
+            echo "Cancelling only stopped this run from watching. ECS finishes rolling out \`${ARN##*/}\`, or rolls it back, by itself."
+            echo "To put another version there, deploy it."
           } >> "$GITHUB_STEP_SUMMARY"

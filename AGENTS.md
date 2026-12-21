@@ -43,6 +43,13 @@ this file adds what is specific to this repo.
   `SOURCE_AWS_ACCOUNT_ID` and `AWS_MGMT_ACCOUNT_ID`. Validate the value
   (12 digits, a region name) before using it, and never rename a variable:
   Jumpstart's github stack sets them by these names.
+- Any run can be cancelled at any moment (README, "Cancelling a run"). GitHub
+  signals only the step's shell and kills it 10 seconds later. So: a plan
+  takes no lock; an apply runs Terraform through `tf` and is stopped by the
+  "Stop Terraform cleanly" step; a concurrency group whose waiting runs each
+  matter sets `queue: max`; and a step that makes several changes in a row can
+  be re-run after any of them. Add a test to `tests/` when you add a step that
+  changes something.
 - Images are built once, in `container-build`, and deployed by digest. Never
   add a build step to a deploy workflow.
 - No step may run `terraform destroy`, `import` or `state` commands, or
@@ -72,9 +79,10 @@ this file adds what is specific to this repo.
 
 ## Before releasing
 
-1. `pre-commit run --all-files` (gitleaks) and `actionlint` pass
-   (`actionlint` runs `shellcheck` on every script). Install the hook once
-   per clone with `pre-commit install`.
+1. `pre-commit run --all-files` (gitleaks), `actionlint` and the cancel tests
+   (`python3 -m unittest discover -s tests`) pass (`actionlint` runs
+   `shellcheck` on every script). Install the hook once per clone with
+   `pre-commit install`.
 2. Check callers against these definitions: copy the Jumpstart starter's
    `.github/workflows/` next to these files, rewrite `uses:` to
    `./.github/workflows/<file>.yml`, and run `actionlint` on the copy.
