@@ -58,10 +58,17 @@ jobs:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
 
+      # Module folders commit no lock file, and without one Terraform ignores the
+      # cache and downloads every provider again in every folder. The second
+      # setting allows it: the lock files it could leave incomplete are never
+      # kept, and this job holds no credentials. Don't copy it to plan or apply.
       - name: Provider cache
         run: |
           mkdir -p "$HOME/.terraform.d/plugin-cache"
-          echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+          {
+            echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache"
+            echo "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true"
+          } >> "$GITHUB_ENV"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
