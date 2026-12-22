@@ -24,6 +24,24 @@ jobs:
       test_command: test "$(docker run --rm "$IMAGE")" = "built once"
       retention_days: 1
 
+  # ecs-deploy copies the archive to ECR by digest, with skopeo.
+  deployable:
+    name: The archive holds the digest
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/image
+      - env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          skopeo copy --preserve-digests --multi-arch all "oci-archive:$RUNNER_TEMP/image/image.tar" "dir:$RUNNER_TEMP/copy"
+          [ "sha256:$(sha256sum < "$RUNNER_TEMP/copy/manifest.json" | cut -d' ' -f1)" = "$DIGEST" ]
+
   check:
     uses: ./.github/workflows/service-check.yml
     with:

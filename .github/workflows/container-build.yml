@@ -115,7 +115,10 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           provenance: false
           push: false
-          outputs: type=oci,dest=${{ runner.temp }}/image/image.tar,name=${{ steps.names.outputs.local }}
+          # An archive every reader opens: docker load and Trivy want its
+          # manifest.json, skopeo (ecs-deploy) its OCI index. The digest is
+          # the same as type=oci's.
+          outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/image/image.tar,name=${{ steps.names.outputs.local }}
           pull: ${{ inputs.fresh }}
           no-cache: ${{ inputs.fresh }}
           cache-from: type=gha,scope=${{ inputs.service }}
