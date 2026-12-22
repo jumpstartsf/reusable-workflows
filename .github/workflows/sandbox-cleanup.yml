@@ -1,0 +1,865 @@
+# Reusable: deletes old resources in the sandbox accounts (docs/sandbox.md in
+# Jumpstart's modules repo).
+#
+# Every night, in each person's sandbox account:
+#
+#   list     aws-nuke lists every resource in the client's regions. A resource's
+#            age counts from the first night it was seen, kept in the state
+#            bucket (sandbox-cleanup/<account>.json); losing that record only
+#            starts the count again
+#   warn     warn_days before anything goes, a GitHub issue in this repo tells
+#            the owner what and when. Nothing is deleted without that warning
+#   delete   what is delete_after_days old (features.sandbox, or the person's
+#            own). A jumpstart:keep-until tag holds a resource back, up to
+#            keep_max_days ahead. A stack goes as one, and a VPC stays while
+#            anything newer uses it
+#
+# aws-nuke gets a list of exactly what to delete. A dry run with that list
+# comes first, and if it names anything else, nothing is deleted. A region that
+# can't be read in full stops all deletion in that account for the night. What
+# Jumpstart, AWS and every account's defaults put there is never touched.
+#
+# It signs in to each sandbox directly through GitHub OIDC, to a role that only
+# main's infra jobs can use, and in the management account to one that lists the
+# accounts, reads their budgets and keeps the record.
+#
+# The artifact "jumpstart-sandbox" says what is in each sandbox, what goes next
+# and what went, for Jumpstart's app. With jumpstart.mode: self-managed it isn't
+# written; the cleanup runs all the same.
+#
+# With no cleanup in the config (every delete_after_days null), or no sandbox
+# ever made (the free scale), it does nothing and succeeds.
+name: sandbox-cleanup
+
+on:
+  workflow_call:
+    inputs:
+      infra_dir:
+        type: string
+        default: infra
+      environment:
+        description: GitHub environment the job runs in, which the cleanup roles trust (infra). Empty on GitHub Free, where they trust main itself.
+        type: string
+        default: ""
+      mgmt_account_id:
+        description: The management account's ID. Empty uses the AWS_MGMT_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      terraform_version:
+        description: Terraform version for reading the config. Jumpstart bumps this in its releases, with terraform-plan's.
+        type: string
+        default: "1.17.2"
+      runner:
+        description: Runner label for this workflow's jobs. It needs python3, curl and the AWS CLI, as on GitHub's ubuntu-24.04 image.
+        type: string
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    name: sandbox cleanup
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write   # signs in to the cleanup roles
+      issues: write     # warns each owner
+    env:
+      CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+      INFRA_DIR: ${{ inputs.infra_dir }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      # The roles trust main only.
+      - name: Main only
+        id: main
+        run: |
+          echo "WORK=$RUNNER_TEMP/sandbox" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/sandbox"
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The sandbox cleanup runs from main only, so this run on $GITHUB_REF does nothing."
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.main.outputs.on == 'true'
+        with:
+          persist-credentials: false
+
+      # The config module the stacks use, the one most of them name. Only a
+      # GitHub git source counts.
+      - name: Find the config module
+        id: module
+        if: steps.main.outputs.on == 'true'
+        run: |
+          python3 - <<'PY'
+          import collections, os, pathlib, re
+
+          found = collections.Counter()
+          for path in sorted(pathlib.Path(os.environ["INFRA_DIR"]).rglob("*.tf")):
+              if ".terraform" in path.parts:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="replace")
+              for m in re.finditer(r'source\s*=\s*"([^"]*//modules/config(?:\?ref=[^"]*)?)"', text):
+                  found[m.group(1)] += 1
+          source = found.most_common(1)[0][0] if found else ""
+          if source and not re.fullmatch(r"git::https://github\.com/[A-Za-z0-9-]+/modules\.git//modules/config(\?ref=[A-Za-z0-9._/-]+)?", source):
+              source = ""
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"source={source}\n")
+          print(f"config module: {source or 'none found'}")
+          PY
+
+      - name: No config module
+        if: steps.main.outputs.on == 'true' && steps.module.outputs.source == ''
+        run: echo "::notice::No stack names a GitHub source for Jumpstart's config module, so there are no sandboxes to clean."
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: steps.module.outputs.source != ''
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # A root with only the config module: no providers, backend or state.
+      # try() reads a module from before the cleanup as having none.
+      - name: Read the config
+        id: config
+        if: steps.module.outputs.source != ''
+        env:
+          SOURCE: ${{ steps.module.outputs.source }}
+        run: |
+          root="$WORK/config"
+          log="$WORK/config.log"
+          mkdir -p "$root"
+          cat > "$root/main.tf" <<EOF
+          module "config" {
+            source      = "$SOURCE"
+            config_file = "$GITHUB_WORKSPACE/$CONFIG"
+          }
+          output "sandbox" { value = try(module.config.aws.sandbox, null) }
+          output "primary_region" { value = module.config.aws.primary_region }
+          output "allowed_regions" { value = module.config.aws.allowed_regions }
+          output "state_bucket_format" { value = module.config.aws.state_bucket_format }
+          output "people" { value = module.config.people }
+          output "mode" { value = try(module.config.jumpstart.mode, "self-managed") }
+          EOF
+          if ! { terraform -chdir="$root" init -input=false -backend=false -no-color &&
+            terraform -chdir="$root" plan -input=false -lock=false -no-color -out=config.tfplan; } > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          terraform -chdir="$root" show -json config.tfplan > "$WORK/plan.json"
+          python3 - <<'PY'
+          import json, os
+          outputs = json.load(open(os.path.join(os.environ["WORK"], "plan.json")))["planned_values"]["outputs"]
+          values = {k: v.get("value") for k, v in outputs.items()}
+          on = bool((values.get("sandbox") or {}).get("cleanup"))
+          json.dump(values, open(os.path.join(os.environ["WORK"], "config.json"), "w"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"on={'true' if on else 'false'}\nmode={values.get('mode')}\n")
+          print(f"sandbox cleanup: {'on' if on else 'off'}")
+          PY
+
+      - name: Cleanup off
+        if: steps.config.outputs.on == 'false'
+        run: echo "::notice::No sandbox account has a cleanup (features.sandbox.delete_after_days), so there is nothing to do."
+
+      - name: Install aws-nuke
+        if: steps.config.outputs.on == 'true'
+        env:
+          VERSION: "3.69.1"
+          SHA256_AMD64: e906e646482269400d11545fdfef4be37708923f0bbaee31dc36224f01d40136
+          SHA256_ARM64: e317812b5ae1119d1fb97e4b50d2cabd1a58e96c760a96f9f745b87b5c8102b7
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) arch=amd64 sha="$SHA256_AMD64" ;;
+            aarch64 | arm64) arch=arm64 sha="$SHA256_ARM64" ;;
+            *) echo "::error::No aws-nuke for $(uname -m)."; exit 1 ;;
+          esac
+          curl -sSfL --retry 3 -o "$WORK/aws-nuke.tar.gz" \
+            "https://github.com/ekristen/aws-nuke/releases/download/v$VERSION/aws-nuke-v$VERSION-linux-$arch.tar.gz"
+          echo "$sha  $WORK/aws-nuke.tar.gz" | sha256sum --check --quiet
+          mkdir -p "$WORK/bin"
+          tar -xzf "$WORK/aws-nuke.tar.gz" -C "$WORK/bin" aws-nuke
+          echo "$WORK/bin" >> "$GITHUB_PATH"
+
+      # Safe to cancel anywhere: the record is written before anything is
+      # deleted, and what is half deleted is found again the next night.
+      - name: Clean up
+        id: cleanup
+        if: steps.config.outputs.on == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MGMT_ACCOUNT_ID: ${{ inputs.mgmt_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, datetime as dt, json, os, pathlib, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+          work = pathlib.Path(os.environ["WORK"])
+          config = json.loads((work / "config.json").read_text())
+          sandbox, cleanup = config["sandbox"], config["sandbox"]["cleanup"]
+          primary, allowed = config["primary_region"], config["allowed_regions"]
+          people = config.get("people") or {}
+          mgmt_id, repo = os.environ["MGMT_ACCOUNT_ID"], os.environ["REPO"]
+          bucket = config["state_bucket_format"] % mgmt_id
+          now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+          today = now.date()
+          DAY = dt.timedelta(days=1)
+          WARN = cleanup["warn_days"] * DAY
+          KEEP_MAX = cleanup["keep_max_days"] * DAY
+          KEEP_TAG = cleanup["keep_tag"]
+          HISTORY = 30 * DAY
+          LISTED = 500
+
+
+          class Problem(Exception):
+              """Something the owner or the infra team should read."""
+
+
+          # ---- What is never deleted ------------------------------------------------
+          # Not scanned at all: contents that go with their container, and what the
+          # organization's own security services and SCPs look after.
+          EXCLUDED_TYPES = [
+              "S3Object", "S3MultipartUpload", "S3VectorsVector", "DynamoDBTableItem", "MediaStoreDataItems",
+              "GuardDutyDetector", "SecurityHub", "SecurityHubV2", "Inspector2", "Macie", "CloudTrailTrail",
+              "ConfigServiceConfigRule", "ConfigServiceConfigurationRecorder", "ConfigServiceConformancePack",
+              "ConfigServiceDeliveryChannel", "AccessAnalyzer", "AccessAnalyzerArchiveRule",
+              "EC2DefaultSecurityGroupRule", "IAMAccountSettingPasswordPolicy", "OpsWorksUserProfile",
+          ]
+          # Jumpstart's own pieces, AWS's, and the defaults every account has.
+          PROTECTED_NAME = re.compile(
+              r"^(AWSReservedSSO_|AWSSSO_|AWSServiceRole|OrganizationAccountAccessRole$|aws-org-|aws-mgmt-|aws-sandbox-cleanup"
+              r"|stacksets-exec-|StackSet-|token\.actions\.githubusercontent\.com$|root-account-mfa-device$"
+              r"|default$|default[.:]|primary$|AwsDataCatalog$|aws/|alias/aws/)", re.I)
+          DEFAULT_PROPS = ("prop:IsDefault", "prop:DefaultVPC", "prop:DefaultForAz")
+          # A VPC's own parts. They stay as long as something newer runs in the VPC.
+          NETWORK_TYPES = {
+              "EC2VPC", "EC2Subnet", "EC2RouteTable", "EC2InternetGateway", "EC2InternetGatewayAttachment",
+              "EC2EgressOnlyInternetGateway", "EC2NATGateway", "EC2NetworkACL", "EC2SecurityGroup", "EC2VPCEndpoint",
+              "EC2DHCPOption",
+          }
+          # Turns off deletion protection: the warning and the keep tag stand in for it.
+          SETTINGS = {t: {"DisableDeletionProtection": True} for t in (
+              "CloudFormationStack", "CloudWatchLogsLogGroup", "CognitoUserPool", "DSQLCluster", "DocDBCluster", "DynamoDBTable",
+              "EC2Instance", "EKSCluster", "ELBv2", "NeptuneCluster", "NeptuneGraph", "NeptuneInstance", "NetworkFirewall",
+              "PinpointPhoneNumber", "QLDBLedger", "RDSInstance")}
+          SETTINGS["EC2Instance"]["DisableStopProtection"] = True
+          # How aws-nuke names a resource that has no name of its own.
+          ID_PROPS = ("ARN", "Arn", "ID", "Id", "Identifier", "Name")
+
+
+          # ---- Signing in and calling AWS -------------------------------------------
+          def sign_in(account, role):
+              """One fresh GitHub token, traded for the role in that account itself."""
+              req = urllib.request.Request(
+                  os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com",
+                  headers={"Authorization": f"bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  token = json.load(r)["value"]
+              path = work / f"oidc-{account}"
+              path.touch(mode=0o600)
+              path.write_text(token)
+              try:
+                  out = aws(None, "sts", "assume-role-with-web-identity", "--role-arn", f"arn:aws:iam::{account}:role/{role}",
+                            "--role-session-name", f"sandbox-cleanup-{os.environ['RUN_ID']}", "--duration-seconds", "3600",
+                            "--web-identity-token", f"file://{path}")
+              finally:
+                  path.unlink()
+              if out["AssumedRoleUser"]["Arn"].split(":")[4] != account:
+                  raise Problem(f"signed in to another account than {account}")
+              c = out["Credentials"]
+              return {"AWS_ACCESS_KEY_ID": c["AccessKeyId"], "AWS_SECRET_ACCESS_KEY": c["SecretAccessKey"], "AWS_SESSION_TOKEN": c["SessionToken"]}
+
+
+          def aws_env(creds):
+              drop = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE")
+              return {k: v for k, v in os.environ.items() if k not in drop} | (creds or {}) | {"AWS_PAGER": ""}
+
+
+          def aws(creds, *args, region=primary):
+              sign = [] if creds else ["--no-sign-request"]
+              p = subprocess.run(["aws", *args, "--region", region, "--output", "json", *sign],
+                                 env=aws_env(creds), capture_output=True, text=True, timeout=300)
+              if p.returncode:
+                  raise Problem(f"aws {args[0]} {args[1]}: {p.stderr.strip().splitlines()[-1] if p.stderr.strip() else 'failed'}")
+              return json.loads(p.stdout) if p.stdout.strip() else {}
+
+
+          # ---- aws-nuke -------------------------------------------------------------
+          def nuke(creds, account, region, others, name, filters=None, delete=False):
+              """Runs aws-nuke in one region. Returns each resource's last line and the
+              types it couldn't list. Without delete it only looks."""
+              settings = {
+                  "regions": [region],
+                  "blocklist": others,
+                  "bypass-alias-check-accounts": [account],
+                  "resource-types": {"includes": sorted(filters)} if filters else {"excludes": EXCLUDED_TYPES},
+                  "settings": SETTINGS,
+                  "accounts": {account: {"filters": filters or {}}},
+              }
+              path = work / f"nuke-{account}-{region}-{name}.yaml"
+              path.write_text(json.dumps(settings))  # JSON is YAML
+              args = ["aws-nuke", "run", "--config", str(path), "--no-alias-check", "--no-prompt", "--prompt-delay", "3",
+                      "--default-region", primary, "--log-format", "json"]
+              if delete:
+                  args += ["--no-dry-run", "--max-wait-retries", "60"]
+              p = subprocess.run(args, env=aws_env(creds), capture_output=True, text=True, timeout=2700)
+              items, failed, complete, last = {}, set(), False, None
+              for line in p.stdout.splitlines() + p.stderr.splitlines():
+                  try:
+                      e = json.loads(line)
+                  except ValueError:
+                      continue
+                  msg = e.get("msg", "")
+                  if "state_code" in e and "type" in e:
+                      items.setdefault(ident(e), []).append(e)
+                      last = e
+                  elif msg.startswith("listing failed"):
+                      failed.add(e.get("resource_type") or e.get("type"))
+                  elif msg.startswith("item queue is full"):
+                      raise Problem(f"too many resources in {region} to list")
+                  elif msg.startswith("Scan complete"):
+                      complete = True
+                  elif last and e.get("level") == "error":
+                      last["reason"], last = msg, None  # why the one just above failed
+              if not complete or (p.returncode and not delete):
+                  lines = (p.stderr or p.stdout).strip().splitlines()
+                  raise Problem(f"aws-nuke couldn't scan {region}: {(lines or ['no output'])[-1][:300]}")
+              return items, failed
+
+
+          def id_prop(e):
+              if e.get("name"):
+                  return "", e["name"]
+              return next(((p, e[f"prop:{p}"]) for p in ID_PROPS if e.get(f"prop:{p}")), (None, None))
+
+
+          def ident(e):
+              return e["type"], id_prop(e)[1] or ""
+
+
+          def segments(name):
+              return [s.strip() for s in name.split(" -> ")]
+
+
+          # ---- One region's resources, and what belongs together --------------------
+          EC2_LISTS = [  # what sits in which VPC, for the types aws-nuke doesn't say it of
+              ("describe-subnets", "Subnets", "SubnetId"),
+              ("describe-route-tables", "RouteTables", "RouteTableId"),
+              ("describe-network-acls", "NetworkAcls", "NetworkAclId"),
+              ("describe-security-groups", "SecurityGroups", "GroupId"),
+              ("describe-nat-gateways", "NatGateways", "NatGatewayId"),
+              ("describe-vpc-endpoints", "VpcEndpoints", "VpcEndpointId"),
+          ]
+
+
+          def networks(creds, region):
+              """{resource id: VPC} for every VPC but the default ones, {volume or
+              network interface: instance}, and the interfaces AWS runs itself."""
+              vpcs = aws(creds, "ec2", "describe-vpcs", region=region).get("Vpcs", [])
+              mine = {v["VpcId"] for v in vpcs if not v.get("IsDefault")}
+              vpc_of = {v: v for v in mine}
+              for v in vpcs:
+                  if v["VpcId"] in mine and v.get("DhcpOptionsId", "default") != "default":
+                      vpc_of[v["DhcpOptionsId"]] = v["VpcId"]
+              attached = {}
+              interfaces = aws(creds, "ec2", "describe-network-interfaces", region=region).get("NetworkInterfaces", [])
+              managed = {n["NetworkInterfaceId"] for n in interfaces if n.get("RequesterManaged")}
+              vpc_of.update({n["NetworkInterfaceId"]: n["VpcId"] for n in interfaces if n.get("VpcId") in mine})
+              if mine:
+                  for call, key, name in EC2_LISTS:
+                      for r in aws(creds, "ec2", call, region=region).get(key, []):
+                          if r.get("VpcId") in mine:
+                              vpc_of[r[name]] = r["VpcId"]
+                  for call, key, name in (("describe-internet-gateways", "InternetGateways", "InternetGatewayId"),
+                                          ("describe-egress-only-internet-gateways", "EgressOnlyInternetGateways", "EgressOnlyInternetGatewayId")):
+                      for r in aws(creds, "ec2", call, region=region).get(key, []):
+                          for a in r.get("Attachments", []):
+                              if a.get("VpcId") in mine:
+                                  vpc_of[r[name]] = a["VpcId"]
+              for r in aws(creds, "ec2", "describe-instances", region=region).get("Reservations", []):
+                  for i in r.get("Instances", []):
+                      if i.get("VpcId") in mine:
+                          vpc_of[i["InstanceId"]] = i["VpcId"]
+                      for b in i.get("BlockDeviceMappings", []):
+                          attached[b.get("Ebs", {}).get("VolumeId")] = i["InstanceId"]
+                      for n in i.get("NetworkInterfaces", []):
+                          attached[n["NetworkInterfaceId"]] = i["InstanceId"]
+              return vpc_of, attached, managed
+
+
+          def tagged(creds, region, key):
+              """{ARN: value} of the resources carrying a tag, for the types aws-nuke
+              lists without their tags."""
+              out = aws(creds, "resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key={key}", region=region)
+              return {r["ResourceARN"]: next((t["Value"] for t in r["Tags"] if t["Key"] == key), "") for r in out.get("ResourceTagMappingList", [])}
+
+
+          def stack_members(creds, region):
+              """{a member's own ID: its stack}. Not every type shows the stack's tag."""
+              members = {}
+              for s in aws(creds, "cloudformation", "describe-stacks", region=region).get("Stacks", []):
+                  name = s["StackName"]
+                  if s.get("ParentId"):
+                      members[name] = s["ParentId"].split("/")[1]
+                  for m in aws(creds, "cloudformation", "list-stack-resources", "--stack-name", s["StackId"], region=region).get("StackResourceSummaries", []):
+                      if m.get("PhysicalResourceId"):
+                          members[m["PhysicalResourceId"]] = name
+              return members
+
+
+          def arn_names(arn):
+              """An ARN, and the names its resource may go by."""
+              tail = arn.split(":", 5)[-1]
+              names = {arn, tail}
+              for sep in ("/", ":"):
+                  if sep in tail:
+                      names.add(tail.split(sep, 1)[1])
+              return names
+
+
+          def as_date(text):
+              try:
+                  return dt.date.fromisoformat(str(text).strip()[:10])
+              except ValueError:
+                  return None
+
+
+          class Resource:
+              def __init__(self, region, kind, name, lines):
+                  self.region, self.type, self.name, self.lines = region, kind, name, lines
+                  self.key = f"{region}|{kind}|{name}"
+                  self.props = [(k[5:], str(v)) for e in lines for k, v in e.items() if k.startswith("prop:")]
+                  self.names = {name, name.rsplit("/", 1)[-1], *segments(name)}
+                  self.values = {v for k, v in self.props if not k.startswith("tag:")} | self.names
+                  self.stack = next((v for k, v in self.props if k == "tag:aws:cloudformation:stack-name"), None)
+                  self.keep = None
+                  self.parent = None    # goes with it, and isn't listed by itself
+                  self.protected = (
+                      any(PROTECTED_NAME.match(s) for s in self.names | {segments(name)[0].rsplit("/", 1)[-1]})
+                      or any(e.get(p) == "true" for e in lines for p in DEFAULT_PROPS)
+                      or bool(self.stack and PROTECTED_NAME.match(self.stack))
+                      or id_prop(lines[0])[1] is None)
+                  created = [as_date(v) for k, v in self.props if "creat" in k.lower() and not k.startswith("tag:")]
+                  self.created = max((d for d in created if d), default=None)
+                  self.deleting = None
+                  self.seen = self.warned = self.due = self.delete_on = None
+                  self.failures, self.reason = 0, None
+
+
+          def keep_until(value, what, notes):
+              """The date a keep tag gives, or None when it doesn't count."""
+              date = as_date(value)
+              if not date:
+                  notes.append(f"{what}: the {KEEP_TAG} tag must be a date like {today + KEEP_MAX}, so it is ignored.")
+              elif date > today + KEEP_MAX:
+                  notes.append(f"{what}: the {KEEP_TAG} tag may be at most {cleanup['keep_max_days']} days ahead ({today + KEEP_MAX}), so it is ignored.")
+                  date = None
+              return date
+
+
+          def tie(resources, vpc_of, attached, keeps, stacks, notes):
+              """Marks what is kept, and gives what belongs together one clock: a stack
+              and its members, a VPC and its parts, a resource and its attachments."""
+              by_name = {}
+              for r in resources:
+                  for n in r.names:
+                      by_name.setdefault(n, []).append(r)
+              # Tags from the tagging API, matched by any name the ARN gives. Matching
+              # too much only keeps more.
+              tags = [(arn_names(arn), v) for arn, v in keeps.items()]
+              noted = {}
+              for r in resources:
+                  values = {v for k, v in r.props if k == f"tag:{KEEP_TAG}"} | {v for names, v in tags if names & r.values}
+                  for v in values:
+                      if v not in noted.setdefault(r.key, {}):
+                          noted[r.key][v] = keep_until(v, f"{r.type} {r.name}", notes)
+                      r.keep = max(filter(None, (r.keep, noted[r.key][v])), default=None)
+                  r.stack = r.stack or next((stacks[v] for v in r.values if v in stacks), None)
+                  if r.stack and PROTECTED_NAME.match(r.stack):
+                      r.protected = True
+              # What a kept resource names, or what names it, is kept as well.
+              for r in [r for r in resources if r.keep]:
+                  near = [o for v in r.values for o in by_name.get(v, [])] + [o for o in resources if r.name in o.values]
+                  for o in near:
+                      o.keep = max(filter(None, (o.keep, r.keep)))
+
+              root = {r: r for r in resources}
+
+              def find(r):
+                  while root[r] is not r:
+                      r = root[r]
+                  return r
+
+              def join(a, b):
+                  root[find(a)] = find(b)
+
+              present = {}
+              for r in resources:
+                  if r.type == "CloudFormationStack":
+                      # A stack's IAM roles and the like are listed as global.
+                      present[r.region, r.name] = present["global", r.name] = r
+              vpcs = {r.name: r for r in resources if r.type == "EC2VPC"}
+              for r in resources:
+                  stack = present.get((r.region, r.stack))
+                  if stack and stack is not r:
+                      join(r, stack)
+                      r.parent = stack
+                  first = segments(r.name)[0]
+                  for p in by_name.get(attached.get(r.name), []):
+                      if p.type == "EC2Instance":
+                          join(r, p)
+                          r.parent = r.parent or p
+                  if " -> " in r.name:
+                      for p in by_name.get(first, []):
+                          if p is not r and p.region == r.region and " -> " not in p.name:
+                              join(r, p)
+                              r.parent = r.parent or p
+                              r.protected = r.protected or p.protected
+                  if r.type in NETWORK_TYPES:
+                      vpc = vpcs.get(vpc_of.get(first))
+                      if vpc and vpc is not r:
+                          join(r, vpc)
+                          r.parent = r.parent or vpc
+              groups = {}
+              for r in resources:
+                  groups.setdefault(find(r), []).append(r)
+              for group in groups.values():
+                  here = {r.name for r in group if r.type == "EC2VPC"}
+                  users = [o for thing, vpc in vpc_of.items() if vpc in here for o in by_name.get(thing, [])]
+                  born = max(r.born for r in group + users)
+                  keep = max((r.keep for r in group + users if r.keep), default=None)
+                  for r in group:
+                      r.group_born, r.keep = born, keep
+
+
+          # ---- One sandbox account --------------------------------------------------
+          class Account:
+              def __init__(self, key, settings, account_id):
+                  self.key, self.id, self.settings = key, account_id, settings
+                  self.name, self.days = settings["name"], settings["delete_after_days"]
+                  self.owner, self.active = settings["owner"], settings["active"]
+                  login = (people.get(self.owner) or {}).get("github") or ""
+                  self.login = login if self.active and re.fullmatch(r"[A-Za-z0-9-]{1,39}", login) else ""
+                  self.resources, self.notes, self.errors, self.deleted, self.unreadable = [], [], [], [], 0
+                  self.spent = None
+                  self.record, self.log = None, []
+
+              def record_key(self):
+                  return f"{cleanup['state_prefix']}{self.id}.json"
+
+              def load(self, mgmt):
+                  path = work / f"record-{self.id}.json"
+                  try:
+                      aws(mgmt, "s3api", "get-object", "--bucket", bucket, "--key", self.record_key(), str(path))
+                  except Problem as e:
+                      if "NoSuchKey" not in str(e):
+                          raise
+                      self.record = {}
+                  else:
+                      self.record = json.loads(path.read_text())
+                  self.record.setdefault("items", {})
+                  self.record.setdefault("deleted", [])
+
+              def save(self, mgmt):
+                  for r in self.resources:
+                      if r.protected:
+                          self.record["items"].pop(r.key, None)
+                          continue
+                      self.record["items"][r.key] = {k: v for k, v in {
+                          "seen": str(r.seen), "warned": r.warned and str(r.warned), "failures": r.failures, "reason": r.reason,
+                          "deleting": r.deleting}.items() if v}
+                  self.record["deleted"] = [d for d in self.record["deleted"] if as_date(d["on"]) > today - HISTORY][-200:]
+                  path = work / f"record-{self.id}.json"
+                  path.write_text(json.dumps(self.record, sort_keys=True))
+                  aws(mgmt, "s3api", "put-object", "--bucket", bucket, "--key", self.record_key(), "--body", str(path),
+                      "--content-type", "application/json", "--checksum-algorithm", "SHA256")
+
+              def scan(self, creds, others):
+                  old, unread = self.record["items"], []
+                  vpc_of, attached, keeps, stacks = {}, {}, {}, {}
+                  for region in ["global", *allowed]:
+                      try:
+                          items, failed = nuke(creds, self.id, region, others, "scan")
+                          if failed & {"CloudFormationStack", "EC2VPC"}:  # what the rest hangs on
+                              raise Problem("couldn't list the stacks and VPCs")
+                          # What aws-nuke itself leaves out is AWS's own.
+                          found = [Resource(region, t, n, lines) for (t, n), lines in items.items() if any(e["state"] != "filtered" for e in lines)]
+                          # aws-nuke lists the global services' tags itself.
+                          if region != "global":
+                              vpcs, instances, managed = networks(creds, region)
+                              vpc_of.update(vpcs)
+                              attached.update(instances)
+                              for r in found:
+                                  r.protected = r.protected or r.name in managed
+                              keeps.update(tagged(creds, region, KEEP_TAG))
+                              stacks.update(stack_members(creds, region))
+                      except (Problem, subprocess.TimeoutExpired) as e:
+                          self.errors.append(f"{region}: {e}" if isinstance(e, Problem) else f"{region}: listing took too long")
+                          unread += [k for k in old if k.startswith(f"{region}|")]
+                          continue
+                      for r in found:
+                          was = old.get(r.key, {})
+                          r.seen = as_date(was.get("seen")) or today
+                          r.born = max(r.seen, r.created if r.created and r.created <= today else r.seen)
+                          r.warned, r.failures, r.reason = as_date(was.get("warned")), was.get("failures", 0), was.get("reason")
+                          r.deleting = was.get("deleting")
+                      if failed:
+                          self.log.append(f"{region}: not readable: {', '.join(sorted(map(str, failed)))}")
+                      unread += [k for k in old if k.split("|")[0] == region and k.split("|")[1] in failed]
+                      self.resources += found
+                  # One region can hold the stack or tag that keeps another's resource,
+                  # so with any of them unread nothing is deleted.
+                  self.readable = not self.errors
+                  tie(self.resources, vpc_of, attached, keeps, stacks, self.notes)
+                  seen_now = {r.key for r in self.resources}
+                  for key in [k for k in old if k not in seen_now and k not in unread]:
+                      gone = old.pop(key)
+                      if gone.get("deleting"):
+                          region, kind, name = key.split("|", 2)
+                          self.record["deleted"].append({"type": kind, "name": name, "region": region, "on": gone["deleting"]})
+                  self.unreadable = len(set(unread))
+                  for r in self.resources:
+                      if self.days is None or r.protected:
+                          r.warned = None
+                          continue
+                      r.due = max(filter(None, (r.group_born + self.days * DAY, r.keep and r.keep + DAY)))
+                      if today < r.due - WARN:
+                          r.warned, r.failures, r.reason = None, 0, None
+                      # A warning always comes first, even when the days were just cut.
+                      r.delete_on = max(r.due, (r.warned or max(today, r.due - WARN)) + WARN)
+
+              def upcoming(self):
+                  return [r for r in self.resources if r.due and today >= r.due - WARN]
+
+              def listed(self):
+                  """What people see: not the parts that go with something else."""
+                  return [r for r in self.resources if not r.protected and not r.parent and not r.type.endswith("State")]
+
+              def delete(self, creds, others):
+                  if not self.readable:
+                      return
+                  for region in ["global", *allowed]:
+                      here = [r for r in self.resources if r.region == region]
+                      due = [r for r in here if r.delete_on and r.warned and today >= r.delete_on]
+                      # CloudFormation deletes a stack's members itself, in order.
+                      due = [r for r in due if not (r.parent and r.parent.type == "CloudFormationStack")]
+                      if not due:
+                          continue
+                      filters, plan = {}, set()
+                      for r in due:
+                          prop, value = id_prop(r.lines[0])
+                          f = filters.setdefault(r.type, {}).setdefault(prop, [])
+                          f.append(value)
+                          plan.add((r.type, r.name))
+                      # Everything but the named resources is filtered out, so kept
+                      # (aws-nuke wants a value too, and NotIn doesn't use it). A
+                      # type whose resources go by different properties is left alone.
+                      config_filters = {}
+                      for kind, by_prop in filters.items():
+                          if len(by_prop) > 1:
+                              plan = {p for p in plan if p[0] != kind}
+                              self.errors.append(f"{region}: {kind} can't be told apart, so none is deleted")
+                              continue
+                          (prop, values), = by_prop.items()
+                          config_filters[kind] = [{"type": "NotIn", "value": "-", "values": values} | ({"property": prop} if prop else {})]
+                      if not plan:
+                          continue
+                      try:
+                          items, _ = nuke(creds, self.id, region, others, "plan", config_filters)
+                          extra = {k for k, lines in items.items() if any(e["state"] != "filtered" for e in lines)} - plan
+                          if extra:
+                              raise Problem(f"aws-nuke would delete {len(extra)} resources that aren't due, so nothing is deleted")
+                          items, _ = nuke(creds, self.id, region, others, "delete", config_filters, delete=True)
+                      except (Problem, subprocess.TimeoutExpired) as e:
+                          self.errors.append(f"{region}: {e}" if isinstance(e, Problem) else f"{region}: deleting took too long")
+                          continue
+                      for r in due:
+                          lines = items.get((r.type, r.name))
+                          state = lines[-1]["state"] if lines else "finished"
+                          if state == "finished":
+                              self.record["items"].pop(r.key, None)
+                              self.resources.remove(r)
+                              if not r.parent and not r.type.endswith("State"):
+                                  self.record["deleted"].append({"type": r.type, "name": r.name, "region": region, "on": str(today)})
+                          elif state == "failed":
+                              r.failures += 1
+                              r.reason = next((e["reason"] for e in lines if e.get("reason")), None)
+                          else:
+                              r.deleting = str(today)  # AWS is still at it
+                      self.log.append(f"{region}: {len(due)} due, {sum(r not in self.resources for r in due)} deleted")
+
+              def report(self):
+                  shown = sorted(self.listed(), key=lambda r: (r.delete_on or dt.date.max, r.type, r.name))
+                  line = lambda r: {"type": r.type, "name": r.name, "region": r.region, "first_seen": str(r.seen),
+                                    "delete_on": r.delete_on and str(r.delete_on), "keep_until": r.keep and str(r.keep)}
+                  return {
+                      "key": self.key, "name": self.name, "id": self.id, "owner": self.owner, "active": self.active,
+                      "budget_usd": self.settings["budget"]["limit_usd"], "spent_usd": self.spent, "delete_after_days": self.days,
+                      "total": len(shown), "items": [line(r) for r in shown[:LISTED]],
+                      "deleted": self.record["deleted"][::-1] if self.record else [],
+                      "failed": [{"type": r.type, "name": r.name, "region": r.region, "nights": r.failures, "reason": (r.reason or "")[:300] or None} for r in shown if r.failures][:100],
+                      "unreadable": self.unreadable, "notes": self.notes[:50], "error": "; ".join(self.errors)[:1000] or None,
+                  }
+
+
+          # ---- The warning: one GitHub issue per sandbox ----------------------------
+          LABEL = "sandbox-cleanup"
+
+
+          def github(method, route, body=None):
+              req = urllib.request.Request(
+                  f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com')}/repos/{repo}/{route}", method=method,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json",
+                           "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+
+          def code(text):
+              """A name from the account as a code span: nothing in it can be markup."""
+              return "`" + re.sub(r"[`|\x00-\x1f\x7f]", " ", str(text))[:200] + "`"
+
+
+          def issue_body(a, listed):
+              rows = sorted(listed, key=lambda r: (r.delete_on, r.type, r.name))
+              who = f"@{a.login}, these" if a.login else "These"
+              out = [f"{who} resources in {code(a.name)} (account {a.id}) will be deleted on the date shown: "
+                     f"{a.days} days after they first appeared, or when their keep tag runs out.", "", "| Deleted on | Type | Name | Region |", "| --- | --- | --- | --- |"]
+              out += [f"| {r.delete_on} | {r.type} | {code(r.name)} | {r.region} |" for r in rows[:100]]
+              if len(rows) > 100:
+                  out.append(f"\nAnd {len(rows) - 100} more.")
+              out += ["", f"**To keep something**, tag it {code(KEEP_TAG)} with a date up to {cleanup['keep_max_days']} days ahead, "
+                      f"such as {code(today + KEEP_MAX)}. Tag everything it needs too: its role, its bucket. "
+                      "To keep a stack or a VPC, tag the stack or the VPC itself. Move what should last to dev through a pull request."]
+              if a.notes:
+                  out += ["", "**Tags that don't count:**", *[f"- {code(n)}" for n in a.notes[:20]]]
+              return "\n".join(out + ["", f"Updated {today} by the [sandbox cleanup]({os.environ['RUN_URL']}). It closes by itself when nothing is left to delete."])
+
+
+          def warn(a):
+              """Tells the owner. Only what they were told about is ever deleted."""
+              coming = a.upcoming()
+              listed = [r for r in coming if r in a.listed()]
+              fresh = [r for r in listed if not r.warned]
+              number = a.record.get("issue")
+              issue = github("GET", f"issues/{int(number)}") if number else None
+              open_ = bool(issue and issue["state"] == "open")
+              if listed and (open_ or fresh):
+                  body = issue_body(a, listed)
+                  if open_:
+                      github("PATCH", f"issues/{number}", {"body": body})
+                      if fresh:
+                          first = min(r.delete_on for r in fresh)
+                          github("POST", f"issues/{number}/comments", {
+                              "body": f"{'@' + a.login + ' ' if a.login else ''}{len(fresh)} more to be deleted, the first on {first}. The list above is up to date."})
+                  else:
+                      try:
+                          github("POST", "labels", {"name": LABEL, "color": "BFD4F2", "description": "Old resources in sandbox accounts"})
+                      except urllib.error.HTTPError as e:
+                          if e.code != 422:  # it exists
+                              raise
+                      new = {"title": f"Sandbox {a.name}: old resources are about to be deleted", "body": body, "labels": [LABEL]}
+                      if a.login:
+                          new["assignees"] = [a.login]
+                      try:
+                          issue = github("POST", "issues", new)
+                      except urllib.error.HTTPError as e:
+                          if e.code != 422 or not a.login:
+                              raise
+                          issue = github("POST", "issues", {k: v for k, v in new.items() if k != "assignees"})
+                      a.record["issue"] = issue["number"]
+              elif open_ and not listed:
+                  github("PATCH", f"issues/{number}", {"state": "closed", "state_reason": "completed"})
+              for r in coming:
+                  r.warned = r.warned or today
+
+
+          # ---- The run ----------------------------------------------------------------
+          def clean(a, others):
+              try:
+                  a.load(sign_in(mgmt_id, cleanup["mgmt_role"]))
+                  a.scan(sign_in(a.id, cleanup["role"]), others)
+                  try:
+                      warn(a)
+                  except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as e:
+                      a.errors.append(f"the warning issue couldn't be written ({e}), so nothing new gets a deletion date")
+                  # Before deleting, so a cancelled run still knows what it warned about.
+                  a.save(sign_in(mgmt_id, cleanup["mgmt_role"]))
+                  a.delete(sign_in(a.id, cleanup["role"]), others)
+                  a.save(sign_in(mgmt_id, cleanup["mgmt_role"]))
+              except Exception as e:  # one account's trouble must not stop the others
+                  a.errors.append(str(e) if isinstance(e, Problem) else f"{type(e).__name__}: {e}")
+              return a
+
+
+          def main():
+              if not re.fullmatch(r"[0-9]{12}", mgmt_id):
+                  sys.exit("::error::This repo has no AWS_MGMT_ACCOUNT_ID variable. Apply the github stack, which sets it.")
+              try:
+                  mgmt = sign_in(mgmt_id, cleanup["mgmt_role"])
+              except Problem as e:
+                  if any(a["active"] for a in sandbox["accounts"].values()):
+                      sys.exit(f"::error::Can't sign in to {cleanup['mgmt_role']}. Apply the aws-org stack, which makes it. {e}")
+                  print("::notice::No sandbox is active and the cleanup's role doesn't exist, so there is nothing to clean.")
+                  return
+              org = {x["Name"]: x for x in aws(mgmt, "organizations", "list-accounts")["Accounts"]}
+              accounts, missing = [], []
+              for key, settings in sorted(sandbox["accounts"].items()):
+                  found = org.get(settings["name"])
+                  if found and found["Status"] == "ACTIVE" and found["Id"] != mgmt_id:
+                      accounts.append(Account(key, settings, found["Id"]))
+                  elif settings["active"]:
+                      missing.append(settings["name"])
+              if missing:
+                  print(f"::notice::Not in the organization yet: {', '.join(missing)}.")
+              for a in accounts:
+                  try:
+                      spend = aws(mgmt, "budgets", "describe-budget", "--account-id", mgmt_id, "--budget-name", a.settings["budget"]["name"], region="us-east-1")
+                      a.spent = round(float(spend["Budget"]["CalculatedSpend"]["ActualSpend"]["Amount"]), 2)
+                  except (Problem, KeyError, ValueError) as e:
+                      a.log.append(f"no spend: {e}")
+              ids = {x["Id"] for x in org.values()}
+              with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                  for a in pool.map(lambda a: clean(a, sorted(ids - {a.id})), accounts):
+                      print(f"::group::{a.name}: {len(a.listed())} resources, {len(a.upcoming())} close to deletion")
+                      print("\n".join(a.log + a.notes))
+                      print("::endgroup::")
+                      for e in a.errors:
+                          print(f"::error title={a.name}::" + e.replace("%", "%25").replace("\r", " ").replace("\n", " "))
+              report = {
+                  "version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "run": os.environ["RUN_URL"], "repo": repo,
+                  "commit": os.environ["SHA"], "settings": {"warn_days": cleanup["warn_days"], "keep_max_days": cleanup["keep_max_days"], "keep_tag": KEEP_TAG},
+                  "accounts": [a.report() for a in accounts],
+              }
+              (work / "sandbox.json").write_text(json.dumps(report, indent=1) + "\n")
+              with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+                  f.write("| Sandbox | Resources | Deleted tonight | Errors |\n| --- | --- | --- | --- |\n")
+                  for a in accounts:
+                      gone = sum(d["on"] == str(today) for d in (a.record or {}).get("deleted", []))
+                      f.write(f"| {a.name} | {len(a.listed())} | {gone} | {len(a.errors)} |\n")
+              sys.exit(1 if any(a.errors for a in accounts) else 0)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      # What Jumpstart's app shows. The last night's is enough.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.config.outputs.on == 'true' && steps.config.outputs.mode == 'managed'
+        with:
+          name: jumpstart-sandbox
+          path: ${{ runner.temp }}/sandbox/sandbox.json
+          retention-days: 14
+          if-no-files-found: ignore

@@ -25,6 +25,7 @@ next run with nothing to change on their side.
 | [`jumpstart-report.yml`](.github/workflows/jumpstart-report.yml) | Writes the nightly status report Jumpstart's console reads for Google (2-Step Verification, sign-ins, suspended users) and Cloudflare (zone TLS, HTTPS, HSTS, DNSSEC and Bot Fight Mode; tunnels, Pages projects and Access apps), with the client's own read credentials, and the SOC 2 grades of `jumpstart.yaml`, as the artifact `jumpstart-report`. Writes nothing when `jumpstart.mode` is `self-managed` | `infra-nightly.yml` |
 | [`jumpstart-evidence.yml`](.github/workflows/jumpstart-evidence.yml) | Writes the SOC 2 evidence locker's nightly snapshot (access and the PR behind each grant, merged PRs with their reviews and checks, the SOC 2 grades, and the night's report) to the client's locked bucket, through an add-only role. Writes nothing when the locker is off | `infra-nightly.yml` |
 | [`jumpstart-evidence-export.yml`](.github/workflows/jumpstart-evidence-export.yml) | The auditor export of the SOC 2 evidence locker: every snapshot from one day to another, with the date each stays locked until, an `index.csv` by Trust Services Criteria ID and a `pull_requests.csv`, as one artifact. Reads through the locker's read-only role | `infra-evidence-export.yml` |
+| [`sandbox-cleanup.yml`](.github/workflows/sandbox-cleanup.yml) | Deletes old resources in people's sandbox accounts, after warning the owner in a GitHub issue, and writes what is in each as the artifact `jumpstart-sandbox`. Does nothing when the config has no cleanup | `sandbox-cleanup.yml` |
 | [`access-review.yml`](.github/workflows/access-review.yml) | Opens the quarterly access review PR: everyone's AWS, GitHub, Cloudflare and Google admin access and grants from `jumpstart.yaml`, with what changed since the last review, for the `compliance.access_reviewers` teams to sign off by approving | `infra-access-review.yml` |
 | [`runner-fallback.yml`](.github/workflows/runner-fallback.yml) | Runs a run's waiting jobs again on GitHub's runners when none of the client's own machines took them within 5 minutes. Jumpstart's monitoring API starts it | `runner-fallback.yml`, in every repo whose jobs can run on the client's machines |
 
@@ -265,7 +266,7 @@ does today.
 | --- | --- | --- |
 | `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `semver-release`, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
 | `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
-| `terraform` | `terraform-apply`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
+| `terraform` | `terraform-apply`, `sandbox-cleanup`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build` and `image-rescan`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
@@ -695,6 +696,49 @@ with a clear error when the locker is off or the config module is older
 than the reader role.
 
 Caller permissions: `contents: read`, `id-token: write`.
+
+### sandbox-cleanup.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `environment` | `""` | The environment the cleanup roles trust: `infra`. Empty on GitHub Free, where they trust `main` |
+| `mgmt_account_id` | `""` | Empty uses the `AWS_MGMT_ACCOUNT_ID` variable |
+| `terraform_version` | `"1.17.2"` | For reading the config. Bumped with `terraform-plan`'s |
+| `runner` | `ubuntu-24.04` | |
+
+Each night it lists every resource in each sandbox account (modules'
+`docs/sandbox.md`), tells the owner in a GitHub issue what is about to go,
+and deletes what is past its days. How it stays safe:
+
+- **Age** counts from the first night a resource was seen. The record is one
+  JSON file per account under `sandbox-cleanup/` in the state bucket. Losing
+  it only starts the count again.
+- **No warning, no deletion.** A resource goes `warn_days` after it was in the
+  issue, never sooner, also when `delete_after_days` was just cut or GitHub
+  was down.
+- **Only what is named.** [aws-nuke](https://github.com/ekristen/aws-nuke)
+  (pinned by checksum) gets a filter that keeps everything but the resources
+  due. A dry run with it comes first; if that names anything else, nothing is
+  deleted.
+- **Not knowing means keeping.** If a region, its tags or its stacks can't be
+  read, nothing in that account is deleted that night and the job fails.
+- **Never touched:** what Jumpstart, AWS and every account's defaults put
+  there (`PROTECTED_NAME` and `EXCLUDED_TYPES` in the script).
+
+Bump aws-nuke's version and both checksums together, and try the new version
+against a mock first: the script reads its JSON log.
+
+The artifact `jumpstart-sandbox` (14 days, not written when `jumpstart.mode`
+is `self-managed`) holds, per account: owner, budget and spend, what is there
+with the date each goes, what was deleted in the last 30 days, and what AWS
+refused to delete.
+
+It signs in to `aws-sandbox-cleanup-role` in each sandbox and
+`aws-mgmt-sandbox-cleanup-role` in the management account (the aws-org stack
+makes both), directly with GitHub OIDC and from `main` only.
+
+Caller permissions: `contents: read`, `id-token: write`, `issues: write`.
 
 ## Calling a workflow
 
