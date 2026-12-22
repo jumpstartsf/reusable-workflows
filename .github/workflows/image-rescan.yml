@@ -1,0 +1,147 @@
+# Reusable: scan the images main last built against today's vulnerability
+# database, and rebuild the ones a rebuild can fix.
+#
+# A new High or Critical vulnerability stops main from deploying, but nobody
+# pushed anything, so nobody would know. Called every day from a client's
+# image-rescan.yml, this reads each service's parts list (container-build
+# saves it on main) and, when a system package in it has a fix, starts
+# deploy-<service>.yml on main with fresh=true: the image is built again with
+# today's packages, tested, scanned and deployed to dev like any other build.
+# A vulnerable library needs a new version in the service's lock file, which a
+# rebuild can't change, so for those the run fails and says which.
+name: image-rescan
+
+on:
+  workflow_call:
+    inputs:
+      services:
+        description: Space-separated service names. Empty scans every service with a services/<name>/Dockerfile and a deploy-<name>.yml.
+        type: string
+        default: ""
+      fail_on:
+        description: Act on fixable vulnerabilities at this severity or above (CRITICAL, HIGH or MEDIUM). Keep it the same as container-build's scan_fail_on.
+        type: string
+        default: HIGH
+      runner:
+        description: Runner label (x64 or arm64 Linux with Docker). The JUMPSTART_RUNNERS docker class overrides it.
+        type: string
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+env:
+  # Pinned by digest: Trivy's own release tags were hijacked in March 2026.
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+
+jobs:
+  list:
+    name: List services
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 5
+    outputs:
+      services: ${{ steps.list.outputs.services }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List services
+        id: list
+        env:
+          SERVICES: ${{ inputs.services }}
+        run: |
+          set -euo pipefail
+          read -ra names <<< "$SERVICES"
+          if [ "${#names[@]}" -eq 0 ]; then
+            for file in services/*/Dockerfile; do
+              name="${file#services/}"; name="${name%/Dockerfile}"
+              if [ -f "$file" ] && [ -f ".github/workflows/deploy-$name.yml" ]; then names+=("$name"); fi
+            done
+          fi
+          for name in "${names[@]}"; do
+            [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::Not a service name: $name"; exit 1; }
+          done
+          printf '%s\n' "${names[@]}" | jq -Rnc '[inputs | select(. != "")]' | sed 's/^/services=/' >> "$GITHUB_OUTPUT"
+
+  scan:
+    needs: list
+    if: needs.list.outputs.services != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.list.outputs.services) }}
+    name: Rescan ${{ matrix.service }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 15
+    # actions: write starts deploy-<service>.yml. Nothing from the repo runs here.
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Main's parts list
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: image-parts-${{ matrix.service }}.none
+          restore-keys: image-parts-${{ matrix.service }}.
+
+      - name: Rescan
+        id: rescan
+        env:
+          SERVICE: ${{ matrix.service }}
+          FAIL_ON: ${{ inputs.fail_on }}
+        run: |
+          set -euo pipefail
+          sbom="$RUNNER_TEMP/baseline/sbom.cdx.json"
+          out="$RUNNER_TEMP/rescan"
+          mkdir -p "$out"
+          if [ ! -s "$sbom" ]; then
+            echo "No parts list for $SERVICE: main hasn't built it lately. Building it fresh."
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$RUNNER_TEMP/baseline:/baseline:ro" -v "$out:/out" "$TRIVY_IMAGE" \
+            sbom /baseline/sbom.cdx.json --cache-dir /tmp/cache --quiet \
+            --ignore-unfixed --format json --output /out/scan.json
+          jq -c --arg f "$FAIL_ON" '{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1} as $r
+            | [.Results[]? | .Class as $class | (.Vulnerabilities // [])[] | select(($r[.Severity] // 0) >= $r[$f])
+               | {system: ($class == "os-pkgs"), sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)"}]
+            | unique[]' "$out/scan.json" > "$out/findings.json"
+          {
+            echo "## $SERVICE"
+            echo
+            if [ -s "$out/findings.json" ]; then
+              echo "| Severity | ID | Finding | Fixed by |"
+              echo "| --- | --- | --- | --- |"
+              jq -r '"| \(.sev) | \(.id) | \(.title) | \(if .system then "a rebuild" else "a new version in the lock file" end) |"' "$out/findings.json"
+            else
+              echo "Nothing fixable at $FAIL_ON or above."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          system=$(jq -s 'map(select(.system)) | length' "$out/findings.json")
+          libraries=$(jq -s 'map(select(.system | not)) | length' "$out/findings.json")
+          if [ "$system" -gt 0 ]; then echo "rebuild=true" >> "$GITHUB_OUTPUT"; fi
+          echo "libraries=$libraries" >> "$GITHUB_OUTPUT"
+
+      - name: Rebuild on main
+        if: steps.rescan.outputs.rebuild == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVICE: ${{ matrix.service }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/$REPO/actions/workflows/deploy-$SERVICE.yml/dispatches" \
+            -f ref="$BRANCH" -f 'inputs[fresh]=true'
+          echo "Started a fresh build of $SERVICE."
+
+      - name: Libraries
+        if: steps.rescan.outputs.libraries != '' && steps.rescan.outputs.libraries != '0'
+        env:
+          SERVICE: ${{ matrix.service }}
+          COUNT: ${{ steps.rescan.outputs.libraries }}
+        run: |
+          echo "::error title=$SERVICE can't deploy::$COUNT vulnerable librar(ies) with a fix. Update them in the lock file; the job summary lists them."
+          exit 1

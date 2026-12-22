@@ -39,9 +39,13 @@ on:
         type: string
         default: ""
       scan_fail_on:
-        description: Fail on fixable vulnerabilities, or secrets, at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
+        description: Fail on fixable vulnerabilities, or secrets, at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. A pull request fails only on vulnerabilities it adds; ones already in main's image are warnings there. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
         type: string
         default: HIGH
+      fresh:
+        description: Build without the layer cache and pull the base image again, so packages are installed anew with their latest patches. image-rescan sets it when main's image needs them.
+        type: boolean
+        default: false
       retention_days:
         description: Days to keep the image archive. A later re-run of a deploy job needs it.
         type: number
@@ -111,7 +115,12 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           provenance: false
           push: false
-          outputs: type=oci,dest=${{ runner.temp }}/image/image.tar,name=${{ steps.names.outputs.local }}
+          # An archive every reader opens: docker load and Trivy want its
+          # manifest.json, skopeo (ecs-deploy) its OCI index. The digest is
+          # the same as type=oci's.
+          outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/image/image.tar,name=${{ steps.names.outputs.local }}
+          pull: ${{ inputs.fresh }}
+          no-cache: ${{ inputs.fresh }}
           cache-from: type=gha,scope=${{ inputs.service }}
           cache-to: type=gha,scope=${{ inputs.service }},mode=max
 
@@ -195,19 +204,31 @@ jobs:
           key: trivy-${{ runner.os }}-${{ steps.day.outputs.day }}
           restore-keys: trivy-${{ runner.os }}-
 
+      # The parts list of main's newest image, saved below. A pull request may
+      # read main's cache but never write to it. The key never matches, so the
+      # newest entry under the prefix wins; the dot keeps api apart from api-v2.
+      - name: Main's parts list
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: image-parts-${{ inputs.service }}.none
+          restore-keys: image-parts-${{ inputs.service }}.
+
       - name: Trivy
         env:
           SERVICE: ${{ inputs.service }}
           DOCKERFILE: ${{ inputs.dockerfile }}
           FAIL_ON: ${{ inputs.scan_fail_on }}
           CACHE: ${{ runner.temp }}/trivy-cache
+          PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/trivy-out"
-          mkdir -p "$out" "$CACHE"
+          mkdir -p "$out" "$CACHE" "$RUNNER_TEMP/baseline"
           trivy() {
             docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-              -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/image:/image:ro" -v "$out:/out" -v "$CACHE:/cache" -w /src \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/image:/image:ro" -v "$RUNNER_TEMP/baseline:/baseline" -v "$out:/out" -v "$CACHE:/cache" -w /src \
               "$TRIVY_IMAGE" "$@" --cache-dir /cache --quiet
           }
           ignore=()
@@ -219,8 +240,19 @@ jobs:
           trivy config "${ignore[@]}" --format json --output /out/dockerfile.json "$DOCKERFILE"
           # A bill of materials for this exact image, kept with the run.
           trivy image --input /image/image.tar --format cyclonedx --output /out/sbom.cdx.json
-          jq -c '.Results[]? | .Target as $t |
-            ((.Vulnerabilities // [])[] | {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)", at: $t}),
+          # What main's image already has, judged by the same day's database, so
+          # a vulnerability published overnight isn't blamed on this pull
+          # request. No parts list yet: everything counts as added.
+          echo '[]' > "$out/known.json"
+          if [ "$PULL_REQUEST" = true ] && [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
+            trivy sbom /baseline/sbom.cdx.json --ignore-unfixed --format json --output /out/main.json
+            jq '[.Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] | unique' \
+              "$out/main.json" > "$out/known.json"
+          fi
+          jq -c --slurpfile known "$out/known.json" '.Results[]? | .Target as $t |
+            ((.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)" as $key |
+              {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)", at: $t,
+               known: ($known[0] | index($key) != null)}),
             ((.Secrets // [])[] | {sev: .Severity, id: .RuleID, title: .Title, at: "\($t):\(.StartLine // "")"}),
             ((.Misconfigurations // [])[] | {sev: .Severity, id: (.AVDID // .ID), title: .Title, at: $t, config: true})' \
             "$out/image.json" "$out/dockerfile.json" > "$out/findings.json"
@@ -231,20 +263,25 @@ jobs:
             if [ -s "$out/findings.json" ]; then
               echo "| Severity | ID | Where | Finding |"
               echo "| --- | --- | --- | --- |"
-              jq -rs --argjson r "$rank" 'unique | sort_by(-($r[.sev] // 0)) | .[:200][] | "| \(.sev) | \(.id) | `\(.at)` | \(.title) |"' "$out/findings.json"
+              jq -rs --argjson r "$rank" 'unique | sort_by(.known // false, -($r[.sev] // 0)) | .[:200][] | "| \(.sev) | \(.id) | `\(.at)` | \(.title)\(if .known then " (already on main)" else "" end) |"' "$out/findings.json"
               echo
               echo "Vulnerabilities list only those with a fix: update the base image or the package."
             else
               echo "No findings."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          # Dockerfile advice is reported, never fatal; vulnerabilities and secrets are.
+          # Dockerfile advice is reported, never fatal; vulnerabilities and
+          # secrets are. On a pull request, only the ones it adds.
           if [ -n "$FAIL_ON" ]; then
+            known=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select(.known and ($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
+            if [ "$known" -gt 0 ]; then
+              echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are already on main. They don't fail this pull request, but main can't deploy until they are fixed."
+            fi
             under=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select((.config | not) and ($r[.sev] // 0) < $r[$f])] | length' "$out/findings.json")
             if [ "$under" -gt 0 ]; then
               echo "::warning title=Trivy::$under fixable finding(s) below $FAIL_ON. See the job summary."
             fi
-            over=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select((.config | not) and ($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
+            over=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select((.config or .known | not) and ($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
             if [ "$over" -gt 0 ]; then
               echo "::error title=Trivy::$over vulnerability or secret finding(s) at $FAIL_ON or above. See the job summary."
               exit 1
@@ -258,3 +295,21 @@ jobs:
           path: ${{ runner.temp }}/trivy-out/sbom.cdx.json
           if-no-files-found: ignore
           overwrite: true
+
+      # Saved whether or not the scan passed: what is on main is on main.
+      - name: Keep main's parts list
+        id: keep
+        if: always() && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          SBOM: ${{ runner.temp }}/trivy-out/sbom.cdx.json
+          BASELINE: ${{ runner.temp }}/baseline
+        run: |
+          [ -s "$SBOM" ] || exit 0
+          mkdir -p "$BASELINE"
+          cp "$SBOM" "$BASELINE/sbom.cdx.json"
+          echo "saved=true" >> "$GITHUB_OUTPUT"
+      - if: always() && steps.keep.outputs.saved == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: image-parts-${{ inputs.service }}.${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

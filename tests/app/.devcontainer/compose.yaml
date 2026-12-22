@@ -1,0 +1,10 @@
+# The smallest dev container service-check can start (end-to-end.yml).
+services:
+  dev:
+    image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    user: "1000:1000"
+    init: true
+    command: sleep infinity
+    working_dir: /workspace/tests/app
+    volumes:
+      - ../../..:/workspace
