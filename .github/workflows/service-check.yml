@@ -44,6 +44,13 @@ jobs:
       - name: Start the dev container
         run: |
           set -euo pipefail
+          # Public registries limit how fast one address can pull, and GitHub's
+          # runners share theirs.
+          for try in 1 2 3 4; do
+            docker compose pull --quiet --ignore-buildable --policy missing &&
+              docker pull --quiet "$BUSYBOX_IMAGE" && break
+            sleep "$((try * 10))"
+          done
           # The dev container's user is uid 1000.
           docker run --rm -v "$PWD:/repo" "$BUSYBOX_IMAGE" chown -R 1000:1000 /repo
           docker compose up --detach --build --wait
