@@ -12,6 +12,8 @@ next run with nothing to change on their side.
 | [`terraform-plan.yml`](.github/workflows/terraform-plan.yml) | Scans the Terraform and the repo for secrets, and plans every `infra/` stack, one job per stack, with one PR comment per stack kept up to date. With `fail_on_changes`, reports drift. On a release PR, plans what the release will apply to prod | `infra-plan.yml`, `infra-nightly.yml`, `release.yml` |
 | [`terraform-apply.yml`](.github/workflows/terraform-apply.yml) | After a merge to `main`, plans and applies each stack except prod's in dependency order; on a release tag, prod's stacks. Stops on any destroy or replace unless a person allows it | `infra-apply.yml`, `infra-nightly.yml` |
 | [`container-build.yml`](.github/workflows/container-build.yml) | Builds a service image once, then tests and scans that exact image. Outputs its digest | `deploy-<service>.yml` |
+| [`service-check.yml`](.github/workflows/service-check.yml) | Runs a service's tests and the repo's Git hooks in the repo's own dev container, with its database beside it: the same commands and image as on a laptop | `deploy-<service>.yml`, before the build |
+| [`image-rescan.yml`](.github/workflows/image-rescan.yml) | Every day, checks the images `main` last built for vulnerabilities published since, and starts a fresh build of the ones a rebuild can fix | `image-rescan.yml` |
 | [`ecs-deploy.yml`](.github/workflows/ecs-deploy.yml) | Pushes the built image into one environment's ECR with its digest unchanged, or for a release copies the image the source environment ran, then deploys it by digest and waits (fails on rollback) | `deploy-<service>.yml`, once per environment |
 | [`release-resolve.yml`](.github/workflows/release-resolve.yml) | For a release tag, finds the run on `main` that built, tested and deployed the service (or applied the infra) at that commit, so the release deploys that image, and refuses if it failed | `deploy-<service>.yml` and `infra-apply.yml`, on release tags |
 | [`release-tag.yml`](.github/workflows/release-tag.yml) | On a PR to `release.yaml`, checks the release can go. After the reviewed PR merges, checks every service and the infra apply passed on `main` at that commit, then tags it with the release app and publishes a GitHub release | `release.yml` |
@@ -123,7 +125,7 @@ no environments on private repos, passes deploy accounts.
 ## Build once, deploy that build
 
 ```
-pull request:   container-build (if the service changed) ─> "<service> ready" (required check)
+pull request:   service-check, then container-build (if the service changed) ─> "<service> ready" (required check)
 push to main:   container-build: build ─┬─ test ─┐
                                         └─ scan ─┴─> ecs-deploy dev
 release tag:    release-resolve (the main run at that commit) ─> ecs-deploy prod (copies dev's image by digest)
@@ -219,7 +221,23 @@ nothing. Bump the digest deliberately, a few weeks after a release.
 | --- | --- | --- |
 | `terraform-plan` | The client's Terraform (Jumpstart's downloaded modules excluded) and secrets in `infra/` and `.github/` | `CRITICAL` (`scan_fail_on`) |
 | `terraform-module-test` | Every module, and secrets anywhere in the repo | `CRITICAL` |
-| `container-build` | Fixable vulnerabilities and secrets in the image (vulnerabilities with no fix yet aren't reported; fixable ones below the threshold are warnings); Dockerfile advice (reported only); a CycloneDX SBOM kept as an artifact | `HIGH` |
+| `container-build` | On `main`, any fixable vulnerability in the image; on a pull request, only ones it adds (below). Secrets in the image always fail. Vulnerabilities with no fix yet aren't reported, and fixable ones below the threshold are warnings; Dockerfile advice (reported only); a CycloneDX SBOM kept as an artifact | `HIGH` |
+
+### What a pull request adds
+
+A vulnerability published overnight is in `main`'s image too, so it shouldn't
+fail whoever opens the next pull request. On `main`, `container-build` keeps
+the image's parts list (its SBOM) in GitHub's cache. On a pull request it
+scans that list with the same day's database, and only a finding (a
+vulnerability in a package) that `main` doesn't have fails the scan. The rest
+are warnings, marked "already on main". With no list yet, or after GitHub
+dropped it from the cache, every finding counts as added. A pull request can
+read `main`'s list but not change it.
+
+`main` still can't deploy until those are fixed. `image-rescan` looks every
+day: a system package with a fix starts a fresh build of `main` (`fresh:
+true`, no layer cache), and a vulnerable library fails the run, because it
+needs a new version in the lock file.
 
 Findings go to the job summary. Accept one with `#trivy:ignore:<check>` above
 the resource and a comment saying why, or a `.trivyignore.yaml` at the repo
@@ -249,8 +267,8 @@ does today.
 | `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
 | `terraform` | `terraform-apply`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
-| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test` and `container-build`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
-| `build` | `container-build`'s build and test | Docker, native arm64 |
+| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build` and `image-rescan`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
+| `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
 
 `check` and `plan` are the parts of `light` and `terraform` that change
 nothing: no write credentials, no release key, and a run that is lost can
@@ -420,11 +438,33 @@ passes `secrets: inherit` so the job sees the environment's
 | `build_args` | `""` | `KEY=value` per line. Never secrets: build args end up in the image history |
 | `runner`, `platform` | `ubuntu-24.04-arm`, `linux/arm64` | Native Graviton build |
 | `test_command` | `""` | Runs against the built image; `$IMAGE` is its local name. Empty skips the test job |
-| `scan_fail_on` | `HIGH` | Fixable vulnerabilities below it are warnings |
+| `scan_fail_on` | `HIGH` | Fixable vulnerabilities below it are warnings, and so are ones a pull request didn't add |
+| `fresh` | `false` | Build without the layer cache, so packages get their latest patches |
 | `retention_days` | `14` | How long the image archive stays, for re-running a deploy |
 
 Outputs: `artifact`, `digest`, `tag`, passed straight to `ecs-deploy`.
 Caller permissions: `contents: read`.
+
+### service-check.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `compose_file` | `.devcontainer/compose.yaml` | Its service must be named `dev`. The other services in it start too |
+| `command` | `dev test && dev hooks` | Runs in the `dev` container after `.devcontainer/setup.sh`, from the repo root |
+
+Caller permissions: `contents: read`.
+
+### image-rescan.yml
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `services` | `""` | Space-separated. Empty scans every `services/<name>/Dockerfile` that has a `deploy-<name>.yml` |
+| `fail_on` | `HIGH` | Keep it the same as `container-build`'s `scan_fail_on` |
+
+`deploy-<service>.yml` must take a `fresh` input on `workflow_dispatch` and
+pass it to `container-build`.
+
+Caller permissions: `contents: read`, `actions: write` (to start the build).
 
 ### ecs-deploy.yml
 

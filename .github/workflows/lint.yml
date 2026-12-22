@@ -1,6 +1,6 @@
 # This repo's own CI: lint every workflow (actionlint runs shellcheck on each
-# run: script) and cancel the plan, apply and release scripts halfway, before
-# anything is tagged.
+# run: script), cancel the plan, apply and release scripts halfway, and check
+# the scan rules, before anything is tagged.
 name: lint
 
 on:
@@ -27,7 +27,7 @@ jobs:
           python3 -m pip install --quiet "actionlint-py==${ACTIONLINT_VERSION}.*" "shellcheck-py==${SHELLCHECK_VERSION}"
           actionlint -color
 
-  # What a cancel leaves behind (tests/). No cloud account and no secrets.
+  # What a cancel leaves behind, and what fails a scan (tests/). No cloud account and no secrets.
   cancel:
     name: Safe to cancel
     runs-on: ubuntu-24.04

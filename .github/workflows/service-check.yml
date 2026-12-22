@@ -1,0 +1,67 @@
+# Reusable: run a service's tests and the repo's Git hooks in the repo's own
+# dev container, with the services beside it (Postgres, and Redis when it is
+# on). CI and the engineer run the same commands in the same image, so what
+# passes on a laptop passes here, in any language.
+#
+# container-build's test_command runs inside the finished production image.
+# For Go and Rust that image holds only the compiled program, so their tests
+# can only run here.
+name: service-check
+
+on:
+  workflow_call:
+    inputs:
+      compose_file:
+        description: The dev container's compose file.
+        type: string
+        default: .devcontainer/compose.yaml
+      command:
+        description: What to run in the dev container, from the repo root.
+        type: string
+        default: dev test && dev hooks
+      runner:
+        description: Runner label (Linux with Docker, x64 or arm64). The JUMPSTART_RUNNERS build class overrides it.
+        type: string
+        default: ubuntu-24.04-arm
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Test and check
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').build || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 30
+    env:
+      COMPOSE_FILE: ${{ inputs.compose_file }}
+      # A name of its own, so two runs on one machine don't share containers.
+      COMPOSE_PROJECT_NAME: check-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start the dev container
+        run: |
+          set -euo pipefail
+          # The container's user is uid 1000; the runner's may not be.
+          docker run --rm -v "$PWD:/repo" debian:trixie-slim chown -R 1000:1000 /repo
+          docker compose up --detach --build --wait
+
+      - name: Set up
+        run: docker compose exec -T dev bash .devcontainer/setup.sh
+
+      - name: Test and check
+        env:
+          COMMAND: ${{ inputs.command }}
+        run: docker compose exec -T dev bash -euo pipefail -c "$COMMAND"
+
+      - name: Service logs
+        if: failure()
+        run: docker compose logs --tail 100
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker compose down --volumes --timeout 5 || true
+          docker run --rm -v "$PWD:/repo" debian:trixie-slim chown -R "$(id -u):$(id -g)" /repo || true

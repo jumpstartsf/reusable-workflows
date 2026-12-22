@@ -50,6 +50,10 @@ this file adds what is specific to this repo.
   matter sets `queue: max`; and a step that makes several changes in a row can
   be re-run after any of them. Add a test to `tests/` when you add a step that
   changes something.
+- A pull request's scan fails only on what it adds, `main`'s on everything
+  fixable. Compare against `main`'s parts list, never against a list a pull
+  request could have written, and count everything as added when there is no
+  list (`tests/test_scan_rule.py`).
 - Images are built once, in `container-build`, and deployed by digest. Never
   add a build step to a deploy workflow.
 - No step may run `terraform destroy`, `import` or `state` commands, or
@@ -79,7 +83,7 @@ this file adds what is specific to this repo.
 
 ## Before releasing
 
-1. `pre-commit run --all-files` (gitleaks), `actionlint` and the cancel tests
+1. `pre-commit run --all-files` (gitleaks), `actionlint` and the tests
    (`python3 -m unittest discover -s tests`) pass (`actionlint` runs
    `shellcheck` on every script). Install the hook once per clone with
    `pre-commit install`.
