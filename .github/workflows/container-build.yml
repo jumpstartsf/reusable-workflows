@@ -1,11 +1,9 @@
-# Reusable: build a service's image once, then test and scan that exact image.
+# Builds a service's image once, then tests and scans that exact image. The
+# image is kept as a workflow artifact and identified by its digest, ready for
+# ecs-deploy to put in any environment.
 #
-# Called from a client repo's deploy-<service>.yml before any deploy. The
-# image is built a single time, as an OCI archive kept as a workflow
-# artifact, and identified by its digest. The test and scan jobs load that
-# archive; ecs-deploy pushes that same archive to each environment's ECR and
-# checks the digest. Nothing here holds cloud credentials: building, testing
-# and scanning never need them.
+# Holds no cloud credentials.
+# Inputs and outputs: docs/workflows.md
 name: container-build
 
 on:
@@ -28,7 +26,7 @@ on:
         type: string
         default: ""
       runner:
-        description: Runner label. arm64 builds natively for Graviton. The JUMPSTART_RUNNERS build class overrides it (README, "Runner classes").
+        description: Runner label. arm64 builds natively for Graviton. The JUMPSTART_RUNNERS build class overrides it (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04-arm
       platform:
@@ -69,7 +67,7 @@ permissions:
   contents: read
 
 env:
-  # Pinned by digest: Trivy's own release tags were hijacked in March 2026.
+  # Pinned by digest.
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 
 jobs:
@@ -101,8 +99,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # Layer cache in GitHub's cache, per service. mode=max keeps the
-      # intermediate stages too, so dependency layers survive code changes.
+      # Layer cache, per service.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build
         with:
@@ -115,9 +112,7 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           provenance: false
           push: false
-          # An archive every reader opens: docker load and Trivy want its
-          # manifest.json, skopeo (ecs-deploy) its OCI index. The digest is
-          # the same as type=oci's.
+          # A format that docker, Trivy and skopeo can all read.
           outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/image/image.tar,name=${{ steps.names.outputs.local }}
           pull: ${{ inputs.fresh }}
           no-cache: ${{ inputs.fresh }}
@@ -204,9 +199,9 @@ jobs:
           key: trivy-${{ runner.os }}-${{ steps.day.outputs.day }}
           restore-keys: trivy-${{ runner.os }}-
 
-      # The parts list of main's newest image, saved below. A pull request may
-      # read main's cache but never write to it. The key never matches, so the
-      # newest entry under the prefix wins; the dot keeps api apart from api-v2.
+      # What main's image already contains, to tell apart what this pull
+      # request adds. The key never matches, so the newest entry under the
+      # prefix wins.
       - name: Main's parts list
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -233,16 +228,16 @@ jobs:
           }
           ignore=()
           [ -f .trivyignore.yaml ] && ignore=(--ignorefile .trivyignore.yaml)
-          # Vulnerabilities with a fix available, and secrets baked into layers.
+          # Vulnerabilities with a fix available, and secrets baked into
+          # layers.
           trivy image --input /image/image.tar --scanners vuln,secret --ignore-unfixed \
             "${ignore[@]}" --format json --output /out/image.json
-          # The Dockerfile itself (root user, latest tags, and so on).
+          # The Dockerfile itself.
           trivy config "${ignore[@]}" --format json --output /out/dockerfile.json "$DOCKERFILE"
-          # A bill of materials for this exact image, kept with the run.
+          # A bill of materials (SBOM) for this exact image.
           trivy image --input /image/image.tar --format cyclonedx --output /out/sbom.cdx.json
-          # What main's image already has, judged by the same day's database, so
-          # a vulnerability published overnight isn't blamed on this pull
-          # request. No parts list yet: everything counts as added.
+          # Vulnerabilities main's image already has. With no list yet,
+          # everything counts as added.
           echo '[]' > "$out/known.json"
           if [ "$PULL_REQUEST" = true ] && [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
             trivy sbom /baseline/sbom.cdx.json --ignore-unfixed --format json --output /out/main.json
@@ -270,8 +265,8 @@ jobs:
               echo "No findings."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          # Dockerfile advice is reported, never fatal; vulnerabilities and
-          # secrets are. On a pull request, only the ones it adds.
+          # Fail on vulnerabilities and secrets. Dockerfile advice is only
+          # reported.
           if [ -n "$FAIL_ON" ]; then
             known=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select(.known and ($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
             if [ "$known" -gt 0 ]; then
@@ -296,7 +291,7 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
 
-      # Saved whether or not the scan passed: what is on main is on main.
+      # Saved whether or not the scan passed.
       - name: Keep main's parts list
         id: keep
         if: always() && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)

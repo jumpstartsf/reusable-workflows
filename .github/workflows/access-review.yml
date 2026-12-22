@@ -1,21 +1,11 @@
-# Reusable: the quarterly access review ("Access reviews" in docs/soc2.md of
-# Jumpstart's modules repo).
+# Opens the quarterly access review as a pull request: who has access to what
+# across AWS, GitHub, Cloudflare and Google, and what changed since the last
+# review. Approving and merging it is the sign-off (SOC 2 CC6.2, CC6.3).
 #
-# SOC 2 CC6.2 and CC6.3 want access reviewed on a schedule and leavers
-# removed. Jumpstart already knows who has what, so each quarter this opens
-# a pull request that adds <infra_dir>/access-reviews/<yyyy>-q<n>.md (and a
-# .json copy the next review diffs against): every person with their teams,
-# AWS, GitHub, Cloudflare and Google admin access and grants in force, and
-# what changed since the last review. Approving and merging it is the
-# sign-off. Access that should go is removed in its own PR to jumpstart.yaml,
-# as always; the review only records the decision.
-#
-# The reviewers are the teams in compliance.access_reviewers (default admin);
-# their GitHub teams are asked to review. If that quarter's file already
-# exists on main, or its PR is open, it does nothing. Opening the PR needs a
-# GitHub App with Contents and Pull requests write (the access agent's,
-# which infra-access-cleanup.yml also uses); GITHUB_TOKEN's PRs start no
-# checks.
+# The teams in compliance.access_reviewers are asked to review. Does nothing
+# when the quarter's review already exists. Needs a GitHub App with Contents
+# and Pull requests write.
+# Inputs: docs/workflows.md
 name: access-review
 
 on:
@@ -69,8 +59,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The config module the stacks use, the one most of them name. Only a
-      # GitHub git source counts.
+      # The config module most of the stacks use.
       - name: Find the config module
         id: module
         run: |
@@ -168,7 +157,7 @@ jobs:
                       "grants": [f"{g['system']}/{g['scope']}/{g['role']} until {g['expires']} ({g['ticket']})" for g in grants if g["person"] == email],
                   }
 
-              # What changed since the last review this folder holds.
+              # What changed since the last review.
               previous = sorted(p for p in folder.glob("*.json") if re.fullmatch(r"\d{4}-q[1-4]\.json", p.name)) if folder.is_dir() else []
               before = json.load(open(previous[-1]))["people"] if previous else None
               changes = []
@@ -233,8 +222,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      # Through the API, so the commits are the app's and its PR starts the
-      # repo's checks.
+      # Committed through the API, as the app.
       - name: Open the PR
         if: steps.review.outputs.skip != 'true'
         env:

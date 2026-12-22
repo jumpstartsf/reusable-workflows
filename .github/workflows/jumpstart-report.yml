@@ -1,33 +1,18 @@
-# Reusable: the nightly status report Jumpstart's console reads for Google and
-# Cloudflare (docs/monitoring.md in Jumpstart's modules repo).
+# Writes a nightly status report on Google, Cloudflare and SOC 2, with the
+# client's own read-only credentials, as the workflow artifact
+# "jumpstart-report" (kept 14 days). Jumpstart's app and console show it.
 #
-# Runs in the client's repo with the client's own read credentials, writes
-# one JSON summary and keeps it as the workflow artifact "jumpstart-report"
-# for 14 days. Jumpstart never holds a Google or Cloudflare credential: it can
-# read the artifact only through its GitHub App, and only while the client
-# has that app installed.
-#
-# What it reads, all read-only:
 #   Google      users: suspended, 2-Step Verification, admin, last sign-in
-#               (the Directory API, as the identity stack's terraform_admin,
-#               with the admin.directory.user scope the client already granted)
-#   Cloudflare  zones: plan, SSL mode, minimum TLS, TLS 1.3, Always Use HTTPS,
-#               automatic HTTPS rewrites, HSTS, DNSSEC, Bot Fight Mode, and
-#               DNS record counts by type
-#               tunnels: status, the hostnames each publishes, and per
-#               replica its cloudflared version and edge locations
-#               Pages: each project's domains and latest production deploy
-#               Access: each app's name, domain, type and session length
-#               (all within the terraform read-only token's permissions)
-#   SOC 2       the config module's compliance grades for jumpstart.yaml
-#               (modules' docs/soc2.md), from the module version the stacks
-#               use; a plan of a root with no providers or state, so no
-#               credentials
+#   Cloudflare  zones: TLS, HTTPS, HSTS, DNSSEC and bot settings
+#               tunnels: status, hostnames and connectors
+#               Pages: domains and latest production deploy
+#               Access: apps and session length
+#   SOC 2       the grades of jumpstart.yaml
 #
-# With jumpstart.mode: self-managed in jumpstart.yaml it writes nothing and
-# succeeds. A part whose credentials aren't passed is left out. A part that
-# fails is recorded in "errors" and the job still succeeds, so a report gap
-# never blocks the nightly drift check.
+# Writes nothing with jumpstart.mode: self-managed. A part without credentials
+# is left out; one that fails is listed under "errors" and the job still
+# succeeds.
+# Inputs: docs/workflows.md
 name: jumpstart-report
 
 on:
@@ -72,7 +57,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      id-token: write   # Google sign-in through workload identity
+      id-token: write   # Google sign-in
     env:
       CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
       REPO: ${{ github.repository }}
@@ -82,10 +67,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # Reads the few values the report needs without a YAML library: the
-      # jumpstart mode, identity.terraform_admin and cloudflare.account_id.
-      # Anything that says self-managed, in block or flow style, stops the
-      # report: when in doubt, report nothing.
+      # The few values the report needs. Anything that says self-managed stops
+      # the report.
       - name: Settings
         id: settings
         run: |
@@ -127,9 +110,7 @@ jobs:
         if: steps.settings.outputs.mode == 'self-managed'
         run: echo "::notice::jumpstart.mode is self-managed, so no report is written."
 
-      # SOC 2 (modules' docs/soc2.md): grade jumpstart.yaml with the config
-      # module the stacks use, the one most of them name. Only a GitHub git
-      # source counts; anything else leaves SOC 2 out of the report.
+      # For the SOC 2 grades: the config module most of the stacks use.
       - name: Find the config module
         id: compliance
         if: steps.settings.outputs.mode == 'managed'
@@ -161,10 +142,8 @@ jobs:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
 
-      # A root with only the config module: no providers, no backend, no
-      # state. grade_only reports an enforced config's gaps instead of
-      # failing on them; a module from before grade_only is planned without
-      # it. Any failure is recorded under errors by the next step.
+      # A root with only the config module: no providers, backend or state.
+      # grade_only reports gaps instead of failing on them.
       - name: Grade SOC 2
         if: steps.compliance.outputs.source != ''
         continue-on-error: true
@@ -249,9 +228,8 @@ jobs:
               with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=30) as r:
                   return json.load(r)
 
-          # Domain-wide delegation the way the identity stack's provider does
-          # it: the service account signs a JWT for terraform_admin with its
-          # own token (it may sign as itself), then trades it for a user token.
+          # A token that acts as terraform_admin, through domain-wide
+          # delegation.
           def delegated_token(sa_token, sa, admin, scope):
               t = int(now.timestamp())
               claims = {"iss": sa, "sub": admin, "scope": scope, "aud": "https://oauth2.googleapis.com/token", "iat": t, "exp": t + 600}
@@ -295,7 +273,7 @@ jobs:
               except Exception as e:  # recorded, never fatal
                   report["errors"].append(f"google: {type(e).__name__}: {e}")
 
-          # SOC 2 grades from the step above; the plan's error when it failed.
+          # SOC 2 grades from the step above, or its error.
           if os.environ.get("COMPLIANCE_SOURCE"):
               temp = os.environ["RUNNER_TEMP"]
               try:
@@ -327,8 +305,7 @@ jobs:
                   out = []
                   for z in zones:
                       setting = lambda name: get(f"{base}/zones/{z['id']}/settings/{name}", cf).get("result", {}).get("value")
-                      # Each extra read is optional: an older token without the
-                      # permission leaves that field null instead of the zone out.
+                      # A read the token isn't allowed leaves that field null.
                       def maybe(read):
                           try:
                               return read()
@@ -350,13 +327,11 @@ jobs:
                           "bot_fight_mode": maybe(lambda: get(f"{base}/zones/{z['id']}/bot_management", cf).get("result", {}).get("fight_mode")),
                           "dns_records": None if records is None else {t: records.count(t) for t in sorted(set(records))},
                       })
-                  # The account ID lets the console link straight into the dashboard.
+                  # The account ID lets the console link to the dashboard.
                   report["cloudflare"] = {"account": account, "zones": sorted(out, key=lambda z: z["name"])}
               except Exception as e:
                   report["errors"].append(f"cloudflare: {type(e).__name__}: {e}")
-              # Tunnels (Jumpstart's docs/tunnels.md), apart from zones: an
-              # older read token without Cloudflare Tunnel Read records one
-              # error here and keeps the zones.
+              # Tunnels.
               try:
                   base = "https://api.cloudflare.com/client/v4"
                   tunnels, page = [], 1
@@ -368,7 +343,8 @@ jobs:
                       page += 1
                   out = []
                   for t in tunnels:
-                      # One connector per replica; each holds several edge connections.
+                      # One connector per replica; each holds several edge
+                      # connections.
                       replicas = {}
                       for c in t.get("connections") or []:
                           r = replicas.setdefault(c.get("client_id"), {
@@ -378,7 +354,7 @@ jobs:
                           })
                           if c.get("colo_name"):
                               r["edge"].append(c["colo_name"])
-                      # The hostnames it publishes, from its remotely managed config.
+                      # The hostnames it publishes.
                       try:
                           ingress = get(f"{base}/accounts/{account}/cfd_tunnel/{t.get('id')}/configurations", cf).get("result", {}).get("config", {}).get("ingress", [])
                           hosts = [{"hostname": i["hostname"], "service": i.get("service")} for i in ingress if i.get("hostname")]
@@ -398,7 +374,7 @@ jobs:
               # Pages projects and their latest production deploy.
               try:
                   base = "https://api.cloudflare.com/client/v4"
-                  # The Pages list takes at most 10 a page and rejects more.
+                  # The API returns at most 10 a page.
                   projects, page = [], 1
                   while True:
                       data = get(f"{base}/accounts/{account}/pages/projects?per_page=10&page={page}", cf)
@@ -426,7 +402,8 @@ jobs:
                   report.setdefault("cloudflare", {})["pages"] = sorted(out, key=lambda p: p["name"] or "")
               except Exception as e:
                   report["errors"].append(f"cloudflare pages: {type(e).__name__}: {e}")
-              # Access apps: what sits behind sign-in, and for how long a session lasts.
+              # Access apps: what is behind sign-in, and how long a session
+              # lasts.
               try:
                   base = "https://api.cloudflare.com/client/v4"
                   apps = get(f"{base}/accounts/{account}/access/apps?per_page=100", cf).get("result", [])

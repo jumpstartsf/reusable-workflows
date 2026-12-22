@@ -1,14 +1,9 @@
-# Reusable: moves a run to GitHub-hosted runners when none of the client's own
-# machines (ci.runners.onprem) took its jobs. It cancels the run and runs the
-# cancelled jobs again as attempt 2, which skips JUMPSTART_RUNNERS_FIRST_TRY.
-# Jobs that already passed keep their result.
+# Moves a waiting run to GitHub-hosted runners when none of the client's own
+# machines is free. Finished jobs keep their result, and running jobs are never
+# interrupted.
 #
-# Jumpstart's monitoring API starts it, by repository_dispatch, once a job has
-# waited 5 minutes. GitHub has no such fallback of its own: a job waits for a
-# label's runner for a day, then fails.
-#
-# It only touches a run whose unfinished jobs all wait for a runner, so no
-# running job is interrupted, and only its first attempt.
+# Jumpstart's monitoring starts it when a job has waited 5 minutes.
+# Inputs: docs/workflows.md
 name: runner-fallback
 
 on:
@@ -24,7 +19,7 @@ permissions: {}
 jobs:
   move:
     name: Move to GitHub's runners
-    # Never on the client's machines: it runs because none is free.
+    # Always GitHub-hosted.
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

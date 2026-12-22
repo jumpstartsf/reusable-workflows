@@ -164,7 +164,7 @@ class Cleanup(unittest.TestCase):
         self.assertEqual(w.night(60)["deleted"], [])
 
     def test_never_deletes_unwarned(self):
-        # Nights missed, or the days cut from 60 to 1: the warning still comes first.
+        # The warning comes first, even after missed nights or a shorter limit.
         w = World(days=60)
         w.items = [item("SQSQueue", "q")]
         w.night(0)

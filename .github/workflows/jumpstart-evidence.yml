@@ -1,31 +1,17 @@
-# Reusable: the SOC 2 evidence locker's nightly snapshot ("The evidence
-# locker" in docs/soc2.md of Jumpstart's modules repo).
+# Writes a nightly SOC 2 evidence snapshot to the client's evidence locker, a
+# bucket where nobody can change or delete it. An auditor can then see what was
+# true on any date.
 #
-# A Type 2 auditor picks dates across the observation window and asks what
-# was true on each. With the locker on (compliance.evidence_locker: true, or
-# compliance.soc2: enforced), this writes one JSON snapshot a night to the
-# locker's bucket in the log account, where Object Lock keeps anyone from
-# changing or deleting it for compliance.evidence_days:
+#   access   who has access to what, and who approved it (CC6.2, CC6.3)
+#   changes  merged PRs with their reviews and checks, and release tags
+#            (CC8.1). Covers two days, so one missed night leaves no gap
+#   soc2     the SOC 2 grades of jumpstart.yaml (CC4.1)
+#   report   the night's jumpstart-report, when there is one
 #
-#   access   everyone in people with their teams, and every grant in force
-#            with the merged PR that added it and who approved it (CC6.2,
-#            CC6.3)
-#   changes  every PR merged into the default branch over the two UTC days
-#            before the run, with its approving reviews and the checks on
-#            its head commit, and each release tag made then (CC8.1). Two
-#            days, so one missed night leaves no gap; a PR can appear twice
-#   soc2     the config module's grades at this commit (CC4.1)
-#   report   this run's Jumpstart report (jumpstart-report), when there is one
-#
-# It signs in to aws-security-evidence-role, which may add objects to the
-# locker and nothing else, through GitHub OIDC from main. With the locker
-# off it writes nothing and succeeds. A part that fails is recorded in
-# "errors" and the snapshot is still written; a snapshot that can't be
-# written fails the job, because a missing night is a gap in the record.
-#
-# Changes cover this repo with the job's own token. Pass a GitHub App with
-# Pull requests and Checks read on the org (app_client_id, app_private_key)
-# to cover every repo the config manages.
+# On with compliance.evidence_locker or compliance.soc2: enforced; otherwise it
+# does nothing. Signs in with a role that can only add snapshots. Pass a GitHub
+# App to cover every repo instead of just this one.
+# Inputs: docs/workflows.md
 name: jumpstart-evidence
 
 on:
@@ -65,9 +51,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write       # signs in to the locker's add-only role
-      pull-requests: read   # merged PRs, their reviews, and the PR behind each grant
-      checks: read          # the checks on each merged PR's head commit
+      id-token: write       # the evidence locker's add-only role
+      pull-requests: read   # merged PRs and their reviews
+      checks: read          # each merged PR's checks
     env:
       CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
       INFRA_DIR: ${{ inputs.infra_dir }}
@@ -76,7 +62,7 @@ jobs:
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
     steps:
-      # The locker's role trusts main only, and the record is of main.
+      # The evidence is of main, and the locker trusts only main.
       - name: Main only
         id: main
         run: |
@@ -88,15 +74,14 @@ jobs:
             echo "::notice::The evidence locker takes snapshots from main only, so this run on $GITHUB_REF writes nothing."
           fi
 
-      # Full history and tags: each grant's line is blamed to find its PR.
+      # Full history, to find the pull request behind each grant.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.main.outputs.on == 'true'
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      # The config module the stacks use, the one most of them name. Only a
-      # GitHub git source counts.
+      # The config module most of the stacks use.
       - name: Find the config module
         id: module
         if: steps.main.outputs.on == 'true'
@@ -130,8 +115,7 @@ jobs:
           terraform_wrapper: false
 
       # A root with only the config module: no providers, backend or state.
-      # grade_only reads an enforced config's gaps instead of failing on
-      # them. A module from before grade_only predates the locker too.
+      # grade_only reports gaps instead of failing on them.
       - name: Read the config
         id: config
         if: steps.module.outputs.source != ''
@@ -297,7 +281,7 @@ jobs:
               return sorted(u for u, r in latest.items() if r["state"] == "APPROVED" and r["commit"] == head)
 
           def pr_record(full, p):
-              p = api(f"repos/{full}/pulls/{p['number']}", pages=False)  # the list leaves out merged_by
+              p = api(f"repos/{full}/pulls/{p['number']}", pages=False)  # for merged_by
               revs = reviews(full, p["number"])
               head = p["head"]["sha"]
               try:
@@ -318,8 +302,8 @@ jobs:
           try:
               for email, p in sorted((config.get("people") or {}).items()):
                   access["people"].append({k: p.get(k) for k in ("email", "github", "teams", "suspended", "jumpstart") if k in p} | {"email": email})
-              # One flow-style line per grant (access-approval refuses others),
-              # so a grant's index is its line under grants.
+              # One line per grant, so a grant's index is its line under
+              # grants.
               lines = open(path, encoding="utf-8").read().splitlines()
               start_i = next((i for i, l in enumerate(lines) if re.match(r"^grants\s*:", l)), None)
               numbers = []
@@ -426,10 +410,8 @@ jobs:
               f.write(summary + "\n")
           PY
 
-      # One OIDC token, traded for the add-only role. The snapshot goes in
-      # with a checksum, which Object Lock buckets require. The bucket's
-      # default retention locks it; PutObject's answer doesn't echo the lock,
-      # and the role can't read it back, so only the version is printed.
+      # The checksum is required by Object Lock buckets. The bucket's default
+      # retention locks the snapshot.
       - name: Write to the locker
         if: steps.config.outputs.on == 'true'
         env:

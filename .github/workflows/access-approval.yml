@@ -1,22 +1,14 @@
-# Reusable: checks that every grant in infra/jumpstart.yaml was approved by the
-# people its access_policy rule names (docs/access-requests.md in Jumpstart).
+# Checks that every access grant in jumpstart.yaml was approved by the people
+# the access policy names.
 #
-# mode pr, from the client's infra-access.yml on every PR and review: each
-# active grant the PR adds or changes needs approvals on the PR's latest
-# commit from enough people in the rule's approving teams, never the grantee.
-# The policy, teams and people come from the base branch, so a PR can't
-# approve itself by editing them. A PR that adds no grant passes at once.
-# Make "access / approval" a required check (Jumpstart's gh-org module does).
+# pr    on a pull request: the grants it adds or changes need approval from
+#       the teams their rule names. The person getting access never counts.
+# main  before an apply: every active grant must come from an approved pull
+#       request. Also reports whether the push changed only access.
 #
-# mode main, before every apply: each active grant on main must trace back,
-# through git blame of its line, to a merged PR the right people approved.
-# If one doesn't, the job fails and the caller's apply never starts. It also
-# reports whether the push changed only grants and people, so the caller can
-# apply just the access stacks.
-#
-# No credentials beyond the read-only GITHUB_TOKEN. The config module is
-# planned in a scratch root with no providers, so nothing is read from or
-# written to any cloud.
+# Make "access / approval" a required check. Reads the repo only; no cloud
+# credentials.
+# Inputs and outputs: docs/workflows.md
 name: access-approval
 
 on:
@@ -37,12 +29,12 @@ on:
         type: string
         default: "1.17.2"
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
     secrets:
       modules_ssh_key:
-        description: Read-only deploy key for Jumpstart's private modules repo, when the config module's source is git::ssh.
+        description: Read-only deploy key, when the config module's source is git::ssh.
         required: false
     outputs:
       access_only:
@@ -90,7 +82,7 @@ jobs:
           esac
           mkdir -p "$WORK"
 
-      # Full history: main mode blames each grant's line.
+      # Full history, to find the pull request behind each grant.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -302,7 +294,8 @@ jobs:
             cp "$CONFIG" "$WORK/check.yaml"
             exit 0
           fi
-          # The PR brings only its grants; everything else comes from the base.
+          # Grants come from the pull request, everything else from the base
+          # branch.
           if ! git show "$BASE_SHA:$CONFIG" > "$WORK/base.yaml" 2> /dev/null; then
             echo "No $CONFIG on the base branch yet: nothing to check." >> "$GITHUB_STEP_SUMMARY"
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -336,10 +329,8 @@ jobs:
           set -euo pipefail
           source="$CONFIG_MODULE"
           if [ -z "$source" ]; then
-            # The policy decides who must approve, so on a pull request it
-            # comes from the base branch: a PR can't point the check at a
-            # module of its own. A PR that changes it is checked by the
-            # current rules, and the new source applies once it merges.
+            # On a pull request, the approval rules always come from the base
+            # branch.
             identity="$INFRA_DIR/foundation/identity/main.tf"
             from=HEAD
             [ "$MODE" = pr ] && from="$BASE_SHA"

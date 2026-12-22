@@ -1,20 +1,15 @@
-# Reusable: the auditor export of the SOC 2 evidence locker ("The evidence
-# locker" in docs/soc2.md of Jumpstart's modules repo).
-#
-# Reads every nightly snapshot dated from..to (UTC, inclusive) from the
-# locker, with the date each one stays locked until, and keeps them as one
-# artifact (evidence-<from>-<to>, 7 days) with:
+# Exports SOC 2 evidence for an auditor: every nightly snapshot between two
+# dates, as one artifact kept for 7 days.
 #
 #   index.csv          one row per piece of evidence, by Trust Services
-#                      Criteria ID: criteria, date, kind, item, detail, file
-#   pull_requests.csv  every PR merged in the range, once each, with who
-#                      merged and approved it and its checks (CC8.1)
-#   snapshots/         the snapshots themselves, as written
+#                      Criteria ID
+#   pull_requests.csv  every merged PR, with who merged and approved it
+#                      and its checks
+#   snapshots/         the snapshots as written
 #   README.txt         what each file is
 #
-# Signs in to aws-security-evidence-reader-role, which can list and read
-# snapshots and nothing else. Run from main; the caller is usually a
-# workflow_dispatch with the two dates.
+# Run it from main. It signs in with a role that can only read the evidence.
+# Inputs: docs/workflows.md
 name: jumpstart-evidence-export
 
 on:
@@ -50,7 +45,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      id-token: write   # the locker's read-only role
+      id-token: write   # the evidence locker's read-only role
     env:
       CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
       INFRA_DIR: ${{ inputs.infra_dir }}
@@ -207,8 +202,7 @@ jobs:
           rows, prs = [], {}
 
           def cell(v):
-              # PR titles and the like are anyone's text: keep a spreadsheet
-              # from reading one as a formula.
+              # Keep a spreadsheet from reading a cell as a formula.
               v = "" if v is None else str(v)
               return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
