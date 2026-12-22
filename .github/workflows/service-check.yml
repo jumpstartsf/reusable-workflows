@@ -28,7 +28,9 @@ permissions:
   contents: read
 
 env:
-  BUSYBOX_IMAGE: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+  # AWS's public copy of Docker's official images: Docker Hub limits pulls from
+  # an address that isn't signed in.
+  BUSYBOX_IMAGE: public.ecr.aws/docker/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
 
 jobs:
   check:
