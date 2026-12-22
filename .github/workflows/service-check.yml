@@ -27,6 +27,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BUSYBOX_IMAGE: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+
 jobs:
   check:
     name: Test and check
@@ -45,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           # The container's user is uid 1000; the runner's may not be.
-          docker run --rm -v "$PWD:/repo" debian:trixie-slim chown -R 1000:1000 /repo
+          docker run --rm -v "$PWD:/repo" "$BUSYBOX_IMAGE" chown -R 1000:1000 /repo
           docker compose up --detach --build --wait
 
       - name: Set up
@@ -64,4 +67,4 @@ jobs:
         if: always()
         run: |
           docker compose down --volumes --timeout 5 || true
-          docker run --rm -v "$PWD:/repo" debian:trixie-slim chown -R "$(id -u):$(id -g)" /repo || true
+          docker run --rm -v "$PWD:/repo" "$BUSYBOX_IMAGE" chown -R "$(id -u):$(id -g)" /repo || true

@@ -27,7 +27,8 @@ jobs:
           python3 -m pip install --quiet "actionlint-py==${ACTIONLINT_VERSION}.*" "shellcheck-py==${SHELLCHECK_VERSION}"
           actionlint -color
 
-  # What a cancel leaves behind, and what fails a scan (tests/). No cloud account and no secrets.
+  # What a cancel leaves behind, and what fails a scan (tests/). No cloud
+  # account and no secrets.
   cancel:
     name: Safe to cancel
     runs-on: ubuntu-24.04

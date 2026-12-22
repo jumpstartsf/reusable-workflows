@@ -1,0 +1,31 @@
+# Runs container-build and service-check for real on the small app in
+# tests/app, so a change to them is tried before the merge releases it.
+name: end-to-end
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: end-to-end-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    uses: ./.github/workflows/container-build.yml
+    with:
+      service: fixture
+      context: tests/app
+      dockerfile: tests/app/Dockerfile
+      test_command: test "$(docker run --rm "$IMAGE")" = "built once"
+      retention_days: 1
+
+  check:
+    uses: ./.github/workflows/service-check.yml
+    with:
+      compose_file: tests/app/.devcontainer/compose.yaml
+      command: grep -qx "set up" .setup-ran && test "$(id -u)" = 1000

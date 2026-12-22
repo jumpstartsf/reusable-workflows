@@ -94,8 +94,10 @@ this file adds what is specific to this repo.
    renewal, the Trivy summary and thresholds, the ECR digest checks, the
    plan and apply loops against a `terraform_data` stack, the release
    script against a stubbed runs API and a local git history).
-4. Run the changed workflows once on a sandbox client from the branch's
-   commit SHA before merging: the merge releases it to every `@v1` caller.
+4. `end-to-end.yml` runs `container-build` and `service-check` on the app in
+   `tests/app`. Run any other changed workflow once on a sandbox client from
+   the branch's commit SHA before merging: the merge releases it to every
+   `@v1` caller.
 5. Title the PR so the bump is right (`feat:` minor, `feat!:` major,
    anything else patch). `release.yml` tags `vX.Y.Z`, publishes the release
    and moves `v1`; never tag by hand.
