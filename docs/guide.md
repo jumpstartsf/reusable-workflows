@@ -1,0 +1,101 @@
+# Guide
+
+How the workflows fit together, and what to do when a run needs your help.
+Inputs and permissions are in the [workflow reference](workflows.md).
+
+## Signing in to the cloud
+
+There are no cloud keys to store. Each job signs in with GitHub OIDC, straight
+to the AWS account it works in, using a role that allows one kind of work:
+
+| Role | Used for | Can be used from |
+| --- | --- | --- |
+| `aws-mgmt-terraform-plan-role`, `aws-<scope>-terraform-plan-role` | Read-only plans | Pull requests and `main` |
+| `aws-mgmt-terraform-apply-role`, `aws-<scope>-terraform-apply-role` | Applying changes | The `infra` environment, or for production a release's own (`infra-prod`) |
+| `aws-<env>-<service>-deploy-role` | Deploying one service | That GitHub environment |
+
+Workflows find the account and region in GitHub variables (`AWS_ACCOUNT_ID`,
+`AWS_REGION`, `AWS_MGMT_ACCOUNT_ID`), which the Jumpstart modules set. You can
+pass them as inputs instead.
+
+## From pull request to production
+
+```
+pull request:   service-check and container-build ─> "<service> ready" (required check)
+push to main:   build ─> test and scan ─> deploy to dev
+release tag:    the image dev ran ─> deploy to prod
+                the infra code dev ran ─> apply to prod
+```
+
+- An image is built once and identified by its digest. Each environment gets
+  that same image in its own registry.
+- `main` always stays deployable. Production runs only release tags
+  (`vX.Y.Z`), created after a reviewed pull request.
+- A release never builds. It uses what already ran in dev, and stops if that
+  run failed.
+
+Cutting releases, hotfixes and rollbacks:
+[Releases](https://github.com/jumpstartsf/modules/blob/main/docs/releases.md).
+
+## Scanning
+
+[Trivy](https://trivy.dev) scans Terraform and images, and
+[gitleaks](https://github.com/gitleaks/gitleaks) scans commits for secrets.
+
+| Where | What it checks | What fails it by default |
+| --- | --- | --- |
+| `terraform-plan` | Your Terraform, and secrets in `infra/` and `.github/` | Critical |
+| `terraform-module-test` | Every module, and secrets in the repo | Critical |
+| `container-build` | Vulnerabilities and secrets in the image, and the Dockerfile (advice only) | High and Critical with a fix available, and any secret |
+| `secret-scan` | Every commit in a pull request | Any secret |
+
+- **A pull request fails only on image vulnerabilities it adds.** Ones already
+  on `main` show as warnings. `main` itself fails on all of them.
+- **Vulnerabilities with no fix yet aren't reported.**
+- **`image-rescan` watches between builds.** It rebuilds an image when an
+  updated system package fixes the problem, and tells you when a library needs
+  a new version.
+- **To accept a finding**, put `#trivy:ignore:<check>` above the resource with
+  the reason, or add a `.trivyignore.yaml` at the repo root.
+
+## Cancelling a run
+
+You can cancel any run, at any time:
+
+- **Plans** change nothing and take no state lock.
+- **Applies** stop cleanly: Terraform finishes the change in hand, saves its
+  state and releases its lock. The summary says which stacks it didn't reach.
+  Run the apply again to finish.
+- **Deploys** carry on in ECS. Cancelling only stops the watching.
+- **Releases** finish when you re-run them.
+
+### A stack stays locked
+
+If a runner died or a run was force-cancelled, the next apply of that stack
+fails and its summary shows who holds the lock and since when.
+
+1. Make sure the holder is done. `runner@...` is a CI run: look in the Actions
+   tab for an apply still going. Anything else is a person's machine.
+2. Read the log of the run that left the lock, and check what it was changing.
+3. Delete the lock file, `<key>.tflock` in the state bucket (both are in the
+   stack's `backend.hcl`), or run
+   `terraform -chdir=infra/<stack> force-unlock <ID>` signed in to the
+   management account.
+4. Run the apply again. If it wants to create something that already exists,
+   import it first.
+
+## Security
+
+- **Read and write are separate.** Pull requests get read-only credentials.
+  Write credentials are secrets of the `infra` and `infra-prod` environments.
+  The exception is Google Workspace, where plan and apply share a service
+  account.
+- **Production trusts only releases.** Its roles refuse anything that runs from
+  `main` or a pull request.
+- **Access needs its approvers.** Every grant is checked on the pull request,
+  and again before each apply.
+- **Rules come from the base branch.** A pull request can't loosen the secret
+  scan or the approval policy that checks it.
+- **Forks are skipped.** They never get credentials.
+- **Plans hide sensitive values.** Comments and summaries show Terraform's
+  redacted output. The plan file itself is never uploaded.

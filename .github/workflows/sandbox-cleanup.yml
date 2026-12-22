@@ -1,34 +1,19 @@
-# Reusable: deletes old resources in the sandbox accounts (docs/sandbox.md in
-# Jumpstart's modules repo).
+# Deletes old resources in people's sandbox accounts, after a warning.
 #
-# Every night, in each person's sandbox account:
+#   list    everything in each account, with its age from the first night
+#           it was seen
+#   warn    a GitHub issue tells the owner what goes and when. Nothing is
+#           deleted without that warning
+#   delete  what is older than delete_after_days. A jumpstart:keep-until tag
+#           keeps a resource longer
 #
-#   list     aws-nuke lists every resource in the client's regions. A resource's
-#            age counts from the first night it was seen, kept in the state
-#            bucket (sandbox-cleanup/<account>.json); losing that record only
-#            starts the count again
-#   warn     warn_days before anything goes, a GitHub issue in this repo tells
-#            the owner what and when. Nothing is deleted without that warning
-#   delete   what is delete_after_days old (features.sandbox, or the person's
-#            own). A jumpstart:keep-until tag holds a resource back, up to
-#            keep_max_days ahead. A stack goes as one, and a VPC stays while
-#            anything newer uses it
+# A dry run comes before every deletion, and if anything in an account can't be
+# read, nothing there is deleted that night. The defaults of AWS and Jumpstart
+# are never touched.
 #
-# aws-nuke gets a list of exactly what to delete. A dry run with that list
-# comes first, and if it names anything else, nothing is deleted. A region that
-# can't be read in full stops all deletion in that account for the night. What
-# Jumpstart, AWS and every account's defaults put there is never touched.
-#
-# It signs in to each sandbox directly through GitHub OIDC, to a role that only
-# main's infra jobs can use, and in the management account to one that lists the
-# accounts, reads their budgets and keeps the record.
-#
-# The artifact "jumpstart-sandbox" says what is in each sandbox, what goes next
-# and what went, for Jumpstart's app. With jumpstart.mode: self-managed it isn't
-# written; the cleanup runs all the same.
-#
-# With no cleanup in the config (every delete_after_days null), or no sandbox
-# ever made (the free scale), it does nothing and succeeds.
+# Writes the artifact "jumpstart-sandbox" for Jumpstart's app, except with
+# jumpstart.mode: self-managed. Does nothing when no sandbox has a cleanup.
+# Inputs: docs/workflows.md
 name: sandbox-cleanup
 
 on:
@@ -92,8 +77,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The config module the stacks use, the one most of them name. Only a
-      # GitHub git source counts.
+      # The config module most of the stacks use.
       - name: Find the config module
         id: module
         if: steps.main.outputs.on == 'true'
@@ -127,7 +111,6 @@ jobs:
           terraform_wrapper: false
 
       # A root with only the config module: no providers, backend or state.
-      # try() reads a module from before the cleanup as having none.
       - name: Read the config
         id: config
         if: steps.module.outputs.source != ''
@@ -190,8 +173,7 @@ jobs:
           tar -xzf "$WORK/aws-nuke.tar.gz" -C "$WORK/bin" aws-nuke
           echo "$WORK/bin" >> "$GITHUB_PATH"
 
-      # Safe to cancel anywhere: the record is written before anything is
-      # deleted, and what is half deleted is found again the next night.
+      # Safe to cancel: the record is written before anything is deleted.
       - name: Clean up
         id: cleanup
         if: steps.config.outputs.on == 'true'
@@ -226,8 +208,8 @@ jobs:
 
 
           # ---- What is never deleted ------------------------------------------------
-          # Not scanned at all: contents that go with their container, and what the
-          # organization's own security services and SCPs look after.
+          # Not scanned at all: contents that go with their container, and what
+          # security services manage.
           EXCLUDED_TYPES = [
               "S3Object", "S3MultipartUpload", "S3VectorsVector", "DynamoDBTableItem", "MediaStoreDataItems",
               "GuardDutyDetector", "SecurityHub", "SecurityHubV2", "Inspector2", "Macie", "CloudTrailTrail",
@@ -235,19 +217,21 @@ jobs:
               "ConfigServiceDeliveryChannel", "AccessAnalyzer", "AccessAnalyzerArchiveRule",
               "EC2DefaultSecurityGroupRule", "IAMAccountSettingPasswordPolicy", "OpsWorksUserProfile",
           ]
-          # Jumpstart's own pieces, AWS's, and the defaults every account has.
+          # Jumpstart's own resources, AWS's, and the defaults of every
+          # account.
           PROTECTED_NAME = re.compile(
               r"^(AWSReservedSSO_|AWSSSO_|AWSServiceRole|OrganizationAccountAccessRole$|aws-org-|aws-mgmt-|aws-sandbox-cleanup"
               r"|stacksets-exec-|StackSet-|token\.actions\.githubusercontent\.com$|root-account-mfa-device$"
               r"|default$|default[.:]|primary$|AwsDataCatalog$|aws/|alias/aws/)", re.I)
           DEFAULT_PROPS = ("prop:IsDefault", "prop:DefaultVPC", "prop:DefaultForAz")
-          # A VPC's own parts. They stay as long as something newer runs in the VPC.
+          # Parts of a VPC. They stay while something newer runs in it.
           NETWORK_TYPES = {
               "EC2VPC", "EC2Subnet", "EC2RouteTable", "EC2InternetGateway", "EC2InternetGatewayAttachment",
               "EC2EgressOnlyInternetGateway", "EC2NATGateway", "EC2NetworkACL", "EC2SecurityGroup", "EC2VPCEndpoint",
               "EC2DHCPOption",
           }
-          # Turns off deletion protection: the warning and the keep tag stand in for it.
+          # Deletion protection is turned off; the keep-until tag is how to
+          # keep something.
           SETTINGS = {t: {"DisableDeletionProtection": True} for t in (
               "CloudFormationStack", "CloudWatchLogsLogGroup", "CognitoUserPool", "DSQLCluster", "DocDBCluster", "DynamoDBTable",
               "EC2Instance", "EKSCluster", "ELBv2", "NeptuneCluster", "NeptuneGraph", "NeptuneInstance", "NetworkFirewall",
@@ -474,8 +458,8 @@ jobs:
               for r in resources:
                   for n in r.names:
                       by_name.setdefault(n, []).append(r)
-              # Tags from the tagging API, matched by any name the ARN gives. Matching
-              # too much only keeps more.
+              # Tags, matched by any name the ARN gives. Matching too much only
+              # keeps more.
               tags = [(arn_names(arn), v) for arn, v in keeps.items()]
               noted = {}
               for r in resources:
@@ -506,7 +490,7 @@ jobs:
               present = {}
               for r in resources:
                   if r.type == "CloudFormationStack":
-                      # A stack's IAM roles and the like are listed as global.
+                      # A stack's global resources, such as IAM roles.
                       present[r.region, r.name] = present["global", r.name] = r
               vpcs = {r.name: r for r in resources if r.type == "EC2VPC"}
               for r in resources:
@@ -592,7 +576,7 @@ jobs:
                           items, failed = nuke(creds, self.id, region, others, "scan")
                           if failed & {"CloudFormationStack", "EC2VPC"}:  # what the rest hangs on
                               raise Problem("couldn't list the stacks and VPCs")
-                          # What aws-nuke itself leaves out is AWS's own.
+                          # What aws-nuke leaves out belongs to AWS.
                           found = [Resource(region, t, n, lines) for (t, n), lines in items.items() if any(e["state"] != "filtered" for e in lines)]
                           # aws-nuke lists the global services' tags itself.
                           if region != "global":
@@ -617,8 +601,8 @@ jobs:
                           self.log.append(f"{region}: not readable: {', '.join(sorted(map(str, failed)))}")
                       unread += [k for k in old if k.split("|")[0] == region and k.split("|")[1] in failed]
                       self.resources += found
-                  # One region can hold the stack or tag that keeps another's resource,
-                  # so with any of them unread nothing is deleted.
+                  # A stack or tag in one region can keep a resource in another,
+                  # so nothing is deleted while any region is unread.
                   self.readable = not self.errors
                   tie(self.resources, vpc_of, attached, keeps, stacks, self.notes)
                   seen_now = {r.key for r in self.resources}
@@ -635,7 +619,7 @@ jobs:
                       r.due = max(filter(None, (r.group_born + self.days * DAY, r.keep and r.keep + DAY)))
                       if today < r.due - WARN:
                           r.warned, r.failures, r.reason = None, 0, None
-                      # A warning always comes first, even when the days were just cut.
+                      # A warning always comes first.
                       r.delete_on = max(r.due, (r.warned or max(today, r.due - WARN)) + WARN)
 
               def upcoming(self):
@@ -651,7 +635,7 @@ jobs:
                   for region in ["global", *allowed]:
                       here = [r for r in self.resources if r.region == region]
                       due = [r for r in here if r.delete_on and r.warned and today >= r.delete_on]
-                      # CloudFormation deletes a stack's members itself, in order.
+                      # CloudFormation deletes a stack's members itself.
                       due = [r for r in due if not (r.parent and r.parent.type == "CloudFormationStack")]
                       if not due:
                           continue
@@ -661,9 +645,8 @@ jobs:
                           f = filters.setdefault(r.type, {}).setdefault(prop, [])
                           f.append(value)
                           plan.add((r.type, r.name))
-                      # Everything but the named resources is filtered out, so kept
-                      # (aws-nuke wants a value too, and NotIn doesn't use it). A
-                      # type whose resources go by different properties is left alone.
+                      # Filter out everything but the named resources. (aws-nuke
+                      # needs a value here, though NotIn ignores it.)
                       config_filters = {}
                       for kind, by_prop in filters.items():
                           if len(by_prop) > 1:
@@ -794,7 +777,8 @@ jobs:
                       warn(a)
                   except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as e:
                       a.errors.append(f"the warning issue couldn't be written ({e}), so nothing new gets a deletion date")
-                  # Before deleting, so a cancelled run still knows what it warned about.
+                  # Saved before deleting, so a cancelled run knows what it
+                  # warned about.
                   a.save(sign_in(mgmt_id, cleanup["mgmt_role"]))
                   a.delete(sign_in(a.id, cleanup["role"]), others)
                   a.save(sign_in(mgmt_id, cleanup["mgmt_role"]))
@@ -855,7 +839,7 @@ jobs:
               main()
           PY
 
-      # What Jumpstart's app shows. The last night's is enough.
+      # For Jumpstart's app.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.config.outputs.on == 'true' && steps.config.outputs.mode == 'managed'
         with:

@@ -1,21 +1,11 @@
-# Reusable: which image a release tag deploys, for one service. The infra
-# apply calls it too, so a release applies prod's stacks only when the same
-# commit applied cleanly to dev on main.
+# Finds the image a release tag deploys: the one main built, tested, scanned
+# and ran in the source environment at the tagged commit. A release never
+# builds anything new.
 #
-# Called from a client repo's deploy-<service>.yml when a release tag
-# (vX.Y.Z on a commit of main) is pushed, before ecs-deploy deploys to the
-# environments that deploy from release tags. Nothing is built for a release:
-# the tag deploys the image main already built, tested, scanned and ran in
-# the source environment (dev by default).
-#
-# That image comes from the newest run of the calling workflow on main at the
-# tagged commit or before it (path filters mean a service's workflow runs only
-# for commits that touch it). The run must have succeeded; if it failed, main
-# wasn't deployable there and the deploy stops. Its images are tagged
-# <commit>-<run id>-<attempt> in the source environment's registry, so
-# ecs-deploy copies the one with this prefix.
-#
-# Needs only the read-only GITHUB_TOKEN (actions: read to list runs).
+# Call it before ecs-deploy on a release tag and pass its tag_prefix output on.
+# The infra apply calls it too, so prod only gets infra that applied cleanly to
+# dev. Refuses when the run on main failed or is still going.
+# Inputs and outputs: docs/workflows.md
 name: release-resolve
 
 on:
@@ -30,7 +20,7 @@ on:
         type: string
         default: ""
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
     outputs:
@@ -206,9 +196,8 @@ jobs:
                           continue
                       if (run.get("head_repository") or {}).get("full_name") != REPO:
                           continue
-                      # A hand run of only some infra stacks names itself "... (partial)"
-                      # (infra-apply.yml's run-name). It doesn't show the commit
-                      # applied, so look past it to the run before.
+                      # A run of only some stacks is named "... (partial)" and
+                      # doesn't count.
                       if (run.get("display_title") or "").endswith("(partial)"):
                           continue
                       sha = run.get("head_sha", "")

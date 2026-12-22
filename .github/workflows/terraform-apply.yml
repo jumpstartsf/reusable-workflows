@@ -1,31 +1,17 @@
-# Reusable: apply the infra/ stacks in dependency order.
+# Applies the infra/ stacks in dependency order, after a merge or on a release.
 #
-# Called from a client repo's infra-apply.yml and infra-nightly.yml (expiring
-# grants). Two kinds of run:
-#   from main         every stack except those of the environments that
-#                     deploy from release tags (skip_envs), in the `infra`
-#                     environment, which deploys from main only
-#   from a release    only those environments' stacks (only_envs), on the
-#                     release tag, in that environment's own infra
-#                     environment (infra-prod), which deploys from release
-#                     tags only
-# Signs in with GitHub OIDC to every account directly: the management
-# account as aws-mgmt-terraform-apply-role, each member account a stack
-# touches as its own aws-<scope>-terraform-apply-role. A release
-# environment's account trusts only its own infra environment, so main can't
-# apply to prod.
+#   from main       every stack except those of environments that deploy from
+#                   releases (skip_envs), in the `infra` environment
+#   from a release  only those environments' stacks (only_envs), on the
+#                   release tag, in an environment of their own (infra-prod)
 #
-# The account and region come from the inputs, or else from the GitHub
-# environment's AWS_ACCOUNT_ID and AWS_REGION variables (Jumpstart's github
-# stack sets them).
-# Each stack is planned and that exact plan applied. A plan that destroys or
-# replaces anything stops the run unless allow_destroy is set, which only a
-# person can do, by running the caller by hand.
+# Each stack is planned and that exact plan is applied. A plan that destroys or
+# replaces anything stops the run until a person allows it with allow_destroy;
+# removing someone's access is the exception.
 #
-# Safe to cancel. GitHub gives a cancelled (or timed out) step 10 seconds and
-# signals only its shell, so Terraform runs out of the runner's reach, and the
-# "Stop Terraform cleanly" step interrupts it, then waits while it saves its
-# state and releases its lock. Runs waiting their turn all run, in order.
+# Signs in to each account with GitHub OIDC; no stored keys. Safe to cancel:
+# Terraform saves its state and releases its lock first.
+# Inputs and secrets: docs/workflows.md
 name: terraform-apply
 
 on:
@@ -90,7 +76,7 @@ on:
         type: string
         default: ""
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
       timeout_minutes:
@@ -98,8 +84,7 @@ on:
         type: number
         default: 350
     # Write credentials. Store them as secrets of the GitHub environment
-    # (inputs.environment) under these names; the apply job runs in that
-    # environment, so they never need to pass through the caller.
+    # (inputs.environment); the job reads them from there.
     secrets:
       cloudflare_api_token:
         required: false
@@ -110,7 +95,7 @@ on:
       github_app_private_key:
         required: false
       modules_ssh_key:
-        description: Read-only deploy key for Jumpstart's private modules repo (JUMPSTART_MODULES_SSH_KEY).
+        description: Read-only deploy key for module sources that use git::ssh (JUMPSTART_MODULES_SSH_KEY).
         required: false
       google_idp_client_secret:
         description: The Google OAuth client secret Cloudflare Zero Trust signs in with (cloudflare stack).
@@ -131,10 +116,7 @@ jobs:
     runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     environment: ${{ inputs.environment }}
-    # One apply at a time per repo and kind, and every one waiting gets its
-    # turn. Without queue: max, GitHub keeps only the newest waiting run and
-    # cancels the rest, so a grants-only or nightly apply of a few stacks
-    # could drop a merge's apply of all of them.
+    # One apply at a time, and every waiting one gets its turn.
     concurrency:
       group: jumpstart-apply-${{ github.repository }}-${{ inputs.only_envs == '' && 'main' || inputs.only_envs }}
       cancel-in-progress: false
@@ -187,9 +169,8 @@ jobs:
           key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
           restore-keys: terraform-${{ runner.os }}-${{ runner.arch }}-
 
-      # One token file, renewed in the background, so a long apply never
-      # outlives its credentials. The management account uses it through
-      # AWS_ROLE_ARN; each member-account provider uses it with its own role.
+      # A token file, renewed in the background, that every AWS provider signs
+      # in with.
       - name: AWS sign-in (GitHub OIDC)
         env:
           ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_ACCOUNT_ID || vars.AWS_MGMT_ACCOUNT_ID }}
@@ -213,7 +194,7 @@ jobs:
           dir="$RUNNER_TEMP/oidc"
           mkdir -p "$dir" && chmod 700 "$dir"
           cat > "$dir/renew.sh" <<'EOS'
-          # GitHub's OIDC tokens last minutes; AWS sessions renew from this file.
+          # Keeps the sign-in token fresh for as long as the job runs.
           set -uo pipefail
           renew() {
             curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
@@ -243,8 +224,7 @@ jobs:
           workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
           service_account: ${{ inputs.gcp_service_account }}
 
-      # The GitHub provider reads the key itself, not a path, from
-      # GITHUB_APP_PEM_FILE.
+      # The GitHub provider reads the key itself, not a path.
       - name: GitHub App key
         env:
           KEY: ${{ secrets.github_app_private_key }}
@@ -258,23 +238,20 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      # Jumpstart's modules live in a private repo. Each client has its own
-      # read-only deploy key for it; module sources use git::ssh. Without a
-      # key, sources must be public.
+      # Only for module sources that use git::ssh.
       - name: Jumpstart modules key
         env:
           KEY: ${{ secrets.modules_ssh_key }}
         run: |
           set -euo pipefail
           [ -n "$KEY" ] || { echo "No modules key passed."; exit 0; }
-          # In RUNNER_TEMP, which is gone when the job ends (also on
-          # self-hosted runners, unlike ~/.ssh).
+          # RUNNER_TEMP is emptied when the job ends.
           dir="$RUNNER_TEMP/jumpstart-ssh"
           install -d -m 700 "$dir"
           (umask 077 && printf '%s\n' "$KEY" > "$dir/key")
           ssh-keygen -y -f "$dir/key" > /dev/null 2>&1 ||
             { echo "::error::modules_ssh_key isn't a valid unencrypted SSH private key."; exit 1; }
-          # GitHub's published host keys, so ssh never trusts on first use.
+          # GitHub's published host keys.
           curl -fsSL --retry 3 https://api.github.com/meta |
             jq -re '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts" ||
             { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
@@ -298,15 +275,15 @@ jobs:
           read -ra skip <<< "$SKIP"
           read -ra skip_envs <<< "$SKIP_ENVS"
           read -ra only_envs <<< "$ONLY_ENVS"
-          # A stack belongs to an environment when one of its path segments
-          # is the environment's name: envs/prod, services/api/prod.
+          # A stack belongs to an environment when one of its path segments is
+          # the environment's name: envs/prod, services/api/prod.
           in_envs() {
             local s="/$1/" e
             shift
             for e in "$@"; do [[ "$s" == *"/$e/"* ]] && return 0; done
             return 1
           }
-          # Dependency order. Unprotected environments first, prod last.
+          # Dependency order: unprotected environments first, prod last.
           rank() {
             case "$1" in
               foundation/bootstrap) echo 10 ;;
@@ -342,14 +319,13 @@ jobs:
           fi
 
       # Terraform runs in its own session (tf), so a cancel can't kill it in
-      # the middle of a change. The loop itself starts nothing more once it is
-      # signalled; the next step stops the Terraform still running.
+      # the middle of a change. The next step stops it cleanly.
       - name: Plan and apply each stack
         env:
           ALLOW_DESTROY: ${{ inputs.allow_destroy }}
           ACCESS_REMOVAL_TYPES: ${{ inputs.access_removal_types }}
         run: |
-          set +e -uo pipefail  # the runner starts bash with -e; this loop reads exit codes itself
+          set +e -uo pipefail  # this loop reads exit codes itself
           summary="$GITHUB_STEP_SUMMARY"
           run="$RUNNER_TEMP/terraform-run"
           mkdir -p "$run"
@@ -371,7 +347,7 @@ jobs:
             wait "$follow"
             return "$code"
           }
-          # Who holds the lock and where it is, when that is why Terraform failed.
+          # Who holds the state lock, when that is why Terraform failed.
           backend() { sed -n "s/^ *$1 *= *\"\([^\"]*\)\".*/\1/p" "$dir/backend.hcl"; }
           lock_holder() {
             local bucket region
@@ -385,7 +361,7 @@ jobs:
             echo '  ```'
           }
           echo "## Apply" >> "$summary"
-          # Read the list on fd 3 so nothing terraform runs can swallow it.
+          # On fd 3, so nothing Terraform runs can read the list.
           while IFS= read -r stack <&3; do
             [ -z "$stopping" ] || exit 130
             dir="$INFRA_DIR/$stack"
@@ -406,8 +382,8 @@ jobs:
               continue
             fi
             terraform -chdir="$dir" show -json tfplan > "$RUNNER_TEMP/plan.json"
-            # Removing access (a lapsed grant, someone leaving a team) is routine;
-            # destroying anything else needs a person.
+            # Removing access is routine; destroying anything else needs a
+            # person.
             ok_types=$(jq -cn --arg t "$ACCESS_REMOVAL_TYPES" '$t | split(" ") | map(select(length > 0))')
             deletes=$(jq -r --argjson ok "$ok_types" '.resource_changes[]? | select(.change.actions | index("delete")) | select(.type as $t | $ok | index($t) | not) | .address' "$RUNNER_TEMP/plan.json")
             removals=$(jq -r --argjson ok "$ok_types" '.resource_changes[]? | select(.change.actions | index("delete")) | select(.type as $t | $ok | index($t)) | .address' "$RUNNER_TEMP/plan.json")
@@ -438,17 +414,15 @@ jobs:
           done 3< "$RUNNER_TEMP/stacks.txt"
           rm -rf "$run"
 
-      # On a cancel or a timeout, GitHub ends the job 5 minutes after it was
-      # asked to, whatever is still running. So Terraform gets 4 minutes from
-      # its first interrupt, which ends the changes in hand and saves the
-      # state after each. The second makes it exit at once, saved or not.
+      # GitHub ends the job 5 minutes after a cancel. Terraform gets 4 minutes
+      # to finish and save its state; a second interrupt makes it exit at once.
       - name: Stop Terraform cleanly
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
           GRACE_SECONDS: "240"
         run: |
-          set +e -uo pipefail  # the runner starts bash with -e; this step must get to its end
+          set +e -uo pipefail  # this step must get to its end
           run="$RUNNER_TEMP/terraform-run"
           [ -f "$run/stack" ] || exit 0
           stack=$(cat "$run/stack")

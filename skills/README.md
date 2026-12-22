@@ -1,12 +1,10 @@
 # Skills
 
-Agent skills that client workflows load at run time from this repo, at the
-same `@latest` as the workflows, so a fix reaches every client on its next
-run.
+Instructions that AI agents follow inside these workflows.
 
-- `jumpstart-access-request/`: turns an access portal request issue into a
-  one-line grant PR. Loaded by the client's `access-request.yml`.
+- [`jumpstart-access-request`](jumpstart-access-request/SKILL.md): turns a
+  request from Jumpstart's access portal into a pull request that adds one
+  access grant. The agent only prepares the change; people approve it.
 
-The source of each skill is the Jumpstart agent-skills collection (its evals
-live there). Copy the folder here without `evals/` when releasing; don't edit
-it here.
+Skills are released together with the workflows. Their source is Jumpstart's
+own skill collection, so changes made here are overwritten.

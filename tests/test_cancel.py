@@ -187,7 +187,7 @@ class Cancel(unittest.TestCase):
         self.assertNotIn("terraform", job.end(), job.log())
 
     def test_plan_never_locks(self):
-        # Nothing taken, so nothing to leave behind, however the plan ends.
+        # Plans take no lock, so there is nothing to leave behind.
         job = self.job({"a": QUICK})
         folder = job.root / "infra" / "a"
         subprocess.run(["terraform", f"-chdir={folder}", "init", "-backend-config=backend.hcl"], env=job.env,

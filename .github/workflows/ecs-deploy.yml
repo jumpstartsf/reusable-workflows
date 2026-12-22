@@ -1,29 +1,21 @@
-# Reusable: deploy one already-built image to one environment on ECS.
+# Deploys an already-built image to one environment on ECS, and waits for the
+# rollout. Fails if ECS rolls it back.
 #
-# Called from a client repo's deploy-<service>.yml, once per environment.
-# Nothing is built here. The image comes from one of two places:
-#   - an environment that deploys from main: the image archive container-build
-#     made in the same run (artifact, digest, tag);
-#   - an environment that deploys from release tags: the image the source
-#     environment ran for the tagged commit, copied from that environment's
-#     registry (the source_tag_prefix release-resolve finds).
-# Either way it lands in this environment's ECR with its digest unchanged and
-# is deployed by digest, so prod runs byte-for-byte what dev ran.
+# The image is either
+# - the one container-build made in this run (artifact, digest, tag), or
+# - for a release, the one the source environment already runs
+#   (source_tag_prefix, from release-resolve).
+# Its digest never changes on the way, so prod runs exactly what dev ran.
 #
-# The account, region and source environment come from the GitHub
-# environment's variables (AWS_ACCOUNT_ID, AWS_REGION, SOURCE_ENVIRONMENT,
-# SOURCE_AWS_ACCOUNT_ID), which Jumpstart's github stack sets; inputs of the
-# same meaning override them. Every AWS name comes from Jumpstart's naming
-# rules:
-#   role     aws-<env>-<service>-deploy-role    (trusts this repo's <env> GitHub environment)
-#   image    aws-<env>-<service>-ecr            (immutable tags)
+# The account and region come from the GitHub environment's variables unless
+# passed as inputs. AWS names default to:
+#   role     aws-<env>-<service>-deploy-role
+#   image    aws-<env>-<service>-ecr
 #   service  aws-<env>-<service>-svc in cluster aws-<env>-app-ecs
 #   task     aws-<env>-<service>-task, container <service>
-# Waits for the rollout; if ECS rolls it back (circuit breaker or an alarm),
-# the job fails.
 #
-# Safe to cancel: each step can run again, and once ECS has the new revision
-# it finishes the rollout, or rolls it back, by itself. The summary says so.
+# Safe to cancel: ECS finishes or rolls back a started rollout by itself.
+# Inputs and outputs: docs/workflows.md
 name: ecs-deploy
 
 on:
@@ -82,7 +74,7 @@ on:
         type: string
         default: ""
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
       role_name:
@@ -134,7 +126,7 @@ jobs:
     concurrency:
       group: jumpstart-deploy-${{ github.repository }}-${{ inputs.environment }}-${{ inputs.service }}
       cancel-in-progress: false
-    # Covers the push plus the longest rollout wait (timeout_minutes, max 45).
+    # Covers the push and the longest rollout wait.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -165,7 +157,7 @@ jobs:
         env:
           DIGEST: ${{ inputs.digest }}
           ARTIFACT: ${{ inputs.artifact }}
-          # Inputs win; otherwise the GitHub environment's variables.
+          # Inputs win over the GitHub environment's variables.
           ACCOUNT: ${{ inputs.aws_account_id || vars.AWS_ACCOUNT_ID }}
           REGION: ${{ inputs.aws_region || vars.AWS_REGION || 'us-west-2' }}
           SOURCE_ENV: ${{ inputs.source_environment || vars.SOURCE_ENVIRONMENT }}
@@ -187,7 +179,7 @@ jobs:
           else
             [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be a sha256 digest from container-build."; exit 1; }
           fi
-          # Jumpstart's naming scheme unless the caller overrides a name.
+          # Default names, unless the caller overrides one.
           name_ok() {  # input, value, pattern
             [[ "$2" =~ $3 ]] || { echo "::error::$1 '$2' isn't a valid name."; exit 1; }
           }
@@ -224,7 +216,7 @@ jobs:
           dir="$RUNNER_TEMP/oidc"
           mkdir -p "$dir" && chmod 700 "$dir"
           cat > "$dir/renew.sh" <<'EOS'
-          # GitHub's OIDC tokens last minutes; AWS sessions renew from this file.
+          # Keeps the sign-in token fresh for as long as the job runs.
           set -uo pipefail
           renew() {
             curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
@@ -243,8 +235,7 @@ jobs:
             echo "AWS_DEFAULT_REGION=$REGION"
           } >> "$GITHUB_ENV"
 
-      # A release environment's image: the newest attempt of the source run,
-      # which is what the source environment deployed last for that commit.
+      # For a release: the image the source environment runs for that commit.
       - name: Find the released image
         id: source
         if: inputs.source_tag_prefix != ''
@@ -290,13 +281,13 @@ jobs:
             command -v skopeo > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
             aws ecr get-login-password | skopeo login --username AWS --password-stdin "$registry"
             if [ -n "$SOURCE_IMAGE" ]; then
-              # One ECR login token works for every registry this role may read.
+              # One login works for every registry this role may read.
               aws ecr get-login-password | skopeo login --username AWS --password-stdin "${SOURCE_IMAGE%%/*}"
               from="docker://$SOURCE_IMAGE"
             else
               from="oci-archive:$RUNNER_TEMP/image/image.tar"
             fi
-            # --preserve-digests fails rather than re-compress, so ECR gets the same bytes.
+            # Fails rather than change the image's digest.
             skopeo copy --preserve-digests --multi-arch all "$from" "docker://$registry/$repo:$TAG"
             have=$(aws ecr describe-images --repository-name "$repo" --image-ids "imageTag=$TAG" \
               --query 'imageDetails[0].imageDigest' --output text)
@@ -343,8 +334,8 @@ jobs:
           echo "started=true" >> "$GITHUB_OUTPUT"
           minutes=$(( TIMEOUT_MINUTES > 45 ? 45 : TIMEOUT_MINUTES ))
           deadline=$(( $(date +%s) + minutes * 60 ))
-          # Stable means one deployment left and every task running. The
-          # waiter gives up after 10 minutes, so loop it to the deadline.
+          # The waiter gives up after 10 minutes, so repeat it until the
+          # deadline.
           until aws ecs wait services-stable --cluster "$cluster" --services "$svc" 2>/dev/null; do
             if [ "$(date +%s)" -ge "$deadline" ]; then
               echo "::error::$svc did not settle within $minutes minutes."

@@ -1,0 +1,490 @@
+# Workflow reference
+
+Inputs, outputs, secrets and permissions of every workflow. For what each one
+is for, see the [README](../README.md#the-workflows).
+
+```yaml
+# .github/workflows/infra-plan.yml in your repo
+on:
+  pull_request:
+    paths: [infra/**, .github/workflows/infra-*.yml]
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+jobs:
+  plan:
+    uses: jumpstartsf/reusable-workflows/.github/workflows/terraform-plan.yml@v1
+    secrets:
+      cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN_READONLY }}
+```
+
+- Pass each secret by name. GitHub doesn't pass `secrets: inherit` between
+  organizations.
+- The caller must grant the permissions listed under each workflow.
+- `jumpstart.yaml` is the config file the
+  [Jumpstart modules](https://github.com/jumpstartsf/modules) read.
+
+- **Infrastructure:** [terraform-plan](#terraform-planyml) ·
+  [terraform-apply](#terraform-applyyml) ·
+  [terraform-module-test](#terraform-module-testyml)
+- **Services:** [service-check](#service-checkyml) ·
+  [container-build](#container-buildyml) · [ecs-deploy](#ecs-deployyml) ·
+  [image-rescan](#image-rescanyml)
+- **Releases:** [release-tag](#release-tagyml) ·
+  [release-resolve](#release-resolveyml) · [semver-release](#semver-releaseyml)
+- **Access and security:** [access-approval](#access-approvalyml) ·
+  [access-cleanup](#access-cleanupyml) · [access-review](#access-reviewyml) ·
+  [secret-scan](#secret-scanyml)
+- **Reporting and upkeep:** [jumpstart-report](#jumpstart-reportyml) ·
+  [jumpstart-evidence](#jumpstart-evidenceyml) ·
+  [jumpstart-evidence-export](#jumpstart-evidence-exportyml) ·
+  [sandbox-cleanup](#sandbox-cleanupyml) ·
+  [runner-fallback](#runner-fallbackyml)
+
+## Inputs most workflows take
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `runner` | `ubuntu-24.04` | Runner label for the jobs. A self-hosted runner needs the tools of GitHub's image. A label in `JUMPSTART_RUNNERS` overrides it |
+| `timeout_minutes` | per workflow | `terraform-plan` (60, per stack), `terraform-apply` (350), `terraform-module-test` (60). For `ecs-deploy`, how long to wait for the rollout |
+
+AWS GovCloud regions work. China regions don't.
+
+## Runner classes
+
+To run jobs on your own machines or on CodeBuild, set the repository variable
+`JUMPSTART_RUNNERS` to a JSON object from job class to runner label. The
+Jumpstart modules set it from `ci.runners` in `jumpstart.yaml`. A class you
+leave out runs on the workflow's `runner` input.
+
+```json
+{ "check": "my-linux-label", "docker": "my-docker-label" }
+```
+
+| Class | Jobs | Needs |
+| --- | --- | --- |
+| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `semver-release`, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
+| `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
+| `terraform` | `terraform-apply`, `sandbox-cleanup`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
+| `plan` | `terraform-plan`'s plans, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
+| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build` and `image-rescan`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
+| `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
+
+`check` and `plan` change nothing, so they suit a machine that isn't always
+on. Without a label of their own they use `light`'s and `terraform`'s.
+
+`{0}` and `{1}` in a label become the run ID and attempt, which CodeBuild
+runners need. `JUMPSTART_RUNNERS_FIRST_TRY` takes the same form and applies
+only to a run's first attempt, so a re-run never waits for a machine that is
+off. To pick a runner the same way in a workflow of your own:
+
+```yaml
+runs-on: ${{ fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').check || 'ubuntu-24.04' }}
+```
+
+## Infrastructure
+
+### terraform-plan.yml
+
+Plans every stack under `infra/` and comments the result on the pull request,
+one comment per stack. Also used nightly to find drift, and on a release pull
+request to show what production will get.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `aws_account_id` | `""` | Management account ID. Empty reads the repository's `AWS_MGMT_ACCOUNT_ID` variable |
+| `aws_region` | `""` | `client.regions.primary`. Empty reads the repository's `AWS_REGION`, else `us-west-2` |
+| `infra_dir` | `infra` | |
+| `stacks` | `""` | Space-separated stack folders. Empty plans every folder with a `backend.hcl` |
+| `skip_envs` | `""` | Leave out these environments' stacks. A stack belongs to an environment when one of its path segments is the environment's name (`envs/prod`, `services/api/prod`) |
+| `only_envs` | `""` | Plan only these environments' stacks; foundation stacks are left out. For a release |
+| `ref` | `""` | Commit, branch or tag to plan. Empty plans the commit the run is on. For drift in production, pass the latest release tag |
+| `terraform_version` | `1.17.2` | |
+| `fail_on_changes` | `false` | Nightly drift check |
+| `comment_on_pr` | `true` | One comment per stack, edited in place |
+| `scan_fail_on` | `CRITICAL` | `HIGH`, `MEDIUM`, or `""` to report only |
+| `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity` |
+| `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-plan-role` |
+
+Secrets, all optional and **read-only**: `cloudflare_api_token`,
+`github_app_id`, `github_app_installation_id`, `github_app_private_key`, and
+`modules_ssh_key` (a deploy key, only for module sources that use `git::ssh`).
+
+Permissions: `contents: read`, `id-token: write`, `pull-requests: write`.
+
+### terraform-apply.yml
+
+Applies the stacks in dependency order: from `main` after a merge, or from a
+release tag for production. Stops on any plan that destroys or replaces
+something until a person allows it.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `aws_account_id` | `""` | Management account ID. Empty reads the environment's `AWS_ACCOUNT_ID`, else the repository's `AWS_MGMT_ACCOUNT_ID` |
+| `aws_region` | `""` | Empty reads the environment's (or repository's) `AWS_REGION`, else `us-west-2` |
+| `environment` | `infra` | GitHub environment the job runs in: `infra` from `main`, `infra-<env>` for a release. `""` on GitHub Free |
+| `skip_envs` | `""` | From `main`: leave out the stacks of environments that deploy from release tags (`prod`) |
+| `only_envs` | `""` | For a release: apply only these environments' stacks. The run must be on a release tag. Foundation stacks are left out |
+| `infra_dir` | `infra` | |
+| `stacks` | `""` | Empty applies every stack |
+| `skip_stacks` | `foundation/bootstrap` | Stacks CI never applies. An admin applies bootstrap by hand |
+| `allow_destroy` | `false` | Set only from a manual run, after reading the plan |
+| `access_removal_types` | the access types | Resource types that may be deleted without `allow_destroy`, because deleting one only removes someone's access |
+| `terraform_version` | `1.17.2` | |
+| `gcp_workload_identity_provider`, `gcp_service_account` | `""` | |
+| `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-apply-role` |
+
+Secrets are the **write** credentials. Store them in the GitHub environment
+the job runs in (`infra`, and `infra-prod` for the ones production needs):
+`CLOUDFLARE_API_TOKEN`, `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
+`GITHUB_APP_PRIVATE_KEY` and `GOOGLE_IDP_CLIENT_SECRET`. The workflow reads
+them from there, so the caller passes nothing.
+
+One apply runs at a time per repo, and the next one waits.
+
+Permissions: `contents: read`, `id-token: write`.
+
+### terraform-module-test.yml
+
+Runs `fmt`, `validate`, `terraform test` and a Trivy scan across a repo of
+modules. Works in any repo, with no cloud credentials.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `terraform_version` | `1.17.2` | |
+| `exclude` | `starter` | Folders to skip in tests and scans |
+| `check_command` | `""` | Extra check, for example a docs generator then `git diff --exit-code` |
+| `scan_fail_on` | `CRITICAL` | |
+
+Permissions: `contents: read`.
+
+## Services
+
+### service-check.yml
+
+Runs a service's tests and the repo's Git hooks in the repo's own dev
+container, with its database beside it.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `compose_file` | `.devcontainer/compose.yaml` | Its service must be named `dev`. The other services in it start too |
+| `command` | `dev test && dev hooks` | Runs in the `dev` container after `.devcontainer/setup.sh`, from the repo root |
+
+Permissions: `contents: read`.
+
+### container-build.yml
+
+Builds an image once, then tests and scans it. The image stays as a workflow
+artifact, with a CycloneDX SBOM. Works in any repo, with no cloud credentials.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `service` | required | Name under `services` in `jumpstart.yaml` |
+| `context`, `dockerfile` | `.`, `Dockerfile` | |
+| `build_args` | `""` | `KEY=value` per line. Never secrets: build args end up in the image history |
+| `runner`, `platform` | `ubuntu-24.04-arm`, `linux/arm64` | Builds arm64 (AWS Graviton) images |
+| `test_command` | `""` | Runs against the built image; `$IMAGE` is its local name. Empty skips the test job |
+| `scan_fail_on` | `HIGH` | Fail at this severity or above, when a fix is available. The rest are warnings, and so are ones a pull request didn't add |
+| `fresh` | `false` | Build without the layer cache, so packages get their latest patches |
+| `retention_days` | `14` | How long the image archive stays, for re-running a deploy |
+
+Outputs: `artifact`, `digest` and `tag`, for `ecs-deploy`.
+
+Permissions: `contents: read`.
+
+### ecs-deploy.yml
+
+Deploys one image to one environment on Amazon ECS and waits for the rollout.
+Fails if ECS rolls it back.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `service` | required | |
+| `environment` | required | Environment name, in `jumpstart.yaml` and on GitHub |
+| `aws_account_id` | `""` | That env's workload account. Empty reads the GitHub environment's `AWS_ACCOUNT_ID` |
+| `aws_region` | `""` | Empty reads the environment's `AWS_REGION`, else `us-west-2` |
+| `artifact`, `digest`, `tag` | `""` | From `container-build`'s outputs. For environments that deploy from `main` |
+| `source_environment`, `source_account_id` | `""` | For a release environment: the environment its images come from (`releases.source_env`, dev by default) and that env's workload account. Empty reads the environment's `SOURCE_ENVIRONMENT` and `SOURCE_AWS_ACCOUNT_ID` |
+| `source_tag_prefix` | `""` | `release-resolve`'s `tag_prefix`. The highest attempt with this prefix is the image the source environment ran |
+| `release` | `""` | The release tag, shown in the job summary |
+| `timeout_minutes` | `30` | Rollout wait, blue-green bake included. Capped at 45 |
+| `url` | `""` | Shown on the GitHub deployment |
+
+Pass either `container-build`'s three outputs or `source_tag_prefix`, never
+both. `source_tag_prefix` makes it a release deploy.
+
+AWS names follow Jumpstart's naming by default. To deploy to infrastructure
+with other names, set any of these:
+
+| Input | Default |
+| --- | --- |
+| `role_name` | `aws-<env>-<service>-deploy-role` |
+| `ecr_repository` | `aws-<env>-<service>-ecr` |
+| `source_ecr_repository` | `aws-<source env>-<service>-ecr` |
+| `task_family` | `aws-<env>-<service>-task` |
+| `container_name` | `<service>` |
+| `cluster` | `aws-<env>-app-ecs` |
+| `ecs_service` | `aws-<env>-<service>-svc` |
+
+Outputs: `image` (by digest), `task_definition`.
+
+Permissions: `contents: read`, `id-token: write`.
+
+### image-rescan.yml
+
+Checks the images `main` last built for vulnerabilities published since. When
+a rebuild fixes one, it starts `deploy-<service>.yml`; otherwise the run fails
+and names the library to update.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `services` | `""` | Space-separated. Empty scans every `services/<name>/Dockerfile` that has a `deploy-<name>.yml` |
+| `fail_on` | `HIGH` | Keep it the same as `container-build`'s `scan_fail_on` |
+
+`deploy-<service>.yml` must take a `fresh` input on `workflow_dispatch` and
+pass it to `container-build`.
+
+Permissions: `contents: read`, `actions: write`.
+
+## Releases
+
+### release-tag.yml
+
+Cuts a release when a reviewed pull request to `release.yaml` merges. On the
+pull request it runs the same checks without tagging anything, so reviewers
+know the release can go.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `release_file` | `release.yaml` | `version: vX.Y.Z` and, optionally, `commit:` (a commit of `main`; default the merge commit) |
+| `app_client_id` | required | Client ID of the release GitHub App |
+| `environment` | `release` | GitHub environment that holds `RELEASE_APP_PRIVATE_KEY` and deploys from `main` only |
+| `tag` | `true` | Create the tag and GitHub release. `false` only checks, and outputs what to tag |
+| `wait_minutes` | `30` | How long to wait for deploy and infra apply runs still going on `main` |
+
+It refuses a version that isn't semver, already exists or isn't higher than
+every release so far; a commit that isn't on `main`; and a commit where a
+deploy or the infra apply didn't succeed.
+
+You need a GitHub App with Contents write on the repo, and its key as the
+secret `RELEASE_APP_PRIVATE_KEY` of the `release` environment. If your repo
+isn't in the same organization as this one, set `tag: false` and create the
+tag in a job of your own, as the
+[starter's `release.yml`](https://github.com/jumpstartsf/modules/blob/main/starter/.github/workflows/release.yml)
+does.
+
+Outputs: `release` (empty when the file asks for none), `commit`, and
+`plan_ref` (on a pull request: what to plan the release at).
+
+Permissions: `contents: read`, `actions: read`.
+
+### release-resolve.yml
+
+Finds the image a release tag should deploy: the one `main` built, tested and
+ran at that commit. A service the release didn't change gets the image it
+already runs.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `tag` | `""` | Empty uses the tag the workflow runs on |
+| `workflow` | `""` | The deploy workflow whose runs built the image. Empty uses the calling workflow |
+
+Outputs: `release`, `commit` (the tagged commit), `build_commit` (the commit
+that built the image), `run_id`, and `tag_prefix` (pass it to `ecs-deploy`).
+Refuses when the run on `main` failed, was cancelled or is still going.
+
+Permissions: `contents: read`, `actions: read`.
+
+### semver-release.yml
+
+Releases every merge to `main`: a `vX.Y.Z` tag, a GitHub release with
+generated notes, and the major tag (`v1`) moved to it. `feat:` in a commit
+message makes a minor release, `feat!:` or `BREAKING CHANGE:` a major one, and
+anything else a patch. `[skip release]` holds a commit for the next release.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `app_client_id` | required | Client ID of the release GitHub App |
+| `commit` | `""` | Commit of `main` to release. Empty: the commit the run is on |
+| `environment` | `release` | GitHub environment that holds `RELEASE_APP_PRIVATE_KEY` and deploys from `main` only |
+
+Outputs: `version` (empty when nothing was released) and `major`. The caller
+passes `secrets: inherit`, so it must be in the same organization as this
+repo.
+
+Permissions: `contents: read`.
+
+## Access and security
+
+### access-approval.yml
+
+Checks that every access grant in `jumpstart.yaml` was approved by the teams
+its policy names. How grants work:
+[Access requests](https://github.com/jumpstartsf/modules/blob/main/docs/access-requests.md).
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `mode` | `pr` | `pr` checks the PR's new and changed grants against its reviews. `main` checks every active grant on `main` before apply |
+| `infra_dir` | `infra` | |
+| `config_module` | `""` | Source of Jumpstart's `modules/config`. Empty reads it from the identity stack |
+| `terraform_version` | `1.17.2` | |
+
+Outputs in `main` mode: `access_only` (`true` when the push changed only
+access) and `access_stacks` (the stacks that hold access). Name the caller's
+job `access` and require the check `access / approval`.
+
+Permissions: `contents: read`, `pull-requests: read`.
+
+### access-cleanup.yml
+
+Opens a pull request that deletes expired grants.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `app_client_id` | required | Client ID of the GitHub App that opens the PR |
+
+Secret: `app_private_key`, the app's key. The app needs Contents and Pull
+requests write on this repo only.
+
+Permissions: `contents: read`.
+
+### access-review.yml
+
+Opens the quarterly access review as a pull request: each person's access in
+AWS, GitHub, Cloudflare and Google, and what changed since the last review.
+Approving and merging it is the sign-off for SOC 2 CC6.2 and CC6.3. Reviews are
+kept in `<infra_dir>/access-reviews/`.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `terraform_version` | `"1.17.2"` | For reading the config |
+| `app_client_id` | required | Client ID of the GitHub App that opens the PR, with Contents and Pull requests write |
+
+Secret: `app_private_key`, required.
+
+The teams in `compliance.access_reviewers` are asked to review. If the
+quarter's review already exists, it does nothing.
+
+Permissions: `contents: read`.
+
+### secret-scan.yml
+
+Scans every commit of a pull request or push for secrets, or the whole history
+when run by hand. Works in any repo.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `config_path` | `.gitleaks.toml` | gitleaks rules, read from the base branch. Without the file, gitleaks' built-in rules apply |
+
+A secret that was added and then deleted still fails: it is on GitHub, so
+rotate it. Lines marked `gitleaks:allow` pass and are listed for the reviewers.
+Findings show the rule, file, line and commit, never the value.
+
+Make `secrets / scan` a required check, and don't give the caller a path
+filter, so it reports on every pull request.
+
+Permissions: `contents: read`.
+
+## Reporting and upkeep
+
+### jumpstart-report.yml
+
+Writes a nightly status report: Google users and 2-Step Verification,
+Cloudflare zones, tunnels, sites and apps, and the SOC 2 grades of
+`jumpstart.yaml`. Kept as the artifact `jumpstart-report` for 14 days, which
+Jumpstart's app and console show.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `gcp_workload_identity_provider` | `""` | The identity stack's provider. Empty leaves Google out |
+| `environment` | `""` | GitHub environment the job runs in, when Google sign-in trusts only one (`infra`) |
+| `gcp_service_account` | `""` | The identity stack's service account, which reads the users |
+| `terraform_version` | `"1.17.2"` | For the SOC 2 grades |
+
+Secret: `cloudflare_api_token`, read-only. Empty leaves Cloudflare out.
+
+It only reads, and writes nothing with `jumpstart.mode: self-managed`. A part
+that fails is listed under `errors`, and the job still succeeds.
+
+Permissions: `contents: read`, `id-token: write`.
+
+### jumpstart-evidence.yml
+
+Saves a nightly SOC 2 snapshot to your evidence locker, where nobody can
+change or delete it: who has access and who approved it, what was merged and
+how it was reviewed, the SOC 2 grades, and the night's report. How the locker
+works: [SOC 2](https://github.com/jumpstartsf/modules/blob/main/docs/soc2.md#the-evidence-locker).
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `terraform_version` | `"1.17.2"` | For reading the config |
+| `report_artifact` | `jumpstart-report` | The report to include, when its job ran first (`needs: report`) |
+| `app_client_id` | `""` | A GitHub App installed on the org with Pull requests and Checks read. Covers every repo in `github.repos`; empty covers only this one |
+
+Secret: `app_private_key`, that app's key.
+
+Does nothing while the locker is off. If a snapshot can't be written, the job
+fails, so you know about the gap. Each snapshot is also kept as the artifact
+`jumpstart-evidence` for 14 days.
+
+Permissions: `contents: read`, `id-token: write`, `pull-requests: read`,
+`checks: read`.
+
+### jumpstart-evidence-export.yml
+
+Exports the evidence between two dates for an auditor. Run it from `main`.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `from` | required | First day, `YYYY-MM-DD` (UTC) |
+| `to` | required | Last day, `YYYY-MM-DD` (UTC), on or after `from` and at most 400 days later |
+| `infra_dir` | `infra` | |
+| `terraform_version` | `"1.17.2"` | For reading the config |
+
+You get one artifact, `evidence-<from>-<to>`, kept for 7 days:
+
+- `index.csv`: one row per piece of evidence, by Trust Services Criteria ID.
+- `pull_requests.csv`: each merged pull request, with who merged and approved
+  it and its checks.
+- `snapshots/`: the snapshots as written.
+- `README.txt`: what each file is.
+
+Permissions: `contents: read`, `id-token: write`.
+
+### sandbox-cleanup.yml
+
+Deletes old resources in people's
+[sandbox accounts](https://github.com/jumpstartsf/modules/blob/main/docs/sandbox.md).
+A GitHub issue warns the owner first, and a tag keeps anything they still need.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `environment` | `""` | GitHub environment the job runs in: `infra`. Empty on GitHub Free |
+| `mgmt_account_id` | `""` | Empty uses the `AWS_MGMT_ACCOUNT_ID` variable |
+| `terraform_version` | `"1.17.2"` | For reading the config |
+| `runner` | `ubuntu-24.04` | |
+
+Nothing is deleted without a warning, or on a night when part of an account
+can't be read. The artifact `jumpstart-sandbox` (14 days) lists what is in each
+account, what goes next and what went; it isn't written with
+`jumpstart.mode: self-managed`.
+
+Permissions: `contents: read`, `id-token: write`, `issues: write`.
+
+### runner-fallback.yml
+
+Moves a run to GitHub's runners when none of your own machines has taken its
+jobs. Jumpstart's monitoring starts it after 5 minutes. Jobs that finished keep
+their result, and running jobs are never interrupted.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `run_id` | required | The run to move, in your repo |
+
+Permissions: `actions: write`.

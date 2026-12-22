@@ -1,6 +1,5 @@
-# This repo's own CI: lint every workflow (actionlint runs shellcheck on each
-# run: script), cancel the plan, apply and release scripts halfway, and check
-# the scan rules, before anything is tagged.
+# This repo's checks: actionlint and shellcheck on every workflow, the tests in
+# tests/, and a secret scan.
 name: lint
 
 on:
@@ -27,8 +26,7 @@ jobs:
           python3 -m pip install --quiet "actionlint-py==${ACTIONLINT_VERSION}.*" "shellcheck-py==${SHELLCHECK_VERSION}"
           actionlint -color
 
-  # What a cancel leaves behind, and what fails a scan (tests/). No cloud
-  # account and no secrets.
+  # Cancelling, scan rules, releases and cleanup. No cloud account needed.
   cancel:
     name: Safe to cancel
     runs-on: ubuntu-24.04
@@ -45,6 +43,6 @@ jobs:
           python3 -m pip install --quiet "pyyaml==6.0.5"
           python3 -m unittest discover -s tests -v
 
-  # This repo's commits, scanned for secrets with its own reusable workflow.
+  # This repo's own commits, scanned for secrets.
   secrets:
     uses: ./.github/workflows/secret-scan.yml

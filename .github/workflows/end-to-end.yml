@@ -1,5 +1,4 @@
-# Runs container-build and service-check for real on the small app in
-# tests/app, so a change to them is tried before the merge releases it.
+# Tests container-build and service-check on the sample app in tests/app.
 name: end-to-end
 
 on:
@@ -24,7 +23,7 @@ jobs:
       test_command: test "$(docker run --rm "$IMAGE")" = "built once"
       retention_days: 1
 
-  # ecs-deploy copies the archive to ECR by digest, with skopeo.
+  # The image must be readable by skopeo, which ecs-deploy uses.
   deployable:
     name: The archive holds the digest
     needs: build

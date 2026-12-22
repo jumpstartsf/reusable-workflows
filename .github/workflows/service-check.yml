@@ -1,11 +1,7 @@
-# Reusable: run a service's tests and the repo's Git hooks in the repo's own
-# dev container, with the services beside it (Postgres, and Redis when it is
-# on). CI and the engineer run the same commands in the same image, so what
-# passes on a laptop passes here, in any language.
-#
-# container-build's test_command runs inside the finished production image.
-# For Go and Rust that image holds only the compiled program, so their tests
-# can only run here.
+# Runs a service's tests and the repo's Git hooks in the repo's own dev
+# container, with its database beside it. CI and engineers run the same
+# commands in the same image, in any language.
+# Inputs: docs/workflows.md
 name: service-check
 
 on:
@@ -28,8 +24,7 @@ permissions:
   contents: read
 
 env:
-  # AWS's public copy of Docker's official images: Docker Hub limits pulls from
-  # an address that isn't signed in.
+  # A public copy without Docker Hub's pull limits.
   BUSYBOX_IMAGE: public.ecr.aws/docker/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
 
 jobs:
@@ -49,7 +44,7 @@ jobs:
       - name: Start the dev container
         run: |
           set -euo pipefail
-          # The container's user is uid 1000; the runner's may not be.
+          # The dev container's user is uid 1000.
           docker run --rm -v "$PWD:/repo" "$BUSYBOX_IMAGE" chown -R 1000:1000 /repo
           docker compose up --detach --build --wait
 

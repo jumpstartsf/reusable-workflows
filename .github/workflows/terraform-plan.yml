@@ -1,23 +1,14 @@
-# Reusable: plan every Terraform stack under infra/ on a pull request.
+# Plans every Terraform stack under infra/ on a pull request, and comments each
+# plan on it.
 #
-# Called from a client repo's .github/workflows/infra-plan.yml. Two kinds of
-# job, side by side:
-#   scan   Trivy checks the client's Terraform and looks for committed
-#          secrets. It holds no credentials at all.
-#   plan   one job per stack. Signs in with GitHub OIDC: the management
-#          account as aws-mgmt-terraform-plan-role (state and the org), and
-#          each member account a stack touches as that account's own
-#          aws-<scope>-terraform-plan-role. All read-only.
-# The plan goes to the job summary and to one PR comment per stack, updated
-# in place on every push. Also used nightly with fail_on_changes for drift,
-# and on a release PR to show what the release will apply to the
-# environments that deploy from release tags (only_envs, ref).
+#   scan  checks the Terraform for misconfigurations and committed secrets,
+#         with no credentials
+#   plan  one job per stack, signed in with read-only roles through GitHub
+#         OIDC
 #
-# Safe to cancel, so a caller can set cancel-in-progress. Plans take no state
-# lock: nothing here changes state, so there is nothing to protect, and a plan
-# that dies can't leave a lock behind or hold up an apply. The price is that a
-# plan made while that stack is being applied can show changes the apply is
-# about to make; the apply plans again for itself.
+# Also finds drift (fail_on_changes), and shows what a release will change
+# (only_envs, ref). Safe to cancel: plans take no state lock.
+# Inputs and secrets: docs/workflows.md
 name: terraform-plan
 
 on:
@@ -80,15 +71,15 @@ on:
         type: string
         default: ""
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
       timeout_minutes:
         description: Minutes before each stack's plan job is stopped.
         type: number
         default: 60
-    # Read-only credentials for the github and cloudflare stacks. Pull
-    # request plans must never hold write access.
+    # Read-only credentials for the github and cloudflare stacks. Never pass
+    # write access to a plan.
     secrets:
       cloudflare_api_token:
         required: false
@@ -99,15 +90,14 @@ on:
       github_app_private_key:
         required: false
       modules_ssh_key:
-        description: Read-only deploy key for Jumpstart's private modules repo (JUMPSTART_MODULES_SSH_KEY).
+        description: Read-only deploy key for module sources that use git::ssh (JUMPSTART_MODULES_SSH_KEY).
         required: false
 
 permissions:
   contents: read
 
 env:
-  # Pinned by digest: Trivy's own release tags were hijacked in March 2026.
-  # Bump deliberately, a few weeks after a release.
+  # Pinned by digest.
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 
 jobs:
@@ -115,7 +105,7 @@ jobs:
     name: Find stacks
     runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').check || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
-    # Pull requests from forks get no OIDC token and must never reach these roles.
+    # Pull requests from forks are skipped.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     outputs:
       list: ${{ steps.find.outputs.list }}
@@ -138,8 +128,8 @@ jobs:
           else
             list=$(cd "$INFRA_DIR" && find . -name backend.hcl -not -path '*/.terraform/*' -printf '%h\n' | sed 's|^\./||' | sort)
           fi
-          # A stack belongs to an environment when one of its path segments
-          # is the environment's name: envs/prod, services/api/prod.
+          # A stack belongs to an environment when one of its path segments is
+          # the environment's name: envs/prod, services/api/prod.
           read -ra skip_envs <<< "$SKIP_ENVS"
           read -ra only_envs <<< "$ONLY_ENVS"
           in_envs() {
@@ -164,7 +154,7 @@ jobs:
     runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # No cloud credentials and no secrets: a compromised scanner gets nothing.
+    # No cloud credentials and no secrets.
     permissions:
       contents: read
     steps:
@@ -193,8 +183,7 @@ jobs:
           out="$RUNNER_TEMP/trivy-out"
           mkdir -p "$out" "$CACHE"
           read -ra dirs <<< "$SCAN_DIRS"
-          # Jumpstart's own modules are scanned in Jumpstart's CI; here, only
-          # this repo's code counts.
+          # Only this repo's code; Jumpstart scans its own modules.
           scanners=misconfig,secret
           args=(fs --scanners "$scanners" --format json --quiet --tf-exclude-downloaded-modules)
           [ -f .trivyignore.yaml ] && args+=(--ignorefile .trivyignore.yaml)
@@ -276,9 +265,8 @@ jobs:
           key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
           restore-keys: terraform-${{ runner.os }}-${{ runner.arch }}-
 
-      # One token file, renewed in the background for the whole job. The
-      # management account uses it through AWS_ROLE_ARN; each member-account
-      # provider uses it with its own role (TF_VAR_ci_role, TF_VAR_oidc_token_file).
+      # A token file, renewed in the background, that every AWS provider signs
+      # in with.
       - name: AWS sign-in (GitHub OIDC)
         env:
           ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
@@ -302,7 +290,7 @@ jobs:
           dir="$RUNNER_TEMP/oidc"
           mkdir -p "$dir" && chmod 700 "$dir"
           cat > "$dir/renew.sh" <<'EOS'
-          # GitHub's OIDC tokens last minutes; AWS sessions renew from this file.
+          # Keeps the sign-in token fresh for as long as the job runs.
           set -uo pipefail
           renew() {
             curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
@@ -332,8 +320,7 @@ jobs:
           workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
           service_account: ${{ inputs.gcp_service_account }}
 
-      # The GitHub provider reads the key itself, not a path, from
-      # GITHUB_APP_PEM_FILE.
+      # The GitHub provider reads the key itself, not a path.
       - name: GitHub App key (github stack only)
         if: contains(matrix.stack, 'github')
         env:
@@ -348,23 +335,20 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      # Jumpstart's modules live in a private repo. Each client has its own
-      # read-only deploy key for it; module sources use git::ssh. Without a
-      # key, sources must be public.
+      # Only for module sources that use git::ssh.
       - name: Jumpstart modules key
         env:
           KEY: ${{ secrets.modules_ssh_key }}
         run: |
           set -euo pipefail
           [ -n "$KEY" ] || { echo "No modules key passed."; exit 0; }
-          # In RUNNER_TEMP, which is gone when the job ends (also on
-          # self-hosted runners, unlike ~/.ssh).
+          # RUNNER_TEMP is emptied when the job ends.
           dir="$RUNNER_TEMP/jumpstart-ssh"
           install -d -m 700 "$dir"
           (umask 077 && printf '%s\n' "$KEY" > "$dir/key")
           ssh-keygen -y -f "$dir/key" > /dev/null 2>&1 ||
             { echo "::error::modules_ssh_key isn't a valid unencrypted SSH private key."; exit 1; }
-          # GitHub's published host keys, so ssh never trusts on first use.
+          # GitHub's published host keys.
           curl -fsSL --retry 3 https://api.github.com/meta |
             jq -re '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts" ||
             { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
@@ -382,7 +366,7 @@ jobs:
       - name: Plan
         id: plan
         run: |
-          set +e -uo pipefail  # the runner starts bash with -e; plan exits 2 when it has changes
+          set +e -uo pipefail  # plan exits 2 when it has changes
           terraform -chdir="$STACK_DIR" plan -no-color -lock=false -detailed-exitcode -out=tfplan > "$RUNNER_TEMP/plan.log" 2>&1
           code=$?
           cat "$RUNNER_TEMP/plan.log"
@@ -391,7 +375,7 @@ jobs:
             exit 1
           fi
           terraform -chdir="$STACK_DIR" show -no-color tfplan > "$RUNNER_TEMP/plan.txt"
-          # The JSON plan holds sensitive values in clear: read it here, never upload it.
+          # The JSON plan holds sensitive values in clear. Never upload it.
           terraform -chdir="$STACK_DIR" show -json tfplan > "$RUNNER_TEMP/plan.json"
           jq -r '[.resource_changes[]? | .change.actions | join(",")] |
             "add=\(map(select(. == "create")) | length) change=\(map(select(. == "update")) | length) replace=\(map(select(. == "delete,create" or . == "create,delete")) | length) destroy=\(map(select(. == "delete")) | length)"' \
@@ -447,8 +431,7 @@ jobs:
         run: |
           set -euo pipefail
           marker="<!-- jumpstart-plan:$STACK -->"
-          # Only this workflow's own comments: anyone can post a comment that
-          # starts with the marker, and the stack name stays out of the jq program.
+          # Only this workflow's own comments.
           ids=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
             jq -r --arg m "$marker" '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m))) | .id')
           id=${ids%%$'\n'*}

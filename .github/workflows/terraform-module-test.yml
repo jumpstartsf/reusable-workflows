@@ -1,8 +1,7 @@
-# Reusable: check a repo of Terraform modules, such as Jumpstart itself.
-# Format, then init and validate every module folder, then `terraform test`
-# in every folder that has tests. Trivy scans the modules and looks for
-# committed secrets in a separate job. No cloud credentials anywhere: tests
-# use mocked providers. Called from Jumpstart's .github/workflows/ci.yml.
+# Checks a repo of Terraform modules: format, validate, `terraform test`, a
+# Trivy scan and a secret scan. Tests use mocked providers, so no cloud
+# credentials are needed.
+# Inputs: docs/workflows.md
 name: terraform-module-test
 
 on:
@@ -24,7 +23,7 @@ on:
         type: string
         default: CRITICAL
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
       timeout_minutes:
@@ -36,7 +35,7 @@ permissions:
   contents: read
 
 env:
-  # Pinned by digest: Trivy's own release tags were hijacked in March 2026.
+  # Pinned by digest.
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 
 jobs:
@@ -58,10 +57,8 @@ jobs:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
 
-      # Module folders commit no lock file, and without one Terraform ignores the
-      # cache and downloads every provider again in every folder. The second
-      # setting allows it: the lock files it could leave incomplete are never
-      # kept, and this job holds no credentials. Don't copy it to plan or apply.
+      # Lets modules without a lock file share the provider cache. Don't copy
+      # the second setting to plan or apply.
       - name: Provider cache
         run: |
           mkdir -p "$HOME/.terraform.d/plugin-cache"
@@ -92,14 +89,12 @@ jobs:
 
       - name: Validate and test
         run: |
-          set +e -uo pipefail  # the runner starts bash with -e; this loop reads exit codes itself
+          set +e -uo pipefail  # this loop reads exit codes itself
           failed=0
           while IFS= read -r d <&3; do
             echo "::group::$d"
-            # A module that takes aliased providers (configuration_aliases =
-            # [aws.mgmt]) fails a standalone validate with "Provider
-            # configuration not present". Declare each alias in a temporary
-            # file for validate only; tests bring their own providers.
+            # A module that takes aliased providers can't be validated alone,
+            # so declare each alias in a temporary file.
             shim="$d/zz_ci_validate_providers.tf"
             : > "$shim"
             while IFS=. read -r name alias; do

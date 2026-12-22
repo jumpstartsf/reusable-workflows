@@ -1,12 +1,8 @@
-# Reusable: once a week, a PR that deletes grant lines whose expiry day has
-# passed. Expired grants already give nothing (the first apply after the day
-# removes the access); this keeps infra/jumpstart.yaml short. A PR that only
-# removes grants needs no access approval, just the usual review.
+# Opens a pull request that deletes expired grants from jumpstart.yaml, to keep
+# the file short. Expired grants already give no access.
 #
-# The PR is opened with a GitHub App's token, because GitHub doesn't run
-# workflows on PRs opened with GITHUB_TOKEN, and the plan and approval checks
-# must run on it. The same app that opens access request PRs will do: it needs
-# Contents and Pull requests write on the infra repo only.
+# Needs a GitHub App with Contents and Pull requests write on the infra repo.
+# Inputs: docs/workflows.md
 name: access-cleanup
 
 on:
@@ -20,7 +16,7 @@ on:
         type: string
         required: true
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (README, "Runner classes").
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
     secrets:

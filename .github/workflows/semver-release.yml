@@ -1,32 +1,16 @@
-# Reusable: release every merge to main, with no one tagging by hand.
+# Releases every merge to main, with no one tagging by hand: an immutable
+# vX.Y.Z tag, a GitHub release with generated notes, and the major tag (v1, v2,
+# ...) moved to it.
 #
-# Called from a repo's release.yml on push to main (Jumpstart's modules and
-# reusable-workflows use it). It finds the newest vX.Y.Z tag, picks the next
-# version from the commits since then, and with the release GitHub App:
-#
-#   - creates the immutable tag vX.Y.Z on the pushed commit,
-#   - moves the major tag vX (v1, v2, ...) to it,
-#   - publishes a GitHub release with generated notes.
-#
-# Callers float on the major tag (`@v1`, `?ref=v1`), so every patch and minor
-# release reaches them on their next run with nothing to bump. A breaking
-# change starts a new major tag; v1 stays where it was.
-#
-# The bump comes from the commit messages since the last release (a squash
-# merge's message is the PR title):
-#   major  a type with "!" (feat!: ..., fix(x)!: ...) or a "BREAKING CHANGE" line
-#   minor  any feat: or feat(scope): commit
+# The version comes from the commit messages since the last release:
+#   major  a type with "!" (feat!: ...) or a "BREAKING CHANGE" line
+#   minor  feat: ...
 #   patch  anything else
-# A commit whose message has [skip release] is released with the next one.
+# [skip release] in a message holds that commit for the next release.
 #
-# Safe to cancel: every waiting run gets its turn. The GitHub release comes
-# last, so a tag without one means its run was cut off, and re-running that
-# run does what is missing.
-#
-# Only the release app may create v* tags or move a major tag (the tag
-# rulesets let it bypass), so nothing else can change what clients run. Its
-# key is a secret of the `release` GitHub environment, which deploys from
-# main only, so no branch or pull request can read it.
+# Tags are created by a release GitHub App, whose key is a secret of the
+# `release` environment (main only). Safe to cancel: re-run it to finish.
+# Inputs and outputs: docs/workflows.md
 name: semver-release
 
 on:
@@ -45,12 +29,11 @@ on:
         type: string
         default: release
       runner:
-        description: Runner label for this workflow's job. The JUMPSTART_RUNNERS repository variable, when set, overrides it (README, "Runner classes").
+        description: Runner label for this workflow's job. The JUMPSTART_RUNNERS repository variable, when set, overrides it (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
-    # No secrets: RELEASE_APP_PRIVATE_KEY is read from the environment above.
-    # Declaring it here would shadow the environment's secret with the
-    # caller's (empty) value.
+    # RELEASE_APP_PRIVATE_KEY is read from the environment above. Declaring it
+    # here would hide it.
     outputs:
       version:
         description: The release created, or empty when there was nothing to release.
@@ -71,7 +54,7 @@ jobs:
     concurrency:
       group: jumpstart-semver-release-${{ github.repository }}
       cancel-in-progress: false
-      queue: max   # an older commit's run must not replace a newer one's
+      queue: max   # every waiting run gets its turn
     permissions:
       contents: read
     outputs:
@@ -109,8 +92,7 @@ jobs:
 
           last=$(git tag --list 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n1 || true)
           if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$COMMIT" ]; then
-            # The release is published last, so with it there, all is done. Don't
-            # look at the major tag: an admin may have moved it back since.
+            # The GitHub release comes last, so with it there, all is done.
             if gh api "repos/$REPO/releases/tags/$last" > /dev/null 2>&1; then
               echo "::notice::$COMMIT is already $last."; exit 0
             fi
@@ -180,7 +162,7 @@ jobs:
           BUMP: ${{ steps.next.outputs.bump }}
         run: |
           set -euo pipefail
-          # A cancel leaves 10 seconds, enough for these few calls to end.
+          # Let these calls finish when the run is cancelled.
           trap '' INT TERM
           if ! git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then
             gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$COMMIT" > /dev/null

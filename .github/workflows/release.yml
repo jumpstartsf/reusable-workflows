@@ -1,7 +1,6 @@
-# Release every commit on main that passed lint: tag vX.Y.Z, publish the
-# GitHub release and move v1 (semver-release.yml). Callers use @v1, so they
-# get it on their next run. Say [skip release] in a commit to hold it back
-# until the next one.
+# Releases this repo: every commit on main that passes lint gets a vX.Y.Z tag
+# and a GitHub release, and moves v1. Put [skip release] in a commit message to
+# hold it for the next release.
 name: release
 
 on:
@@ -16,15 +15,14 @@ permissions:
 concurrency:
   group: release
   cancel-in-progress: false
-  queue: max   # a run that releases nothing must not replace one that does
+  queue: max   # every waiting run gets its turn
 
 jobs:
   release:
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
     uses: ./.github/workflows/semver-release.yml
-    # The key is a secret of the release environment, which the called job
-    # runs in; a reusable workflow sees environment secrets only with inherit.
+    # Needed to read the release environment's key.
     secrets: inherit
     with:
-      app_client_id: Iv23liaqgh9mNNEOQrsC # jumpstart-release (app 6256977); its key is in the release environment
+      app_client_id: Iv23liaqgh9mNNEOQrsC # jumpstart-release
       commit: ${{ github.event.workflow_run.head_sha }}
