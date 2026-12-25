@@ -1,0 +1,1108 @@
+# Tells people when live infrastructure and the code no longer match.
+#
+#   changed    what was changed outside Terraform, from the plans that
+#              terraform-plan kept in this run (keep_changes)
+#   unmanaged  what exists in AWS, GitHub, Cloudflare and Google but is in no
+#              Terraform state
+#
+# One GitHub issue lists both, assigned to drift.notify in jumpstart.yaml, with
+# who did it where CloudTrail knows. A new finding adds a comment; the issue
+# closes by itself once nothing is left. Leave something out with drift.ignore.
+#
+# Read-only: it signs in with the same roles as a plan. Fails when something
+# was changed outside Terraform, or when it couldn't check. Unmanaged
+# resources only open the issue.
+#
+# Writes the artifact "jumpstart-drift" for Jumpstart's app, except with
+# jumpstart.mode: self-managed.
+# Inputs: docs/workflows.md
+name: drift-report
+
+on:
+  workflow_call:
+    inputs:
+      infra_dir:
+        type: string
+        default: infra
+      aws_account_id:
+        description: The management account's ID. Empty uses the AWS_MGMT_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      gcp_workload_identity_provider:
+        description: Workload identity provider of the identity stack. Empty leaves Google out.
+        type: string
+        default: ""
+      gcp_service_account:
+        description: The identity stack's service account, which acts as terraform_admin.
+        type: string
+        default: ""
+      terraform_version:
+        description: Terraform version for reading the config. Jumpstart bumps this in its releases, with terraform-plan's.
+        type: string
+        default: "1.17.2"
+      runner:
+        description: Runner label for this workflow's jobs. It needs python3, openssl, curl and the AWS CLI, as on GitHub's ubuntu-24.04 image.
+        type: string
+        default: ubuntu-24.04
+    # The plan's read-only credentials. Without one, that system is left out.
+    secrets:
+      cloudflare_api_token:
+        required: false
+      github_app_id:
+        required: false
+      github_app_installation_id:
+        required: false
+      github_app_private_key:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    name: drift report
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write   # signs in to the plan roles and Google
+      issues: write     # the issue
+    env:
+      CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+      INFRA_DIR: ${{ inputs.infra_dir }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Working folder
+        run: |
+          echo "WORK=$RUNNER_TEMP/drift" >> "$GITHUB_ENV"
+          install -d -m 700 "$RUNNER_TEMP/drift" "$RUNNER_TEMP/drift/changes"
+
+      - name: What the plans kept
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: jumpstart-changes-*
+          path: ${{ runner.temp }}/drift/changes
+          merge-multiple: true
+
+      # The config module most of the stacks use.
+      - name: Find the config module
+        id: module
+        run: |
+          python3 - <<'PY'
+          import collections, os, pathlib, re, sys
+
+          found = collections.Counter()
+          for path in sorted(pathlib.Path(os.environ["INFRA_DIR"]).rglob("*.tf")):
+              if ".terraform" in path.parts:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="replace")
+              for m in re.finditer(r'source\s*=\s*"([^"]*//modules/config(?:\?ref=[^"]*)?)"', text):
+                  found[m.group(1)] += 1
+          source = found.most_common(1)[0][0] if found else ""
+          if not re.fullmatch(r"git::https://github\.com/[A-Za-z0-9-]+/modules\.git//modules/config(\?ref=[A-Za-z0-9._/-]+)?", source):
+              sys.exit("::error::No stack names a GitHub source for Jumpstart's config module.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"source={source}\n")
+          PY
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # A root with only the config module: no providers, backend or state.
+      - name: Read the config
+        id: config
+        env:
+          SOURCE: ${{ steps.module.outputs.source }}
+        run: |
+          root="$WORK/config"
+          log="$WORK/config.log"
+          mkdir -p "$root"
+          cat > "$root/main.tf" <<EOF
+          module "config" {
+            source      = "$SOURCE"
+            config_file = "$GITHUB_WORKSPACE/$CONFIG"
+          }
+          output "drift" { value = try(module.config.ci.drift, null) }
+          output "accounts" { value = { for k, a in module.config.aws.accounts : a.name => try(module.config.ci.accounts[k].plan_role, null) } }
+          output "sandboxes" { value = [for a in values(try(module.config.aws.sandbox.accounts, {})) : a.name] }
+          output "primary_region" { value = module.config.aws.primary_region }
+          output "state_region" { value = module.config.aws.state_region }
+          output "allowed_regions" { value = module.config.aws.allowed_regions }
+          output "state_bucket_format" { value = module.config.aws.state_bucket_format }
+          output "mgmt_role" { value = module.config.ci.plan_role }
+          output "github_org" { value = try(module.config.github.org, null) }
+          output "cloudflare_account" { value = try(module.config.cloudflare.account_id, null) }
+          output "cloudflare_super_admins" { value = try(module.config.cloudflare.super_admins, []) }
+          output "google_admin" { value = try(module.config.ci.drift.google_admin, null) }
+          output "mode" { value = try(module.config.jumpstart.mode, "self-managed") }
+          EOF
+          if ! { terraform -chdir="$root" init -input=false -backend=false -no-color &&
+            terraform -chdir="$root" plan -input=false -lock=false -no-color -out=config.tfplan; } > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          terraform -chdir="$root" show -json config.tfplan > "$WORK/plan.json"
+          python3 - <<'PY'
+          import json, os
+          outputs = json.load(open(os.path.join(os.environ["WORK"], "plan.json")))["planned_values"]["outputs"]
+          values = {k: v.get("value") for k, v in outputs.items()}
+          json.dump(values, open(os.path.join(os.environ["WORK"], "config.json"), "w"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"mode={values.get('mode')}\n")
+          PY
+
+      # When each finding was first seen, from the last run.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/drift/seen.json
+          key: jumpstart-drift-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jumpstart-drift-
+
+      - name: Google sign-in
+        id: google
+        if: inputs.gcp_workload_identity_provider != ''
+        continue-on-error: true
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
+          service_account: ${{ inputs.gcp_service_account }}
+          token_format: access_token
+          access_token_lifetime: 1800s
+          create_credentials_file: false
+
+      - name: Compare and report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MGMT_ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token }}
+          APP_ID: ${{ secrets.github_app_id }}
+          APP_INSTALLATION_ID: ${{ secrets.github_app_installation_id }}
+          APP_PRIVATE_KEY: ${{ secrets.github_app_private_key }}
+          GOOGLE_WANTED: ${{ inputs.gcp_workload_identity_provider != '' }}
+          GOOGLE_SA_TOKEN: ${{ steps.google.outputs.access_token }}
+          GOOGLE_SA: ${{ inputs.gcp_service_account }}
+        run: |
+          python3 - <<'PY'
+          import base64, collections, concurrent.futures, datetime as dt, hashlib, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+          work = pathlib.Path(os.environ["WORK"])
+          config = json.loads((work / "config.json").read_text())
+          settings = config.get("drift") or {"unmanaged": True, "notify": [], "ignore": []}
+          primary, allowed = config["primary_region"], config["allowed_regions"]
+          mgmt_id, repo = os.environ["MGMT_ACCOUNT_ID"], os.environ["REPO"]
+          partition = "aws-us-gov" if primary.startswith("us-gov-") else "aws"
+          # Where IAM and the other global services log their calls.
+          GLOBAL = "us-gov-west-1" if partition == "aws-us-gov" else "us-east-1"
+          now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+          today = now.date()
+          # Code that is merged but not applied is normal for a while.
+          PENDING_DAYS = 7
+          LISTED = 1000     # findings in the artifact
+          SHOWN = 100       # rows per table in the issue
+          LOOKUPS = 60      # CloudTrail lookups, at 2 a second
+
+
+          class Problem(Exception):
+              """Something the infra team should read."""
+
+
+          # ---- Calling AWS ----------------------------------------------------------
+          def sign_in(account, role):
+              """One fresh GitHub token, traded for the role in that account itself."""
+              req = urllib.request.Request(
+                  os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com",
+                  headers={"Authorization": f"bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  token = json.load(r)["value"]
+              path = work / f"oidc-{account}"
+              path.touch(mode=0o600)
+              path.write_text(token)
+              try:
+                  out = aws(None, "sts", "assume-role-with-web-identity", "--role-arn", f"arn:{partition}:iam::{account}:role/{role}",
+                            "--role-session-name", f"drift-{os.environ['RUN_ID']}", "--duration-seconds", "3600",
+                            "--web-identity-token", f"file://{path}")
+              finally:
+                  path.unlink()
+              c = out["Credentials"]
+              return {"AWS_ACCESS_KEY_ID": c["AccessKeyId"], "AWS_SECRET_ACCESS_KEY": c["SecretAccessKey"], "AWS_SESSION_TOKEN": c["SessionToken"]}
+
+
+          def aws(creds, *args, region=primary):
+              drop = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE")
+              env = {k: v for k, v in os.environ.items() if k not in drop} | (creds or {}) | {
+                  "AWS_PAGER": "", "AWS_RETRY_MODE": "adaptive", "AWS_MAX_ATTEMPTS": "8"}
+              sign = [] if creds else ["--no-sign-request"]
+              p = subprocess.run(["aws", *args, "--region", region, "--output", "json", *sign], env=env, capture_output=True, text=True, timeout=300)
+              if p.returncode:
+                  raise Problem((p.stderr.strip().splitlines() or ["failed"])[-1][:300])
+              return json.loads(p.stdout) if p.stdout.strip() else {}
+
+
+          def dig(value, path):
+              """dig({"A": [{"B": [1, 2]}]}, "A.B") == [1, 2]"""
+              found = [value]
+              for key in path.split("."):
+                  found = [x.get(key) for x in found if isinstance(x, dict)]
+                  found = [y for x in found if x is not None for y in (x if isinstance(x, list) else [x])]
+              return found
+
+
+          def tag(x, key):
+              return next((t.get("Value") for t in x.get("Tags") or [] if t.get("Key") == key), None)
+
+
+          # ---- What Terraform manages: every state file in the bucket ---------------
+          class State:
+              def __init__(self):
+                  self.refs = set()    # every arn, id and url
+                  self.rows = collections.defaultdict(list)    # type -> attributes of the types compared by hand
+
+              KEEP = {
+                  "aws_iam_role_policy", "aws_iam_role_policy_attachment", "aws_iam_policy_attachment", "aws_iam_user_policy",
+                  "aws_iam_user_policy_attachment", "aws_iam_group_policy", "aws_iam_group_policy_attachment", "aws_iam_access_key",
+                  "aws_cloudformation_stack_set", "aws_security_group_rule", "aws_vpc_security_group_ingress_rule",
+                  "aws_vpc_security_group_egress_rule"}
+              FIELDS = ("id", "arn", "url", "name", "role", "roles", "user", "group", "policy_arn", "security_group_id", "security_group_rule_id",
+                        "username", "repository", "full_name", "primary_email", "email", "script_name", "key_id")
+
+              def add(self, state):
+                  for r in state.get("resources", []):
+                      if r.get("mode") != "managed":
+                          continue
+                      for i in r.get("instances", []):
+                          a = i.get("attributes") or {}
+                          self.refs |= {a[k] for k in ("arn", "id", "url") if isinstance(a.get(k), str)}
+                          if r["type"] in self.KEEP or not r["type"].startswith("aws_"):
+                              row = {k: a[k] for k in self.FIELDS if a.get(k) is not None}
+                              if r["type"] == "github_repository_collaborators":
+                                  row["users"] = [u.get("username") for u in a.get("user") or []]
+                              self.rows[r["type"]].append(row)
+
+              def values(self, kind, field):
+                  return {str(r[field]).lower() for r in self.rows[kind] if field in r}
+
+              def pairs(self, kind, a, b):
+                  return {(str(r.get(a)), str(r.get(b))) for r in self.rows[kind]}
+
+
+          def read_state(creds):
+              bucket, state, region = config["state_bucket_format"] % mgmt_id, State(), config["state_region"]
+              keys = [o["Key"] for o in aws(creds, "s3api", "list-objects-v2", "--bucket", bucket, region=region).get("Contents") or [] if o["Key"].endswith(".tfstate")]
+              if not keys:
+                  raise Problem(f"no state files in {bucket}")
+              # State holds secrets: it stays in a private folder, and only as
+              # long as it takes to read.
+              for key in keys:
+                  path = work / "state.json"
+                  path.touch(mode=0o600)
+                  try:
+                      aws(creds, "s3api", "get-object", "--bucket", bucket, "--key", key, str(path), region=region)
+                      state.add(json.loads(path.read_text()))
+                  finally:
+                      path.unlink(missing_ok=True)
+              print(f"{len(keys)} state files, {len(state.refs)} identifiers")
+              return state
+
+
+          # ---- What exists in AWS ---------------------------------------------------
+          # type, call, where the list is, the identifier, the ARN (a field, or a
+          # pattern when the call gives none), and what to leave out because AWS
+          # or another service made it.
+          #   {p} partition  {r} region  {a} account  {id} the identifier
+          EC2 = "arn:{p}:ec2:{r}:{a}:%s/{id}"
+          REGIONAL = [
+              ("aws_vpc", "ec2 describe-vpcs", "Vpcs", "VpcId", EC2 % "vpc", lambda x: x.get("IsDefault")),
+              ("aws_subnet", "ec2 describe-subnets", "Subnets", "SubnetId", EC2 % "subnet", None),
+              ("aws_security_group", "ec2 describe-security-groups", "SecurityGroups", "GroupId", EC2 % "security-group", lambda x: x.get("GroupName") == "default"),
+              ("aws_route_table", "ec2 describe-route-tables", "RouteTables", "RouteTableId", EC2 % "route-table", lambda x: any(a.get("Main") for a in x.get("Associations") or [])),
+              ("aws_internet_gateway", "ec2 describe-internet-gateways", "InternetGateways", "InternetGatewayId", EC2 % "internet-gateway", None),
+              ("aws_network_acl", "ec2 describe-network-acls", "NetworkAcls", "NetworkAclId", EC2 % "network-acl", lambda x: x.get("IsDefault")),
+              ("aws_nat_gateway", "ec2 describe-nat-gateways", "NatGateways", "NatGatewayId", EC2 % "natgateway", lambda x: x.get("State") in ("deleted", "deleting")),
+              ("aws_vpc_endpoint", "ec2 describe-vpc-endpoints", "VpcEndpoints", "VpcEndpointId", EC2 % "vpc-endpoint", lambda x: x.get("RequesterManaged")),
+              ("aws_vpc_peering_connection", "ec2 describe-vpc-peering-connections", "VpcPeeringConnections", "VpcPeeringConnectionId", EC2 % "vpc-peering-connection", lambda x: (x.get("Status") or {}).get("Code") in ("deleted", "rejected", "expired")),
+              ("aws_ec2_transit_gateway", "ec2 describe-transit-gateways", "TransitGateways", "TransitGatewayId", "TransitGatewayArn", lambda x: x.get("State") in ("deleted", "deleting")),
+              ("aws_instance", "ec2 describe-instances", "Reservations.Instances", "InstanceId", EC2 % "instance", lambda x: (x.get("State") or {}).get("Name") in ("terminated", "shutting-down") or tag(x, "aws:autoscaling:groupName") or tag(x, "aws:eks:cluster-name")),
+              ("aws_ebs_volume", "ec2 describe-volumes", "Volumes", "VolumeId", EC2 % "volume", lambda x: x.get("Attachments")),
+              ("aws_eip", "ec2 describe-addresses", "Addresses", "AllocationId", EC2 % "elastic-ip", lambda x: x.get("ServiceManaged")),
+              ("aws_ami", "ec2 describe-images --owners self", "Images", "ImageId", "arn:{p}:ec2:{r}::image/{id}", None),
+              ("aws_launch_template", "ec2 describe-launch-templates", "LaunchTemplates", "LaunchTemplateId", EC2 % "launch-template", lambda x: tag(x, "eks:cluster-name")),
+              ("aws_key_pair", "ec2 describe-key-pairs", "KeyPairs", "KeyName", EC2 % "key-pair", None),
+              ("aws_autoscaling_group", "autoscaling describe-auto-scaling-groups", "AutoScalingGroups", "AutoScalingGroupName", "AutoScalingGroupARN", lambda x: tag(x, "eks:cluster-name")),
+              ("aws_lb", "elbv2 describe-load-balancers", "LoadBalancers", "LoadBalancerName", "LoadBalancerArn", None),
+              ("aws_lb_target_group", "elbv2 describe-target-groups", "TargetGroups", "TargetGroupName", "TargetGroupArn", None),
+              ("aws_elb", "elb describe-load-balancers", "LoadBalancerDescriptions", "LoadBalancerName", "arn:{p}:elasticloadbalancing:{r}:{a}:loadbalancer/{id}", None),
+              ("aws_db_instance", "rds describe-db-instances", "DBInstances", "DBInstanceIdentifier", "DBInstanceArn", None),
+              ("aws_rds_cluster", "rds describe-db-clusters", "DBClusters", "DBClusterIdentifier", "DBClusterArn", None),
+              ("aws_dynamodb_table", "dynamodb list-tables", "TableNames", "", "arn:{p}:dynamodb:{r}:{a}:table/{id}", None),
+              ("aws_elasticache_replication_group", "elasticache describe-replication-groups", "ReplicationGroups", "ReplicationGroupId", "ARN", None),
+              ("aws_elasticache_cluster", "elasticache describe-cache-clusters", "CacheClusters", "CacheClusterId", "ARN", lambda x: x.get("ReplicationGroupId")),
+              ("aws_elasticache_serverless_cache", "elasticache describe-serverless-caches", "ServerlessCaches", "ServerlessCacheName", "ARN", None),
+              ("aws_opensearch_domain", "opensearch list-domain-names", "DomainNames", "DomainName", "arn:{p}:es:{r}:{a}:domain/{id}", None),
+              ("aws_redshift_cluster", "redshift describe-clusters", "Clusters", "ClusterIdentifier", "arn:{p}:redshift:{r}:{a}:cluster:{id}", None),
+              ("aws_efs_file_system", "efs describe-file-systems", "FileSystems", "FileSystemId", "FileSystemArn", None),
+              ("aws_ecs_cluster", "ecs list-clusters", "clusterArns", "", "{id}", None),
+              ("aws_ecr_repository", "ecr describe-repositories", "repositories", "repositoryName", "repositoryArn", None),
+              ("aws_eks_cluster", "eks list-clusters", "clusters", "", "arn:{p}:eks:{r}:{a}:cluster/{id}", None),
+              ("aws_lambda_function", "lambda list-functions", "Functions", "FunctionName", "FunctionArn", None),
+              ("aws_api_gateway_rest_api", "apigateway get-rest-apis", "items", "id", "arn:{p}:apigateway:{r}::/restapis/{id}", None),
+              ("aws_apigatewayv2_api", "apigatewayv2 get-apis", "Items", "ApiId", "arn:{p}:apigateway:{r}::/apis/{id}", None),
+              ("aws_apprunner_service", "apprunner list-services", "ServiceSummaryList", "ServiceName", "ServiceArn", None),
+              ("aws_lightsail_instance", "lightsail get-instances", "instances", "name", "arn", None),
+              ("aws_sqs_queue", "sqs list-queues", "QueueUrls", "", "{id}", None),
+              ("aws_sns_topic", "sns list-topics", "Topics", "TopicArn", "TopicArn", None),
+              ("aws_kinesis_stream", "kinesis list-streams", "StreamNames", "", "arn:{p}:kinesis:{r}:{a}:stream/{id}", None),
+              ("aws_kinesis_firehose_delivery_stream", "firehose list-delivery-streams", "DeliveryStreamNames", "", "arn:{p}:firehose:{r}:{a}:deliverystream/{id}", None),
+              ("aws_sfn_state_machine", "stepfunctions list-state-machines", "stateMachines", "name", "stateMachineArn", None),
+              ("aws_scheduler_schedule", "scheduler list-schedules", "Schedules", "Name", "Arn", None),
+              ("aws_cloudwatch_event_rule", "events list-rules", "Rules", "Name", "Arn", lambda x: x.get("ManagedBy")),
+              ("aws_cloudwatch_metric_alarm", "cloudwatch describe-alarms --alarm-types MetricAlarm", "MetricAlarms", "AlarmName", "AlarmArn", lambda x: x["AlarmName"].startswith("TargetTracking-")),
+              # Services make their own under /aws/.
+              ("aws_cloudwatch_log_group", "logs describe-log-groups", "logGroups", "logGroupName", "arn:{p}:logs:{r}:{a}:log-group:{id}", lambda x: x["logGroupName"].startswith("/aws/") or x["logGroupName"] == "RDSOSMetrics"),
+              ("aws_secretsmanager_secret", "secretsmanager list-secrets", "SecretList", "Name", "ARN", lambda x: x.get("OwningService")),
+              ("aws_ssm_parameter", "ssm describe-parameters", "Parameters", "Name", "ARN", None),
+              ("aws_cognito_user_pool", "cognito-idp list-user-pools --max-results 60", "UserPools", "Id", "arn:{p}:cognito-idp:{r}:{a}:userpool/{id}", None),
+              ("aws_acm_certificate", "acm list-certificates", "CertificateSummaryList", "DomainName", "CertificateArn", None),
+              ("aws_wafv2_web_acl", "wafv2 list-web-acls --scope REGIONAL", "WebACLs", "Name", "ARN", lambda x: x["Name"].startswith("FMManagedWebACL")),
+              ("aws_codebuild_project", "codebuild list-projects", "projects", "", "arn:{p}:codebuild:{r}:{a}:project/{id}", None),
+              ("aws_codepipeline", "codepipeline list-pipelines", "pipelines", "name", "arn:{p}:codepipeline:{r}:{a}:{id}", None),
+              ("aws_sagemaker_notebook_instance", "sagemaker list-notebook-instances", "NotebookInstances", "NotebookInstanceName", "NotebookInstanceArn", None),
+              ("aws_sagemaker_endpoint", "sagemaker list-endpoints", "Endpoints", "EndpointName", "EndpointArn", None),
+              ("aws_glue_job", "glue list-jobs", "JobNames", "", "arn:{p}:glue:{r}:{a}:job/{id}", None),
+              ("aws_backup_vault", "backup list-backup-vaults", "BackupVaultList", "BackupVaultName", "BackupVaultArn", lambda x: x["BackupVaultName"] == "Default" or x["BackupVaultName"].startswith("aws/")),
+              ("aws_backup_plan", "backup list-backup-plans", "BackupPlansList", "BackupPlanName", "BackupPlanArn", lambda x: x["BackupPlanName"].startswith("aws/")),
+          ]
+          WORLDWIDE = [
+              ("aws_s3_bucket", "s3api list-buckets", "Buckets", "Name", "arn:{p}:s3:::{id}", None),
+              ("aws_iam_openid_connect_provider", "iam list-open-id-connect-providers", "OpenIDConnectProviderList", "Arn", "Arn", None),
+              # Identity Center's own sign-in.
+              ("aws_iam_saml_provider", "iam list-saml-providers", "SAMLProviderList", "Arn", "Arn", lambda x: "/AWSSSO_" in x["Arn"]),
+              ("aws_iam_instance_profile", "iam list-instance-profiles", "InstanceProfiles", "InstanceProfileName", "Arn", None),
+              ("aws_cloudfront_distribution", "cloudfront list-distributions", "DistributionList.Items", "Id", "ARN", None),
+              ("aws_route53_zone", "route53 list-hosted-zones", "HostedZones", "Id", "arn:{p}:route53:::{id}", lambda x: x.get("LinkedService")),
+          ]
+          # Roles AWS makes: service roles, Identity Center's, and the ones that
+          # come with an account.
+          AWS_ROLE = re.compile(r"^/(aws-service-role|aws-reserved)/|^/(service-role/)?(OrganizationAccountAccessRole|AWSCloudFormationStackSetExecutionRole|stacksets-exec-[0-9a-f]+)$")
+          # A service that isn't offered in a region, or was never turned on.
+          NOT_HERE = re.compile(r"Could not connect to the endpoint URL|Name or service not known|not available in this region|not supported in this region|SubscriptionRequired|OptInRequired|not subscribed|AWS account is not .*(enabled|registered)", re.I)
+
+
+          class Finding(dict):
+              def __init__(self, system, kind, name, account=None, region=None, arn=None, lookup=None):
+                  super().__init__(system=system, type=kind, name=str(name), account=account, region=region, resource=f"{kind}/{name}",
+                                   by=None, at=None, did=None)
+                  self.arn, self.lookup, self.creds = arn, lookup or str(name), None
+                  self.key = f"{account or ''}|{region or ''}|{kind}|{arn or name}"
+
+
+          class Account:
+              """Everything in one AWS account that no state file has."""
+
+              def __init__(self, name, account_id, creds, state):
+                  self.name, self.id, self.creds, self.state = name, account_id, creds, state
+                  self.found, self.unread, self.seen = [], [], 0
+                  self.stacks = set()        # what CloudFormation stacks made
+                  self.quiet_vpcs = set()    # default VPCs, and unmanaged ones, which are listed whole
+
+              def call(self, text, region):
+                  return aws(self.creds, *text.split(), region=region)
+
+              def attempt(self, what, region, read):
+                  try:
+                      return read()
+                  except (Problem, subprocess.TimeoutExpired) as e:
+                      if not NOT_HERE.search(str(e)):
+                          self.unread.append({"where": f"{self.name} {region}", "what": what, "why": str(e)[:200]})
+                  except (AttributeError, KeyError, TypeError, ValueError) as e:    # an answer this doesn't know
+                      self.unread.append({"where": f"{self.name} {region}", "what": what, "why": f"{type(e).__name__}: {e}"[:200]})
+
+              def add(self, kind, name, region, arn=None, lookup=None):
+                  f = Finding("aws", kind, name, self.name, region, arn, lookup)
+                  f.creds = self.creds
+                  self.found.append(f)
+
+              def managed(self, arn, name=None):
+                  """In a state file, or made by a stack. Another account can use the
+                  same name, so in the state files only an ARN or an ID counts."""
+                  if name and (not arn or re.search(r"[0-9a-f]{8,}", name)) and name in self.state.refs:
+                      return True
+                  return arn in self.state.refs or arn in self.stacks or name in self.stacks
+
+              def cloudformation(self, region):
+                  """The stacks, first: what they made isn't listed by itself."""
+                  sets = [r["name"] for r in self.state.rows["aws_cloudformation_stack_set"]]
+                  for s in self.call("cloudformation describe-stacks", region).get("Stacks") or []:
+                      for m in aws(self.creds, "cloudformation", "list-stack-resources", "--stack-name", s["StackId"], region=region).get("StackResourceSummaries") or []:
+                          if m.get("PhysicalResourceId"):
+                              self.stacks.add(m["PhysicalResourceId"])
+                      ours = any(s["StackName"].startswith(f"StackSet-{n}-") for n in sets)
+                      if not (ours or s.get("ParentId") or s["StackId"] in self.state.refs):
+                          self.add("aws_cloudformation_stack", s["StackName"], region, s["StackId"])
+
+              def vpcs(self, region):
+                  for v in self.call("ec2 describe-vpcs", region).get("Vpcs") or []:
+                      if v.get("IsDefault") or not self.managed(None, v["VpcId"]):
+                          self.quiet_vpcs.add(v["VpcId"])
+
+              def table(self, row, region):
+                  kind, call, path, id_field, arn_field, skip = row
+                  for x in dig(self.call(call, region if row in REGIONAL else primary), path):
+                      if skip and skip(x):
+                          continue
+                      name = x.get(id_field) if id_field else x
+                      if not name:
+                          continue
+                      if kind == "aws_route53_zone":
+                          name = name.lstrip("/")
+                      self.seen += 1
+                      arn = arn_field.format(p=partition, r=region, a=self.id, id=name) if "{" in arn_field else x.get(arn_field)
+                      if self.managed(arn, name):
+                          continue
+                      inside = next(iter(dig(x, "VpcId") + dig(x, "Attachments.VpcId")), None)
+                      if kind != "aws_vpc" and inside in self.quiet_vpcs and kind in ("aws_subnet", "aws_security_group", "aws_route_table", "aws_internet_gateway", "aws_network_acl"):
+                          continue
+                      # An ARN or URL as the identifier: its last part is the name.
+                      short = re.split(r"[:/]", name)[-1] if re.match(r"arn:|https://", str(name)) else name
+                      self.add(kind, short, region, arn, name)
+
+              def iam(self, _):
+                  """Users, roles, groups and policies, with what is attached to them."""
+                  d = self.call("iam get-account-authorization-details --filter User Role Group LocalManagedPolicy", primary)
+                  s = self.state
+                  for p in d.get("Policies") or []:
+                      if not self.managed(p["Arn"]):
+                          self.add("aws_iam_policy", p["PolicyName"], "global", p["Arn"])
+                  for kind, field, rows, inline in (("user", "UserName", "UserDetailList", "UserPolicyList"), ("role", "RoleName", "RoleDetailList", "RolePolicyList"),
+                                                   ("group", "GroupName", "GroupDetailList", "GroupPolicyList")):
+                      attached = s.pairs(f"aws_iam_{kind}_policy_attachment", kind, "policy_arn")
+                      attached |= {(str(n), str(r.get("policy_arn"))) for r in s.rows["aws_iam_policy_attachment"] for n in r.get(f"{kind}s") or []}
+                      inlined = s.pairs(f"aws_iam_{kind}_policy", kind, "name")
+                      for x in d.get(rows) or []:
+                          name = x[field]
+                          if kind == "role" and AWS_ROLE.match(x.get("Path", "/") + name):
+                              continue
+                          if not self.managed(x["Arn"], name):
+                              self.add(f"aws_iam_{kind}", name, "global", x["Arn"])
+                              continue
+                          if name in self.stacks:    # its stack defines its policies
+                              continue
+                          # A plan doesn't see a policy that someone added to a
+                          # role it manages.
+                          for p in x.get("AttachedManagedPolicies") or []:
+                              if (name, p["PolicyArn"]) not in attached:
+                                  self.add(f"aws_iam_{kind}_policy_attachment", f"{name}/{p['PolicyArn']}", "global", lookup=name)
+                          for p in x.get(inline) or []:
+                              if (name, p["PolicyName"]) not in inlined:
+                                  self.add(f"aws_iam_{kind}_policy", f"{name}:{p['PolicyName']}", "global", lookup=name)
+                          if kind == "user":
+                              for k in aws(self.creds, "iam", "list-access-keys", "--user-name", name).get("AccessKeyMetadata") or []:
+                                  if k["AccessKeyId"].lower() not in s.values("aws_iam_access_key", "id"):
+                                      self.add("aws_iam_access_key", f"{name}:{k['AccessKeyId']}", "global", lookup=k["AccessKeyId"])
+
+              def kms(self, region):
+                  for k in self.call("kms list-keys", region).get("Keys") or []:
+                      if self.managed(k["KeyArn"], k["KeyId"]):
+                          continue
+                      m = aws(self.creds, "kms", "describe-key", "--key-id", k["KeyId"], region=region)["KeyMetadata"]
+                      if m.get("KeyManager") == "CUSTOMER" and m.get("KeyState") != "PendingDeletion":
+                          self.add("aws_kms_key", k["KeyId"], region, k["KeyArn"])
+
+              def ecs(self, region):
+                  for c in self.call("ecs list-clusters", region).get("clusterArns") or []:
+                      if self.managed(c):
+                          for arn in aws(self.creds, "ecs", "list-services", "--cluster", c, region=region).get("serviceArns") or []:
+                              if not self.managed(arn):
+                                  self.add("aws_ecs_service", "/".join(arn.split("/")[-2:]), region, arn)
+
+              def rules(self, region):
+                  """Rules someone added to a group whose rules are resources of their
+                  own. A plan sees the others, which are part of their group."""
+                  kinds = ("aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule", "aws_security_group_rule")
+                  rows = [r for k in kinds for r in self.state.rows[k]]
+                  groups = {r.get("security_group_id") for r in rows}
+                  # An old-style rule may stand for several, under no ID.
+                  groups -= {r.get("security_group_id") for r in self.state.rows[kinds[2]] if not r.get("security_group_rule_id")}
+                  ids = {r.get("security_group_rule_id") for r in rows} | {r.get("id") for r in rows}
+                  if not groups:
+                      return
+                  for r in self.call("ec2 describe-security-group-rules", region).get("SecurityGroupRules") or []:
+                      if r["GroupId"] in groups and r["SecurityGroupRuleId"] not in ids:
+                          self.add(kinds[1 if r.get("IsEgress") else 0], f"{r['GroupId']}/{r['SecurityGroupRuleId']}", region, lookup=r["GroupId"])
+
+              def jobs(self):
+                  """The first pass is what the second needs to know."""
+                  first = [(what, r, f) for r in allowed for what, f in (("aws_cloudformation_stack", self.cloudformation), ("aws_vpc", self.vpcs))]
+                  second = [(row[0], r, lambda r, row=row: self.table(row, r)) for r in allowed for row in REGIONAL]
+                  second += [(row[0], "global", lambda r, row=row: self.table(row, r)) for row in WORLDWIDE]
+                  second += [(what, r, f) for r in allowed for what, f in (("aws_kms_key", self.kms), ("aws_ecs_service", self.ecs), ("security group rules", self.rules))]
+                  return first, second + [("IAM", "global", self.iam)]
+
+
+          def scan_aws(mgmt, state, pool):
+              live = {a["Id"]: a for a in aws(mgmt, "organizations", "list-accounts")["Accounts"] if (a.get("State") or a.get("Status")) == "ACTIVE"}
+              accounts, found, unread = [], [], []
+              roles, sandboxes = config["accounts"], set(config["sandboxes"])
+              for i, a in sorted(live.items()):
+                  if i != mgmt_id and i not in state.refs:
+                      f = Finding("aws", "aws_organizations_account", a["Name"], "management", "global", a["Arn"], i)
+                      f.creds = mgmt
+                      found.append(f)
+                  # Sandboxes are for trying things out and have their own cleanup.
+                  if a["Name"] in sandboxes:
+                      continue
+                  role = config["mgmt_role"] if i == mgmt_id else roles.get(a["Name"])
+                  if not role:
+                      unread.append({"where": a["Name"], "what": "everything", "why": "the account isn't in jumpstart.yaml"})
+                      continue
+                  try:
+                      creds = mgmt if i == mgmt_id else sign_in(i, role)
+                      accounts.append(Account("management" if i == mgmt_id else a["Name"], i, creds, state))
+                  except (Problem, urllib.error.URLError) as e:
+                      unread.append({"where": a["Name"], "what": "everything", "why": f"couldn't sign in: {e}"[:200]})
+              plans = [(a, *a.jobs()) for a in accounts]
+              for step in (1, 2):
+                  list(pool.map(lambda j: j[0].attempt(j[1], j[2], lambda: j[3](j[2])), [(p[0], *job) for p in plans for job in p[step]]))
+              for a in accounts:
+                  print(f"{a.name}: {a.seen} resources listed besides IAM and KMS, {len(a.found)} unmanaged, {len(a.unread)} not readable")
+                  found += a.found
+                  unread += a.unread
+              return found, unread, {a.id: a.creds for a in accounts}
+
+
+          # ---- Everything that isn't AWS --------------------------------------------
+          def fetch(url, token, method="GET", body=None, form=False):
+              data = None if body is None else urllib.parse.urlencode(body).encode() if form else json.dumps(body).encode()
+              headers = {"Accept": "application/json", "User-Agent": "jumpstart-drift-report",
+                         "Content-Type": "application/x-www-form-urlencoded" if form else "application/json"}
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method, headers=headers), timeout=30) as r:
+                  return json.load(r)
+
+
+          def why(e):
+              return f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else f"{type(e).__name__}: {e}"[:200]
+
+
+          def part(unread, where, what, read):
+              """One listing. What can't be read is named, never taken for empty."""
+              try:
+                  return read()
+              except (urllib.error.URLError, TimeoutError, KeyError, TypeError, ValueError) as e:
+                  unread.append({"where": where, "what": what, "why": why(e)})
+
+
+          GITHUB = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+
+
+          def app_token():
+              """The read-only Terraform app's token, which sees the whole organization."""
+              b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+              t = int(time.time())
+              head = b64(b'{"alg":"RS256","typ":"JWT"}') + b"." + b64(json.dumps({"iat": t - 60, "exp": t + 540, "iss": os.environ["APP_ID"]}).encode())
+              key = work / "app.pem"
+              key.touch(mode=0o600)
+              key.write_text(os.environ["APP_PRIVATE_KEY"].strip() + "\n")
+              try:
+                  p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key)], input=head, capture_output=True)
+              finally:
+                  key.unlink()
+              if p.returncode:
+                  raise ValueError("the app's key can't sign")
+              jwt = (head + b"." + b64(p.stdout)).decode()
+              return fetch(f"{GITHUB}/app/installations/{os.environ['APP_INSTALLATION_ID']}/access_tokens", jwt, "POST", {})["token"]
+
+
+          def scan_github(state, found, unread):
+              org, where = config["github_org"], "GitHub"
+              token = part(unread, where, "everything", app_token)
+              if not token:
+                  return
+
+              def pages(route):
+                  out, page = [], 1
+                  while True:
+                      batch = fetch(f"{GITHUB}/{route}{'&' if '?' in route else '?'}per_page=100&page={page}", token)
+                      out += batch
+                      if len(batch) < 100:
+                          return out
+                      page += 1
+
+              def add(kind, name):
+                  found.append(Finding("github", kind, name))
+
+              def repos():
+                  known = state.values("github_repository", "name")
+                  live = pages(f"orgs/{org}/repos?type=all")
+                  for r in live:
+                      if r["name"].lower() not in known:
+                          add("github_repository", r["name"])
+                  return [r["name"] for r in live if r["name"].lower() in known and not r.get("archived")]
+
+              def teams():
+                  known = state.values("github_team", "id")
+                  for t in pages(f"orgs/{org}/teams"):
+                      if str(t["id"]) not in known:
+                          add("github_team", t["slug"])
+
+              def people():
+                  known = state.values("github_membership", "username")
+                  for m in pages(f"orgs/{org}/members"):
+                      if m["login"].lower() not in known:
+                          add("github_membership", m["login"])
+
+              def outsiders():
+                  known = {str(u).lower() for r in state.rows["github_repository_collaborators"] for u in r["users"]}
+                  known |= state.values("github_repository_collaborator", "username")
+                  for m in pages(f"orgs/{org}/outside_collaborators"):
+                      if m["login"].lower() not in known:
+                          add("github_repository_collaborator", m["login"])
+
+              def org_rules():
+                  known = state.values("github_organization_ruleset", "name")
+                  for r in pages(f"orgs/{org}/rulesets"):
+                      if r["name"].lower() not in known:
+                          add("github_organization_ruleset", r["name"])
+
+              def plan_allows(read):
+                  """GitHub Free has no rulesets to read in some places."""
+                  try:
+                      read()
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (403, 404):
+                          raise
+
+              def rules(name):
+                  known = state.pairs("github_repository_ruleset", "repository", "name")
+                  for r in pages(f"repos/{org}/{name}/rulesets?includes_parents=false"):
+                      if (name, r["name"]) not in known:
+                          add("github_repository_ruleset", f"{name}/{r['name']}")
+
+              def keys(name):
+                  known = {str(r.get("id", "")).split(":")[-1] for r in state.rows["github_repository_deploy_key"]}
+                  for k in pages(f"repos/{org}/{name}/keys"):
+                      if str(k["id"]) not in known:
+                          add("github_repository_deploy_key", f"{name}/{k['title']}")
+
+              mine = part(unread, where, "repositories", repos) or []
+              part(unread, where, "teams", teams)
+              part(unread, where, "members", people)
+              part(unread, where, "outside collaborators", outsiders)
+              part(unread, where, "organization rulesets", lambda: plan_allows(org_rules))
+              for name in mine:
+                  part(unread, where, f"{name}: rulesets", lambda: plan_allows(lambda: rules(name)))
+                  part(unread, where, f"{name}: deploy keys", lambda: keys(name))
+
+
+          def scan_cloudflare(state, found, unread):
+              base, account, token = "https://api.cloudflare.com/client/v4", config["cloudflare_account"], os.environ["CLOUDFLARE_API_TOKEN"]
+              where = "Cloudflare"
+
+              def pages(route, size=50):
+                  out, page = [], 1
+                  while True:
+                      data = fetch(f"{base}/{route}{'&' if '?' in route else '?'}per_page={size}&page={page}", token)
+                      batch = data.get("result") or []
+                      out += batch
+                      if not batch or page >= ((data.get("result_info") or {}).get("total_pages") or (1 if len(batch) < size else page + 1)):
+                          return out
+                      page += 1
+
+              def known(kind):
+                  return state.values(kind, "id") | state.values(kind, "name") | state.values(kind, "script_name")
+
+              def listing(what, kind, rows, ident="id", name="name", skip=None):
+                  def read():
+                      for x in rows():
+                          if not (skip and skip(x)) and str(x.get(ident)).lower() not in known(kind):
+                              found.append(Finding("cloudflare", kind, name(x) if callable(name) else x.get(name) or x.get(ident)))
+                  part(unread, where, what, read)
+
+              own = lambda route: lambda: fetch(f"{base}/accounts/{account}/{route}", token).get("result") or []
+              mine = part(unread, where, "zones", lambda: pages(f"zones?account.id={account}")) or []
+              listing("zones", "cloudflare_zone", lambda: mine)
+              def record(r):
+                  """A name can have several TXT records; DNS is public, so say which."""
+                  text = str(r.get("content") or "").strip('"')
+                  which = f" {text[:40]}{'…' if len(text) > 40 else ''}" if r["type"] == "TXT" and text else ""
+                  return f"{r['name']} ({r['type']}{which})"
+
+              for z in mine:
+                  if z["id"] in known("cloudflare_zone"):
+                      # Email Routing's own records are locked in the dashboard too.
+                      listing(f"{z['name']}: DNS records", "cloudflare_dns_record", lambda: pages(f"zones/{z['id']}/dns_records", 100),
+                              name=record, skip=lambda r: (r.get("meta") or {}).get("email_routing") or (r.get("meta") or {}).get("read_only"))
+              listing("Pages projects", "cloudflare_pages_project", lambda: pages(f"accounts/{account}/pages/projects", 10), ident="name")
+              listing("tunnels", "cloudflare_zero_trust_tunnel_cloudflared", lambda: pages(f"accounts/{account}/cfd_tunnel?is_deleted=false"))
+              # Cloudflare makes the app launcher and the WARP sign-in itself.
+              listing("Access apps", "cloudflare_zero_trust_access_application", lambda: pages(f"accounts/{account}/access/apps"),
+                      skip=lambda a: a.get("type") in ("app_launcher", "warp", "biso"))
+              listing("Access groups", "cloudflare_zero_trust_access_group", lambda: pages(f"accounts/{account}/access/groups"))
+              listing("Access policies", "cloudflare_zero_trust_access_policy", lambda: pages(f"accounts/{account}/access/policies"))
+              listing("Workers", "cloudflare_workers_script", own("workers/scripts"), name="id")
+              listing("KV namespaces", "cloudflare_workers_kv_namespace", lambda: pages(f"accounts/{account}/storage/kv/namespaces"), name="title")
+              listing("D1 databases", "cloudflare_d1_database", lambda: pages(f"accounts/{account}/d1/database"), ident="uuid")
+              listing("R2 buckets", "cloudflare_r2_bucket", lambda: (fetch(f"{base}/accounts/{account}/r2/buckets?per_page=1000", token).get("result") or {}).get("buckets") or [], ident="name")
+              supers = {str(e).lower() for e in config["cloudflare_super_admins"]}
+              mail = lambda m: (m.get("user") or {}).get("email") or m.get("email") or m["id"]
+              listing("members", "cloudflare_account_member", lambda: pages(f"accounts/{account}/members"), name=mail, skip=lambda m: mail(m).lower() in supers)
+
+
+          def scan_google(state, found, unread):
+              where, sa, admin = "Google", os.environ["GOOGLE_SA"], config["google_admin"]
+
+              def token():
+                  """Acts as terraform_admin, through domain-wide delegation."""
+                  t = int(time.time())
+                  scopes = " ".join(f"https://www.googleapis.com/auth/admin.directory.{s}" for s in ("user", "group"))
+                  claims = {"iss": sa, "sub": admin, "scope": scopes, "aud": "https://oauth2.googleapis.com/token", "iat": t, "exp": t + 600}
+                  signed = fetch(f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{urllib.parse.quote(sa)}:signJwt",
+                                 os.environ["GOOGLE_SA_TOKEN"], "POST", {"payload": json.dumps(claims)})["signedJwt"]
+                  return fetch("https://oauth2.googleapis.com/token", "", "POST",
+                               {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": signed}, form=True)["access_token"]
+
+              if not os.environ["GOOGLE_SA_TOKEN"]:
+                  unread.append({"where": where, "what": "everything", "why": "sign-in failed"})
+                  return
+              acting = part(unread, where, "everything", token)
+              if not acting:
+                  return
+
+              def listing(what, kind, field, ident):
+                  known, page = state.values(kind, field), ""
+                  while True:
+                      q = {"customer": "my_customer", "maxResults": "200"} | ({"pageToken": page} if page else {})
+                      data = fetch(f"https://admin.googleapis.com/admin/directory/v1/{what}?{urllib.parse.urlencode(q)}", acting)
+                      for x in data.get(what) or []:
+                          if x[ident].lower() not in known and x[ident].lower() != str(admin).lower():
+                              found.append(Finding("google", kind, x[ident]))
+                      page = data.get("nextPageToken")
+                      if not page:
+                          return
+
+              part(unread, where, "users", lambda: listing("users", "googleworkspace_user", "primary_email", "primaryEmail"))
+              part(unread, where, "groups", lambda: listing("groups", "googleworkspace_group", "email", "email"))
+
+
+          # ---- What the plans kept --------------------------------------------------
+          # What the read-only GitHub App isn't shown, so a plan always differs.
+          HIDDEN = {"github_repository_ruleset": {"bypass_actors"}, "github_organization_ruleset": {"bypass_actors"}}
+
+
+          def matches(pattern, text):
+              return re.fullmatch(".*".join(re.escape(p) for p in pattern.split("*")), text, re.S) is not None
+
+
+          def ignored(resource, attributes=()):
+              """Whether drift.ignore leaves this out. An entry with attributes only
+              covers a change to nothing but those."""
+              left = set(attributes)
+              for rule in settings["ignore"]:
+                  if matches(rule["resource"], resource):
+                      if not rule.get("attributes"):
+                          return True
+                      left -= set(rule["attributes"])
+              return bool(attributes) and not left
+
+
+          def read_changes():
+              out, failed, planned = [], [], set()
+              for path in sorted((work / "changes").rglob("*.json")):
+                  p = json.loads(path.read_text())
+                  planned.add(p["stack"])
+                  if p["outcome"] != "planned":
+                      failed.append(p["stack"])
+                  for c in p["changes"]:
+                      attributes = sorted(set(c["attributes"]) - HIDDEN.get(c["type"], set()))
+                      if c["attributes"] and not attributes:
+                          continue
+                      arn = (c.get("arn") or "").split(":")
+                      out.append({
+                          "stack": p["stack"], "address": c["address"], "type": c["type"], "resource": f"{p['stack']}:{c['address']}",
+                          "what": {"create": "deleted" if c["outside"] else "to add", "update": "changed" if c["outside"] else "to change",
+                                   "delete": "to delete"}.get("/".join(c["actions"]), "to replace"),
+                          "attributes": attributes, "outside": c["outside"], "account": arn[4] if len(arn) > 5 and arn[4] else None,
+                          "region": arn[3] if len(arn) > 5 and arn[3] else None, "id": c.get("id"), "by": None, "at": None, "did": None})
+              return out, failed, planned
+
+
+          # ---- Who did it -----------------------------------------------------------
+          OURS = re.compile(r"-terraform-apply-role$")
+          MADE = re.compile(r"^(Create|Run|Put|Allocate|Register|Import|Request|Copy|Add|Attach|Authorize|Invite|Generate)")
+          READS = re.compile(r"^(Get|List|Describe|Head|Lookup|Batch(Get|Describe)|AssumeRole)")
+
+
+          def who(creds, region, name, made):
+              """The CloudTrail event that made it, or the last one that changed it:
+              90 days of history, free in every account."""
+              events = aws(creds, "cloudtrail", "lookup-events", "--lookup-attributes", f"AttributeKey=ResourceName,AttributeValue={name}",
+                           "--max-items", "100", region=GLOBAL if region in (None, "global") else region).get("Events") or []
+              found = []
+              for e in events:
+                  detail = json.loads(e.get("CloudTrailEvent") or "{}")
+                  if e.get("ReadOnly") == "true" or READS.match(e["EventName"]) or detail.get("errorCode"):
+                      continue
+                  identity = detail.get("userIdentity") or {}
+                  role = ((identity.get("sessionContext") or {}).get("sessionIssuer") or {}).get("userName") or ""
+                  terraform = bool(OURS.search(role))
+                  if made and not MADE.match(e["EventName"]) or not made and terraform:
+                      continue
+                  person = "Terraform (CI)" if terraform else e.get("Username") or identity.get("invokedBy") or (identity.get("arn") or "").split("/")[-1] or identity.get("type")
+                  if person == role or not person:
+                      person = role or "unknown"
+                  found.append((detail.get("eventTime") or str(e["EventTime"]), person, e["EventName"]))
+              if found:
+                  at, by, did = (min if made else max)(found)
+                  return {"by": by, "at": str(at)[:10], "did": did}
+              return {}
+
+
+          def look_up(items, creds_of):
+              for f, made in items[:LOOKUPS]:
+                  try:
+                      if made:
+                          f.update(who(f.creds, f["region"], f.lookup, True))
+                      elif f["account"] in creds_of and f["id"]:
+                          f.update(who(creds_of[f["account"]], f["region"], f["id"], False))
+                  except (Problem, subprocess.TimeoutExpired, KeyError, ValueError) as e:
+                      print(f"no history for {f['resource']}: {e}")
+                  time.sleep(0.5)
+
+
+          # ---- The issue ------------------------------------------------------------
+          LABEL = "infra-drift"
+          SYSTEMS = {"github": "GitHub", "cloudflare": "Cloudflare", "google": "Google"}
+
+
+          def github(method, route, body=None):
+              return fetch(f"{GITHUB}/repos/{repo}{'/' if route else ''}{route}", os.environ["GH_TOKEN"], method, body)
+
+
+          def finger(text):
+              return hashlib.sha256(text.encode()).hexdigest()[:10]
+
+
+          def last_issue():
+              rows = [i for i in github("GET", f"issues?labels={LABEL}&state=all&sort=created&direction=desc&per_page=10")
+                      if "pull_request" not in i and i["user"]["login"] == "github-actions[bot]"]
+              return rows[0] if rows else None
+
+
+          def remembered():
+              """{finding: the day it was first seen}, or None with no memory of an earlier run."""
+              try:
+                  return {k: dt.date.fromisoformat(v) for k, v in json.loads((work / "seen.json").read_text()).items()}
+              except (OSError, ValueError):
+                  return None
+
+
+          def code(text):
+              """A name as a code span: nothing in it can be markup."""
+              return "`" + re.sub(r"[`|\x00-\x1f\x7f]", " ", str(text))[:200] + "`"
+
+
+          def by(f):
+              return f"{code(f['by'])}, {f['at']}" if f["by"] else ""
+
+
+          def table(head, rows):
+              out = [f"| {' | '.join(head)} |", f"|{' --- |' * len(head)}", *[f"| {' | '.join(r)} |" for r in rows[:SHOWN]]]
+              return out + ([f"\nAnd {len(rows) - SHOWN} more, in the run's summary."] if len(rows) > SHOWN else [])
+
+
+          def tables(outside, waiting, unmanaged, limit=True):
+              out = []
+              if outside:
+                  out += ["### Changed outside Terraform", "",
+                          "The next apply puts these back as the code says. To keep a change, write it into the code first.", ""]
+                  out += table(["Resource", "What", "Who", "Since"], [
+                      [code(f["resource"]), f["what"] + (f": {', '.join(code(a) for a in f['attributes'][:8])}" if f["attributes"] else ""), by(f), f["since"]] for f in outside]) + [""]
+              if waiting:
+                  out += [f"### Merged but not applied for {PENDING_DAYS} days", "", "Run infra apply, or read why it failed.", ""]
+                  out += table(["Resource", "What", "Since"], [[code(f["resource"]), f["what"], f["since"]] for f in waiting]) + [""]
+              if unmanaged:
+                  out += ["### Not managed by Terraform", "",
+                          "For each one, choose: bring it into the code with an `import` block, delete it, or leave it out below.", ""]
+                  out += table(["Resource", "Where", "Made by", "Since"], [
+                      [code(f["resource"]), code(f"{f['account']} {f['region']}") if f["account"] else SYSTEMS[f["system"]], by(f), f["since"]]
+                      for f in unmanaged]) + [""]
+              return out
+
+
+          def body_of(outside, waiting, unmanaged, unread):
+              example = (unmanaged or outside or waiting)[0]["resource"]
+              out = tables(outside, waiting, unmanaged)
+              out += ["<details><summary>Leave something out</summary>", "", "Add it to `infra/jumpstart.yaml` in a pull request, with the reason. `*` matches anything.", "",
+                      "```yaml", "drift:", "  ignore:", f"    - {{ resource: {json.dumps(example.replace('`', ''))}, reason: \"\" }}", "```", "", "</details>", ""]
+              if unread:
+                  out += [f"<details><summary>{len(unread)} listings couldn't be read</summary>", "", *[f"- {code(u['where'])} {code(u['what'])}: {code(u['why'])}" for u in unread[:30]], "", "</details>", ""]
+              out += [f"Updated {today} by the [nightly check]({os.environ['RUN_URL']}). It closes by itself when nothing is left."]
+              return "\n".join(out)[:60000]
+
+
+          def count(n, one, many):
+              return f"{n} {one if n == 1 else many}"
+
+
+          def headline(outside, waiting, unmanaged):
+              return ", ".join(filter(None, (
+                  outside and f"{len(outside)} changed outside Terraform", waiting and f"{len(waiting)} not applied", unmanaged and f"{len(unmanaged)} not managed by Terraform")))
+
+
+          def tell(outside, waiting, unmanaged, fresh, unread, issue):
+              """Opens, updates or closes the issue. Returns its URL while it is open."""
+              findings = outside + waiting + unmanaged
+              open_ = bool(issue and issue["state"] == "open")
+              if not findings:
+                  if open_ and not unread:
+                      github("POST", f"issues/{issue['number']}/comments", {"body": "Everything matches the code again."})
+                      github("PATCH", f"issues/{issue['number']}", {"state": "closed", "state_reason": "completed"})
+                      return None
+                  return issue["html_url"] if open_ else None
+              title = f"Infrastructure drift: {headline(outside, waiting, unmanaged)}"
+              body = body_of(outside, waiting, unmanaged, unread)
+              if open_:
+                  github("PATCH", f"issues/{issue['number']}", {"title": title, "body": body})
+                  if fresh:
+                      rows = [f"- {code(f['resource'])}{' (' + code(f['account']) + ')' if f.get('account') and 'system' in f else ''}{': ' + by(f) if f['by'] else ''}" for f in fresh[:20]]
+                      mentions = " ".join(f"@{n}" for n in settings["notify"])
+                      more = [f"- and {len(fresh) - 20} more"] if len(fresh) > 20 else []
+                      github("POST", f"issues/{issue['number']}/comments", {"body": "\n".join([f"{mentions} {len(fresh)} new since the last check:".strip(), "", *rows, *more])})
+                  return issue["html_url"]
+              if not fresh:    # closed by hand, and nothing has changed since
+                  github("PATCH", f"issues/{issue['number']}", {"title": title, "body": body})
+                  return issue["html_url"]
+              try:
+                  github("POST", "labels", {"name": LABEL, "color": "D93F0B", "description": "Live infrastructure differs from the code"})
+              except urllib.error.HTTPError as e:
+                  if e.code != 422:    # it exists
+                      raise
+              new = {"title": title, "body": body, "labels": [LABEL], "assignees": settings["notify"][:10]}
+              try:
+                  return github("POST", "issues", new)["html_url"]
+              except urllib.error.HTTPError as e:
+                  if e.code != 422 or not new["assignees"]:
+                      raise
+              # Someone listed can't be assigned here, so they are mentioned.
+              return github("POST", "issues", new | {"assignees": [], "body": " ".join(f"@{n}" for n in settings["notify"]) + "\n\n" + body})["html_url"]
+
+
+          # ---- The run ----------------------------------------------------------------
+          def main():
+              if not re.fullmatch(r"[0-9]{12}", mgmt_id):
+                  sys.exit("::error::No management account ID: pass aws_account_id, or set the repository's AWS_MGMT_ACCOUNT_ID variable.")
+              changes, failed, planned = read_changes()
+              found, unread = [], [{"where": s, "what": "plan", "why": "the plan failed"} for s in failed]
+              stacks = {str(p.parent.relative_to(os.environ["INFRA_DIR"])) for p in pathlib.Path(os.environ["INFRA_DIR"]).rglob("backend.hcl") if ".terraform" not in p.parts}
+              for s in sorted(stacks - planned):
+                  print(f"::notice::{s} wasn't planned in this run, so changes to it aren't checked.")
+              creds_of = {}
+              if settings["unmanaged"]:
+                  with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                      mgmt = sign_in(mgmt_id, config["mgmt_role"])
+                      state = read_state(mgmt)
+                      found, missed, creds_of = scan_aws(mgmt, state, pool)
+                      unread += missed
+                  if config["github_org"] and os.environ["APP_ID"] and os.environ["APP_PRIVATE_KEY"]:
+                      scan_github(state, found, unread)
+                  if config["cloudflare_account"] and os.environ["CLOUDFLARE_API_TOKEN"]:
+                      scan_cloudflare(state, found, unread)
+                  if config["google_admin"] and os.environ["GOOGLE_WANTED"] == "true":
+                      scan_google(state, found, unread)
+
+              every = len(changes) + len(found)
+              changes = [c for c in changes if not ignored(c["resource"], c["attributes"])]
+              found = [f for f in found if not ignored(f["resource"])]
+              left_out = every - len(changes) - len(found)
+
+              issue, before = last_issue(), remembered()
+              # An open issue and no memory: what it lists was already told.
+              told_before = before is not None or not (issue and issue["state"] == "open")
+              before = before or {}
+              outside = [c for c in changes if c["outside"]]
+              pending = [c for c in changes if not c["outside"]]
+              unmanaged = sorted(found, key=lambda f: (f["system"], f["account"] or "", f["type"], f["name"]))
+              seen, fresh, waiting = {}, [], []
+
+              def first_seen(key, f):
+                  k = finger(key)
+                  seen[k] = before.get(k, today)
+                  if k not in before and told_before:
+                      fresh.append(f)
+                  return seen[k]
+
+              for f in outside:
+                  f["since"] = str(first_seen(f"outside|{f['resource']}", f))
+              for f in unmanaged:
+                  f["since"] = str(first_seen(f.key, f))
+              # Pending changes become news once they have waited.
+              for f in pending:
+                  k = finger(f"pending|{f['resource']}")
+                  seen[k] = before.get(k, today)
+                  f["since"] = str(seen[k])
+                  if (today - seen[k]).days >= PENDING_DAYS:
+                      waiting.append(f)
+                      first_seen(f"waiting|{f['resource']}", f)
+              if unread:    # what couldn't be read tonight isn't gone
+                  seen = before | seen
+
+              aws_found = sorted((f for f in unmanaged if f.creds), key=lambda f: f["since"], reverse=True)
+              look_up([(c, False) for c in outside if c["account"]] + [(f, True) for f in aws_found], creds_of)
+
+              public = not github("GET", "").get("private", False)
+              url = None
+              if public:
+                  print("::warning::This repository is public, so no issue lists what was found.")
+              else:
+                  url = tell(outside, waiting, unmanaged, fresh, unread, issue)
+
+              summary = headline(outside, waiting, unmanaged) or "Everything matches the code"
+              print(f"{summary}; {len(pending)} waiting to be applied, {left_out} left out, {len(unread)} not readable")
+              with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+                  f.write(f"## {summary}\n\n" + (f"[The issue]({url})\n\n" if url else ""))
+                  if not public:
+                      f.write("\n".join(tables(outside, waiting, unmanaged)) + "\n")
+                      f.write("".join(f"- Not readable: {code(u['where'])} {code(u['what'])}: {code(u['why'])}\n" for u in unread))
+              (work / "drift.json").write_text(json.dumps({
+                  "version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "run": os.environ["RUN_URL"], "repo": repo, "commit": os.environ["SHA"],
+                  "issue": url, "outside": len(outside), "pending": len(pending), "waiting": len(waiting), "unmanaged": len(unmanaged), "ignored": left_out,
+                  "checked_unmanaged": settings["unmanaged"],
+                  "changes": [] if public else [{k: c[k] for k in ("stack", "address", "type", "what", "attributes", "outside", "since", "by", "at", "did")} for c in (outside + pending)[:LISTED]],
+                  "resources": [] if public else [dict(f) for f in unmanaged[:LISTED]], "unread": [] if public else unread[:100]}, indent=1) + "\n")
+              # Last, so a run that failed on the way tells the news next time.
+              (work / "seen.json").write_text(json.dumps({k: str(d) for k, d in seen.items()}))
+              for u in unread:
+                  print(f"::warning title=Not checked::{u['where']} {u['what']}: {u['why']}".replace("\n", " "))
+              if outside:
+                  print(f"::error title=Drift::{count(len(outside), 'resource was', 'resources were')} changed outside Terraform. See {url or 'the job summary'}.")
+              if failed:
+                  print(f"::error title=Plan failed::{', '.join(failed)}")
+              sys.exit(1 if outside or failed else 0)
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (Problem, urllib.error.URLError) as e:
+                  sys.exit(f"::error title=Drift report::{why(e) if isinstance(e, urllib.error.URLError) else e}")
+          PY
+
+      # For Jumpstart's app.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.config.outputs.mode == 'managed' }}
+        with:
+          name: jumpstart-drift
+          path: ${{ runner.temp }}/drift/drift.json
+          retention-days: 14
+          if-no-files-found: ignore

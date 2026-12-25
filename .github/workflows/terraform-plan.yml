@@ -6,7 +6,8 @@
 #   plan  one job per stack, signed in with read-only roles through GitHub
 #         OIDC
 #
-# Also finds drift (fail_on_changes), and shows what a release will change
+# Also finds drift (keep_changes with drift-report.yml, or fail_on_changes to
+# only fail), and shows what a release will change
 # (only_envs, ref). Safe to cancel: plans take no state lock.
 # Inputs and secrets: docs/workflows.md
 name: terraform-plan
@@ -48,6 +49,10 @@ on:
         default: "1.17.2"
       fail_on_changes:
         description: Fail when any stack has changes. For scheduled drift checks.
+        type: boolean
+        default: false
+      keep_changes:
+        description: Keep each stack's changes for drift-report in the same run, as an artifact with addresses and attribute names but no values. Doesn't fail on them.
         type: boolean
         default: false
       comment_on_pr:
@@ -370,7 +375,9 @@ jobs:
           terraform -chdir="$STACK_DIR" plan -no-color -lock=false -detailed-exitcode -out=tfplan > "$RUNNER_TEMP/plan.log" 2>&1
           code=$?
           cat "$RUNNER_TEMP/plan.log"
+          kept="$RUNNER_TEMP/changes-${STACK//\//--}.json"
           if [ "$code" -eq 1 ]; then
+            jq -n --arg stack "$STACK" '{stack: $stack, outcome: "failed", changes: []}' > "$kept"
             echo "outcome=failed" >> "$GITHUB_OUTPUT"
             exit 1
           fi
@@ -381,6 +388,26 @@ jobs:
             "add=\(map(select(. == "create")) | length) change=\(map(select(. == "update")) | length) replace=\(map(select(. == "delete,create" or . == "create,delete")) | length) destroy=\(map(select(. == "delete")) | length)"' \
             "$RUNNER_TEMP/plan.json" | tr ' ' '\n' >> "$GITHUB_OUTPUT"
           jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | .address' "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/deletes.txt"
+          # What drift-report reads: names only, never values. outside: what
+          # the change undoes was done outside Terraform.
+          jq --arg stack "$STACK" '
+            def differ($a; $b): [(($a // {}) + ($b // {}) | keys[]) as $k | select(($a // {})[$k] != ($b // {})[$k]) | $k];
+            (reduce .resource_drift[]? as $d ({}; .[$d.address] = {actions: $d.change.actions, attributes: differ($d.change.before; $d.change.after)})) as $moved |
+            {stack: $stack, outcome: "planned", changes: [.resource_changes[]? |
+              select(.change.actions | . != ["no-op"] and . != ["read"]) |
+              (differ(.change.before; .change.after) + ((.change.after_unknown // {}) | if type == "object" then [to_entries[] | select(.value == true) | .key] else [] end) | unique) as $attributes |
+              # What only follows from the change (latest_deployment) says less.
+              ((.change.after // {}) as $after | (.change.after_unknown // {}) as $new |
+                [$attributes[] | select(($new | type) != "object" or $new[.] != true or $after[.] != null)]) as $known |
+              ($moved[.address] // null) as $m |
+              {address, type, actions: .change.actions,
+               attributes: (if .change.actions == ["update"] then (if $known == [] then $attributes else $known end) else [] end),
+               outside: ($m != null and ((.change.actions != ["update"]) or ($m.attributes - ($m.attributes - $attributes) | length > 0)))}
+              + (if (.type | startswith("aws_")) then
+                  ((.change.before // {}) as $b | ($b.arn // null) as $arn | ($b.id // null) as $id |
+                    {arn: (if ($arn | type) == "string" then $arn else null end), id: (if ($id | type) == "string" then $id else null end)})
+                else {} end)]}' \
+            "$RUNNER_TEMP/plan.json" > "$kept"
           rm -f "$RUNNER_TEMP/plan.json"
           echo "outcome=$([ "$code" -eq 2 ] && echo changes || echo none)" >> "$GITHUB_OUTPUT"
 
@@ -440,6 +467,20 @@ jobs:
           else
             gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
           fi
+
+      - name: Artifact name
+        id: kept
+        if: ${{ !cancelled() && inputs.keep_changes && steps.plan.outputs.outcome != '' }}
+        run: echo "name=${STACK//\//--}" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the changes for drift-report
+        if: ${{ !cancelled() && steps.kept.outputs.name != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jumpstart-changes-${{ steps.kept.outputs.name }}
+          path: ${{ runner.temp }}/changes-${{ steps.kept.outputs.name }}.json
+          retention-days: 14
+          overwrite: true   # a re-run replaces its own
 
       - name: Fail on drift
         if: inputs.fail_on_changes && steps.plan.outputs.outcome == 'changes'
