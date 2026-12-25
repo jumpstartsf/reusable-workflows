@@ -40,6 +40,7 @@ jobs:
   [jumpstart-evidence](#jumpstart-evidenceyml) ·
   [jumpstart-evidence-export](#jumpstart-evidence-exportyml) ·
   [sandbox-cleanup](#sandbox-cleanupyml) ·
+  [drift-report](#drift-reportyml) ·
   [runner-fallback](#runner-fallbackyml)
 
 ## Inputs most workflows take
@@ -66,7 +67,7 @@ leave out runs on the workflow's `runner` input.
 | --- | --- | --- |
 | `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `semver-release`, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
 | `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
-| `terraform` | `terraform-apply`, `sandbox-cleanup`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
+| `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build` and `image-rescan`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
@@ -101,7 +102,8 @@ request to show what production will get.
 | `only_envs` | `""` | Plan only these environments' stacks; foundation stacks are left out. For a release |
 | `ref` | `""` | Commit, branch or tag to plan. Empty plans the commit the run is on. For drift in production, pass the latest release tag |
 | `terraform_version` | `1.17.2` | |
-| `fail_on_changes` | `false` | Nightly drift check |
+| `fail_on_changes` | `false` | Fail when a plan has changes |
+| `keep_changes` | `false` | Nightly drift check: keep what each plan would change for [drift-report](#drift-reportyml), as an artifact with names and no values |
 | `comment_on_pr` | `true` | One comment per stack, edited in place |
 | `scan_fail_on` | `CRITICAL` | `HIGH`, `MEDIUM`, or `""` to report only |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity` |
@@ -474,6 +476,55 @@ Nothing is deleted without a warning, or on a night when part of an account
 can't be read. The artifact `jumpstart-sandbox` (14 days) lists what is in each
 account, what goes next and what went; it isn't written with
 `jumpstart.mode: self-managed`.
+
+Permissions: `contents: read`, `id-token: write`, `issues: write`.
+
+### drift-report.yml
+
+Tells people when live infrastructure and the code no longer match
+([how it works, and what to do about a finding](https://github.com/jumpstartsf/modules/blob/main/docs/drift.md)).
+It runs after the night's plans and looks for two things:
+
+- **Changed outside Terraform**, from the plans that `terraform-plan` kept
+  with `keep_changes: true`.
+- **Not managed by Terraform**: what exists in the organization's AWS
+  accounts, GitHub organization, Cloudflare account and Google directory but
+  is in no Terraform state.
+
+Both go in one GitHub issue, labelled `infra-drift` and assigned to
+`drift.notify`, with who did it where CloudTrail knows. New findings add a
+comment. The issue closes by itself when nothing is left.
+
+```yaml
+jobs:
+  drift:
+    uses: jumpstartsf/reusable-workflows/.github/workflows/terraform-plan.yml@v1
+    permissions: { contents: read, id-token: write, pull-requests: write }
+    with: { keep_changes: true, comment_on_pr: false }
+
+  drift-report:
+    needs: drift
+    if: ${{ !cancelled() }}
+    uses: jumpstartsf/reusable-workflows/.github/workflows/drift-report.yml@v1
+    permissions: { contents: read, id-token: write, issues: write }
+```
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `aws_account_id` | `""` | Management account ID. Empty uses the `AWS_MGMT_ACCOUNT_ID` variable |
+| `gcp_workload_identity_provider`, `gcp_service_account` | `""` | As for the identity stack's plan. Empty leaves Google out |
+| `terraform_version` | `"1.17.2"` | For reading the config |
+| `runner` | `ubuntu-24.04` | |
+
+Secrets, all optional and **read-only**, the ones the plans get:
+`cloudflare_api_token`, `github_app_id`, `github_app_installation_id` and
+`github_app_private_key`. Without one, that system isn't scanned.
+
+The job fails when something was changed outside Terraform or a plan failed.
+Unmanaged resources, and merged code that has waited a week to be applied,
+only open the issue. The artifact `jumpstart-drift` (14 days) holds the same
+list for Jumpstart's app; it isn't written with `jumpstart.mode: self-managed`.
 
 Permissions: `contents: read`, `id-token: write`, `issues: write`.
 

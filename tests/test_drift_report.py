@@ -385,13 +385,13 @@ class Saas(unittest.TestCase):
         cf, ok = "https://api.cloudflare.com/client/v4", lambda *rows: {"result": list(rows), "result_info": {"total_pages": 1}}
         w.web = {f"{cf}/accounts/cf/{r}": ok() for r in ("cfd_tunnel", "access/groups", "access/policies", "workers/scripts", "storage/kv/namespaces", "d1/database")} | {
             f"{cf}/zones": ok({"id": "z1", "name": "acme.example"}),
-            f"{cf}/zones/z1/dns_records": ok({"id": "r1", "name": "acme.example", "type": "A"}, {"id": "r2", "name": "old.acme.example", "type": "CNAME"},
+            f"{cf}/zones/z1/dns_records": ok({"id": "r1", "name": "acme.example", "type": "A"}, {"id": "r2", "name": "old.acme.example", "type": "CNAME"}, {"id": "r3", "name": "acme.example", "type": "TXT", "content": "\"site-verification=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""},
                                              {"id": "r3", "name": "acme.example", "type": "MX", "meta": {"email_routing": True}}),
             f"{cf}/accounts/cf/pages/projects": ok({"name": "site", "id": "uuid"}, {"name": "test-site"}),
             f"{cf}/accounts/cf/access/apps": ok({"id": "a", "name": "App Launcher", "type": "app_launcher"}),
             f"{cf}/accounts/cf/members": ok({"id": "m1", "user": {"email": "kim@acme.example"}}, {"id": "m2", "user": {"email": "root@acme.example"}}, {"id": "m3", "user": {"email": "eve@acme.example"}})}
         report = w.night()
-        self.assertEqual([r["resource"] for r in report["resources"]], ["cloudflare_account_member/eve@acme.example", "cloudflare_dns_record/old.acme.example (CNAME)", "cloudflare_pages_project/test-site"])
+        self.assertEqual([r["resource"] for r in report["resources"]], ["cloudflare_account_member/eve@acme.example", "cloudflare_dns_record/acme.example (TXT site-verification=aaaaaaaaaaaaaaaaaaaaaa…)", "cloudflare_dns_record/old.acme.example (CNAME)", "cloudflare_pages_project/test-site"])
         self.assertEqual([(u["what"], u["why"]) for u in report["unread"]], [("R2 buckets", "HTTP 403")])
 
 
@@ -417,7 +417,7 @@ class Plan(unittest.TestCase):
                 {"address": "aws_vpc.v", "type": "aws_vpc", "change": {"actions": ["no-op"], "before": {}, "after": {}}}]})
         self.assertNotIn("hunter2", json.dumps(kept))
         self.assertEqual({c["address"]: (c["attributes"], c["outside"]) for c in kept["changes"]}, {
-            "aws_sqs_queue.q": (["delay"], True), "aws_lambda_function.f": (["memory", "modified", "version"], True),
+            "aws_sqs_queue.q": (["delay"], True), "aws_lambda_function.f": (["memory", "modified"], True),
             "aws_sns_topic.t": ([], True), "random_password.p": ([], False)})
         self.assertEqual((kept["changes"][0]["arn"], "id" in kept["changes"][3]), ("arn:q", False))
 

@@ -192,7 +192,7 @@ class Cancel(unittest.TestCase):
         folder = job.root / "infra" / "a"
         subprocess.run(["terraform", f"-chdir={folder}", "init", "-backend-config=backend.hcl"], env=job.env,
                        check=True, capture_output=True)
-        self.assertEqual(job.step(self.plan, STACK_DIR=str(folder)), 0, job.log())
+        self.assertEqual(job.step(self.plan, STACK="a", STACK_DIR=str(folder)), 0, job.log())
         self.assertIn("outcome=changes", (job.root / "output").read_text())
         self.assertEqual(job.calls("LOCK"), [])
 

@@ -396,9 +396,12 @@ jobs:
             {stack: $stack, outcome: "planned", changes: [.resource_changes[]? |
               select(.change.actions | . != ["no-op"] and . != ["read"]) |
               (differ(.change.before; .change.after) + ((.change.after_unknown // {}) | if type == "object" then [to_entries[] | select(.value == true) | .key] else [] end) | unique) as $attributes |
+              # What only follows from the change (latest_deployment) says less.
+              ((.change.after // {}) as $after | (.change.after_unknown // {}) as $new |
+                [$attributes[] | select(($new | type) != "object" or $new[.] != true or $after[.] != null)]) as $known |
               ($moved[.address] // null) as $m |
               {address, type, actions: .change.actions,
-               attributes: (if .change.actions == ["update"] then $attributes else [] end),
+               attributes: (if .change.actions == ["update"] then (if $known == [] then $attributes else $known end) else [] end),
                outside: ($m != null and ((.change.actions != ["update"]) or ($m.attributes - ($m.attributes - $attributes) | length > 0)))}
               + (if (.type | startswith("aws_")) then
                   ((.change.before // {}) as $b | ($b.arn // null) as $arn | ($b.id // null) as $id |

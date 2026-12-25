@@ -111,6 +111,7 @@ Every input, secret and permission is in [docs/workflows.md](docs/workflows.md).
 | [`jumpstart-report`](docs/workflows.md#jumpstart-reportyml) | Writes a nightly status report on Google, Cloudflare and SOC 2 |
 | [`jumpstart-evidence`](docs/workflows.md#jumpstart-evidenceyml) | Saves a nightly SOC 2 evidence snapshot that nobody can change |
 | [`jumpstart-evidence-export`](docs/workflows.md#jumpstart-evidence-exportyml) | Exports that evidence for an auditor, by date range |
+| [`drift-report`](docs/workflows.md#drift-reportyml) | Opens a GitHub issue when something was changed outside Terraform or isn't managed by it |
 | [`sandbox-cleanup`](docs/workflows.md#sandbox-cleanupyml) | Deletes old resources in people's AWS sandbox accounts, after a warning |
 | [`runner-fallback`](docs/workflows.md#runner-fallbackyml) | Moves waiting jobs to GitHub's runners when your own machines are busy or off |
 

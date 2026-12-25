@@ -411,7 +411,7 @@ jobs:
 
               def __init__(self, name, account_id, creds, state):
                   self.name, self.id, self.creds, self.state = name, account_id, creds, state
-                  self.found, self.unread = [], []
+                  self.found, self.unread, self.seen = [], [], 0
                   self.stacks = set()        # what CloudFormation stacks made
                   self.quiet_vpcs = set()    # default VPCs, and unmanaged ones, which are listed whole
 
@@ -465,6 +465,7 @@ jobs:
                           continue
                       if kind == "aws_route53_zone":
                           name = name.lstrip("/")
+                      self.seen += 1
                       arn = arn_field.format(p=partition, r=region, a=self.id, id=name) if "{" in arn_field else x.get(arn_field)
                       if self.managed(arn, name):
                           continue
@@ -573,7 +574,7 @@ jobs:
               for step in (1, 2):
                   list(pool.map(lambda j: j[0].attempt(j[1], j[2], lambda: j[3](j[2])), [(p[0], *job) for p in plans for job in p[step]]))
               for a in accounts:
-                  print(f"{a.name}: {len(a.found)} unmanaged, {len(a.unread)} not readable")
+                  print(f"{a.name}: {a.seen} resources listed besides IAM and KMS, {len(a.found)} unmanaged, {len(a.unread)} not readable")
                   found += a.found
                   unread += a.unread
               return found, unread, {a.id: a.creds for a in accounts}
@@ -731,11 +732,17 @@ jobs:
               own = lambda route: lambda: fetch(f"{base}/accounts/{account}/{route}", token).get("result") or []
               mine = part(unread, where, "zones", lambda: pages(f"zones?account.id={account}")) or []
               listing("zones", "cloudflare_zone", lambda: mine)
+              def record(r):
+                  """A name can have several TXT records; DNS is public, so say which."""
+                  text = str(r.get("content") or "").strip('"')
+                  which = f" {text[:40]}{'…' if len(text) > 40 else ''}" if r["type"] == "TXT" and text else ""
+                  return f"{r['name']} ({r['type']}{which})"
+
               for z in mine:
                   if z["id"] in known("cloudflare_zone"):
                       # Email Routing's own records are locked in the dashboard too.
                       listing(f"{z['name']}: DNS records", "cloudflare_dns_record", lambda: pages(f"zones/{z['id']}/dns_records", 100),
-                              name=lambda r: f"{r['name']} ({r['type']})", skip=lambda r: (r.get("meta") or {}).get("email_routing") or (r.get("meta") or {}).get("read_only"))
+                              name=record, skip=lambda r: (r.get("meta") or {}).get("email_routing") or (r.get("meta") or {}).get("read_only"))
               listing("Pages projects", "cloudflare_pages_project", lambda: pages(f"accounts/{account}/pages/projects", 10), ident="name")
               listing("tunnels", "cloudflare_zero_trust_tunnel_cloudflared", lambda: pages(f"accounts/{account}/cfd_tunnel?is_deleted=false"))
               # Cloudflare makes the app launcher and the WARP sign-in itself.
