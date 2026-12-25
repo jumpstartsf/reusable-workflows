@@ -1,10 +1,12 @@
-# Plans every Terraform stack under infra/ on a pull request, and comments each
-# plan on it.
+# Plans every Terraform stack under infra/ on a pull request, and comments what
+# it changes: one report for all of them, and each changed stack's full plan.
 #
-#   scan  checks the Terraform for misconfigurations and committed secrets,
-#         with no credentials
-#   plan  one job per stack, signed in with read-only roles through GitHub
-#         OIDC
+#   scan    checks the Terraform for misconfigurations and committed secrets,
+#           with no credentials
+#   plan    one job per stack, signed in with read-only roles through GitHub
+#           OIDC
+#   report  who gains or loses access, which protections come or go, and what
+#           is added, changed or deleted, in plain words
 #
 # Also finds drift (keep_changes with drift-report.yml, or fail_on_changes to
 # only fail), and shows what a release will change
@@ -56,7 +58,7 @@ on:
         type: boolean
         default: false
       comment_on_pr:
-        description: Post or update one comment per stack on the pull request.
+        description: Comment on the pull request what it changes, in plain words, with each changed stack's full plan in a comment of its own.
         type: boolean
         default: true
       scan_fail_on:
@@ -114,6 +116,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     outputs:
       list: ${{ steps.find.outputs.list }}
+      key: ${{ steps.find.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,6 +128,7 @@ jobs:
           STACKS: ${{ inputs.stacks }}
           SKIP_ENVS: ${{ inputs.skip_envs }}
           ONLY_ENVS: ${{ inputs.only_envs }}
+          WORKFLOW: ${{ github.workflow }}
         run: |
           set -euo pipefail
           if [ -n "$STACKS" ]; then
@@ -153,6 +157,9 @@ jobs:
           json=$(printf '%s' "$kept" | jq -R . | jq -cs 'map(select(length > 0))')
           echo "list=$json" >> "$GITHUB_OUTPUT"
           echo "Stacks: $json"
+          # Tells this call's report from another's on the same pull request.
+          key=$(printf '%s\n' "$WORKFLOW" "$INFRA_DIR" "$STACKS" "$SKIP_ENVS" "$ONLY_ENVS" | sha256sum)
+          echo "key=${key:0:12}" >> "$GITHUB_OUTPUT"
 
   scan:
     name: Scan Terraform and secrets
@@ -248,6 +255,23 @@ jobs:
       GITHUB_APP_ID: ${{ secrets.github_app_id }}
       GITHUB_APP_INSTALLATION_ID: ${{ secrets.github_app_installation_id }}
     steps:
+      # Posted before the plans, so it sits above them.
+      - name: Hold the report's place
+        if: strategy.job-index == 0 && inputs.comment_on_pr && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          KEY: ${{ needs.stacks.outputs.key }}
+        run: |
+          set -euo pipefail
+          marker="<!-- jumpstart-report:$KEY -->"
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
+            jq -r --arg m "$marker" '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m))) | .id')
+          if [ -z "$ids" ]; then
+            printf '%s\n' "$marker" "### ⏳ Planning" "" "What this changes shows up here when every plan is done." > "$RUNNER_TEMP/report.md"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$RUNNER_TEMP/report.md" > /dev/null
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -455,6 +479,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          OUTCOME: ${{ steps.plan.outputs.outcome }}
         run: |
           set -euo pipefail
           marker="<!-- jumpstart-plan:$STACK -->"
@@ -464,9 +489,793 @@ jobs:
           id=${ids%%$'\n'*}
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
-          else
+          elif [ "$OUTCOME" != none ]; then   # the report lists stacks with no changes
             gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
           fi
+
+      # What was merged earlier and isn't applied yet shows in the plan too. The
+      # same stack's plan on the base branch tells it apart.
+      - name: Find the base branch's commit
+        id: base
+        if: ${{ !cancelled() && inputs.comment_on_pr && github.event_name == 'pull_request' && inputs.ref == '' && steps.plan.outputs.outcome == 'changes' }}
+        run: |
+          set -euo pipefail
+          # A pull request runs on its merge commit, whose first parent is the base.
+          mapfile -t parents < <(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p')
+          if [ "${#parents[@]}" -eq 2 ]; then echo "commit=${parents[0]}" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !cancelled() && steps.base.outputs.commit != '' }}
+        with:
+          persist-credentials: false
+          ref: ${{ steps.base.outputs.commit }}
+          path: .jumpstart-base
+
+      - name: Read what changes
+        id: report
+        if: ${{ !cancelled() && inputs.comment_on_pr && github.event_name == 'pull_request' && steps.plan.outputs.outcome != '' }}
+        env:
+          OUTCOME: ${{ steps.plan.outputs.outcome }}
+          CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+          KEY: ${{ needs.stacks.outputs.key }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/describe.py" <<'PY'
+          """What a plan changes, in plain words: who gains or loses access, which
+          protections come or go, and what else is added, changed or deleted.
+
+              describe.py STACK CONFIG HEAD [BASE]
+
+          CONFIG is jumpstart.yaml. HEAD and BASE are stack folders that hold a tfplan.
+          BASE is the same stack on the branch the pull request merges into: it tells
+          what this pull request changes apart from what was merged earlier and isn't
+          applied yet. A BASE folder that doesn't exist is a new stack.
+
+          Access is compared over the whole stack, not one resource at a time, so a rule
+          that only moves to another resource is no change. Values Terraform marks as
+          sensitive are never printed."""
+          import collections, json, pathlib, re, subprocess, sys
+
+          LATER, SECRET = "(known after apply)", "(sensitive)"
+          ANYONE = "**Anyone on the internet**"
+          GITHUB = "token.actions.githubusercontent.com"
+
+
+          # ---- Reading a plan ---------------------------------------------------------
+          def load(folder):
+              if not pathlib.Path(folder).exists():
+                  return {}
+              return json.loads(subprocess.run(["terraform", f"-chdir={folder}", "show", "-json", "tfplan"], check=True, stdout=subprocess.PIPE).stdout)
+
+
+          def seen(value, unknown=None, sensitive=None):
+              """The value, with a note in place of what is secret or only known later."""
+              if unknown is True:
+                  return LATER
+              if sensitive is True:
+                  return SECRET
+              if isinstance(value, list):
+                  u, s = (x if isinstance(x, list) else [] for x in (unknown, sensitive))
+                  return [seen(v, u[i] if i < len(u) else None, s[i] if i < len(s) else None) for i, v in enumerate(value)]
+              if isinstance(value, dict):
+                  u, s = (x if isinstance(x, dict) else {} for x in (unknown, sensitive))
+                  return {k: seen(value.get(k), u.get(k), s.get(k)) for k in [*value, *(k for k in u if u[k] and k not in value)]}
+              return value
+
+
+          class Resource:
+              # Copies of what other resources set. They count only when this resource
+              # itself changes them.
+              COPIES = ("policy", "acl", "ingress", "egress", "inline_policy", "managed_policy_arns")
+
+              def __init__(self, r):
+                  c = r["change"]
+                  self.kind, self.address, self.module, self.key, actions = r["type"], r["address"], r.get("module_address", ""), r.get("index"), c["actions"]
+                  self.action = "replace" if len(actions) > 1 else {
+                      "create": "add", "update": "change", "delete": "delete", "forget": "forget"}.get(actions[0], "import" if c.get("importing") else None)
+                  self.because = sorted({str(p[0]) for p in c.get("replace_paths") or [] if p})
+                  self.before = seen(c.get("before"), None, c.get("before_sensitive"))
+                  self.after = None if self.action in ("delete", "forget") else seen(c.get("after"), c.get("after_unknown"), c.get("after_sensitive"))
+                  for k in () if self.kind.endswith("_policy") or not self.after else self.COPIES:
+                      if self.after.get(k) == LATER or self.before and self.before.get(k) == self.after.get(k):
+                          self.after.pop(k, None)
+                          (self.before or {}).pop(k, None)
+
+
+          def resources(plan):
+              found = [Resource(r) for r in plan.get("resource_changes") or [] if r["mode"] == "managed" and r["change"]["actions"] != ["read"]]
+              point = pointers(plan, {r.address: r for r in found})
+              for r in found:
+                  for k, v in (r.after or {}).items():
+                      if v == LATER and re.fullmatch("(.*_)?(id|arn|name|role|user|group|bucket|repository)", k):
+                          r.after[k] = point(r, k)
+              return found
+
+
+          def pointers(plan, found):
+              """A function that names the resource an attribute points to, going by the
+              code's references, for IDs that only exist after the apply."""
+              bare = lambda address: re.sub(r"\[[^\]]*\]", "", address)
+              written, by = {}, collections.defaultdict(list)
+              for r in found.values():
+                  by[bare(r.address)].append(r)
+
+              def walk(module, at):
+                  written.update({at + r["address"]: r.get("expressions") or {} for r in module.get("resources") or []})
+                  written.update({f"{at}output.{n}": o.get("expression") for n, o in (module.get("outputs") or {}).items()})
+                  for name, call in (module.get("module_calls") or {}).items():
+                      written.update({f"{at}module.{name}.var.{k}": e for k, e in (call.get("expressions") or {}).items()})
+                      walk(call.get("module") or {}, f"{at}module.{name}.")
+
+              def follow(expression, at):
+                  targets = set()
+                  for ref in map(bare, expression.get("references") or []) if isinstance(expression, dict) else ():
+                      a, b, c = (ref.split(".") + ["", ""])[:3]
+                      if a == "var":
+                          targets |= follow(written.get(f"{at}var.{b}"), re.sub(r"module\.[^.]+\.$", "", at))
+                      elif a == "module":
+                          targets |= follow(written.get(f"{at}module.{b}.output.{c}"), f"{at}module.{b}.")
+                      elif f"{at}{a}.{b}" in by:
+                          targets.add(f"{at}{a}.{b}")
+                  return targets
+
+              def point(r, attribute):
+                  address = bare(r.address)
+                  expression = (written.get(address) or {}).get(attribute)
+                  targets = follow(expression, address[:len(address) - len(".".join(address.split(".")[-2:]))])
+                  some = by[targets.pop()] if len(targets) == 1 else []
+                  # Of several copies, the one in the same copy of the module.
+                  if len(some) > 1:
+                      some = [t for t in some if f"{t.module}.".startswith(f"{r.module}.") or f"{r.module}.".startswith(f"{t.module}.")]
+                  if len(some) > 1 and {"each.key", "count.index"} & set(expression["references"]):
+                      some = [t for t in some if t.key == r.key]
+                  return title(some[0]) or LATER if len(some) == 1 else LATER
+
+              walk((plan.get("configuration") or {}).get("root_module") or {}, "")
+              return point
+
+
+          def names(plan):
+              """IDs and ARNs -> the names people know, from everything the plan has read."""
+              found = {}
+
+              def add(v):
+                  for x in v if isinstance(v, list) else ():
+                      add(x)
+                  if not isinstance(v, dict):
+                      return
+                  known = {k: x for k, x in v.items() if isinstance(x, str) and x not in ("", LATER, SECRET)}
+                  name = next((known[k] for k in ("user_name", "primary_email", "display_name", "name", "email") if k in known), None)
+                  for k in ("id", "arn", "user_id", "group_id"):
+                      if name and len(known.get(k, "")) > 5:
+                          found.setdefault(known[k], name)
+                  for k, x in v.items():
+                      # account_ids and the like: name -> account ID.
+                      if k in known and re.fullmatch(r"\d{12}", x) and not k.endswith("id"):
+                          found.setdefault(x, k)
+                      add(x)
+
+              def walk(module):
+                  for r in module.get("resources") or []:
+                      add(seen(r.get("values"), None, r.get("sensitive_values")))
+                  for m in module.get("child_modules") or []:
+                      walk(m)
+
+              for r in plan.get("resource_changes") or []:
+                  for side in ("before", "after"):
+                      add(seen(r["change"].get(side), None, r["change"].get(f"{side}_sensitive")))
+              walk(((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {})
+              return found
+
+
+          # ---- Words ------------------------------------------------------------------
+          def code(value, limit=110):
+              """As Markdown code, so a value can't add links, mentions or lines of its own."""
+              text = re.sub(r"\s+", " ", str(value)).replace("`", "'").strip() or " "
+              return f"`{text if len(text) <= limit else text[:limit - 1] + '…'}`"
+
+
+          def some(items, limit=4):
+              items = list(items)
+              return ", ".join(items[:limit]) + (f" and {len(items) - limit} more" if len(items) > limit else "")
+
+
+          def many(x):
+              return x if isinstance(x, list) else [] if x is None else [x]
+
+
+          def first(x):
+              """Terraform writes a single nested block as a list of one."""
+              return next((v for v in many(x) if isinstance(v, dict)), {})
+
+
+          def tail(arn):
+              return str(arn).split("/")[-1]
+
+
+          def strong(name):
+              """Whether a role, group or policy is an admin's, going by its name."""
+              return bool(re.search(r"admin|owner|root|super|break.?glass|poweruser|fullaccess", str(name), re.I))
+
+
+          WORDS = {
+              "acm": "ACM", "api": "API", "cloudformation": "CloudFormation", "appautoscaling": "autoscaling", "cloudfront": "CloudFront", "cloudtrail": "CloudTrail", "cloudwatch": "CloudWatch",
+              "db": "database", "dns": "DNS", "dynamodb": "DynamoDB", "ec2": "EC2", "ecr": "ECR", "ecs": "ECS", "eip": "Elastic IP", "elasticache": "ElastiCache",
+              "guardduty": "GuardDuty", "iam": "IAM", "identitystore": "sign-in", "kms": "KMS", "lambda": "Lambda", "lb": "load balancer", "nat": "NAT",
+              "rds": "RDS", "s3": "S3", "secretsmanager": "Secrets Manager", "sns": "SNS", "sqs": "SQS", "ssoadmin": "Identity Center", "vpc": "VPC", "wafv2": "WAF",
+          }
+
+
+          def label(kind):
+              """aws_ecs_service -> ECS service; github_repository -> GitHub repository"""
+              provider, _, rest = kind.partition("_")
+              start = {"aws": "", "github": "GitHub ", "cloudflare": "Cloudflare ", "googleworkspace": "Google ", "google": "Google Cloud "}.get(provider, provider + " ")
+              return (start + " ".join(WORDS.get(w, w) for w in rest.split("_"))).strip()
+
+
+          def title(r):
+              v = {k: x for k, x in (r.after or r.before or {}).items() if isinstance(x, str) and x not in ("", LATER, SECRET)}
+              if r.kind.startswith("github_") and "repository" in v:
+                  return "/".join(v[k] for k in ("repository", "environment", "variable_name", "secret_name", "name", "title") if k in v)
+              for k in ("name", "bucket", "identifier", "cluster_identifier", "replication_group_id", "function_name", "family", "alarm_name",
+                        "domain_name", "domain", "display_name", "user_name", "primary_email", "email", "title"):
+                  if k in v:
+                      return v[k]
+              return r.key if isinstance(r.key, str) else re.sub(r"^(this|main)$|\[\d+\]$", "", r.address.split(".")[-1])
+
+
+          # ---- What a policy says -----------------------------------------------------
+          def statements(doc):
+              """A policy's statements, or None when they can't be read."""
+              try:
+                  doc = json.loads(doc) if isinstance(doc, str) else doc
+                  return [s for s in many(doc["Statement"]) if isinstance(s, dict)]
+              except (ValueError, KeyError, TypeError):
+                  return None
+
+
+          def when(conditions):
+              """{"StringNotEquals": {"aws:SourceVpc": "vpc-1"}} -> aws:SourceVpc isn't vpc-1"""
+              out = []
+              for op, keys in sorted((conditions or {}).items()):
+                  word = "isn't" if "Not" in op else "is" if re.search(r"Equals|Like|Bool|Arn|IpAddress", op) else op
+                  out += [f"{k} {word} {' or '.join(sorted(map(str, many(v))))}" for k, v in sorted(keys.items())]
+              return " and ".join(out)
+
+
+          def only(condition):
+              return f", only if {code(condition, 160)}" if condition else ""
+
+
+          def workflow(subject):
+              """repo:acme/app:environment:prod -> GitHub Actions in acme/app, environment prod"""
+              m = re.fullmatch(r"repo:([^:]+):(.+)", str(subject))
+              if not m:
+                  return f"GitHub Actions {code(subject)}", True
+              repo, run = m.groups()
+              where = "any pull request" if run == "pull_request" else "any run" if run == "*" else code(run)
+              for start, word in (("environment:", "environment"), ("ref:refs/heads/", "branch"), ("ref:refs/tags/", "tags")):
+                  if run.startswith(start):
+                      where = f"{word} {code(run[len(start):])}"
+              return f"GitHub Actions in {code(repo)}, {where}", "*" in repo or run in ("*", "environment:*", "ref:*", "ref:refs/heads/*")
+
+
+          # Conditions that narrow a policy open to everyone.
+          NARROW = re.compile(r"aws:(principal|source(account|arn|org|vpc|ip)|calledvia|viaaws)|kms:(calleraccount|viaservice)", re.I)
+
+
+          def principals(s, known):
+              """Who a statement names: (who, whether that is too wide, the conditions left to print)."""
+              conditions = {op: dict(keys) for op, keys in (s.get("Condition") or {}).items()}
+              p = s.get("Principal")
+              if "NotPrincipal" in s:
+                  return [("**Everyone** but the ones it lists", True, conditions)]
+              if p == "*" or isinstance(p, dict) and many(p.get("AWS")) == ["*"]:
+                  if any(k.lower() == "aws:principalorgid" for op in conditions if "Not" not in op for k in conditions[op]):
+                      left = {op: {k: v for k, v in keys.items() if k.lower() != "aws:principalorgid"} for op, keys in conditions.items()}
+                      return [("Every account in the AWS organization", False, left)]
+                  return [("**Anyone**", not any(NARROW.match(k) for keys in conditions.values() for k in keys), conditions)]
+              out = []
+              for kind, values in (p.items() if isinstance(p, dict) else ()):
+                  for value in map(str, many(values)):
+                      account = re.fullmatch(r"(?:arn:[^:]+:iam::)?(\d{12})(?::root)?", value)
+                      arn = re.fullmatch(r"arn:[^:]+:(?:iam|sts)::([^:]*):([a-z-]+)/(.+)", value)
+                      if kind == "Federated" and GITHUB in value + str(conditions):
+                          subjects, left = [], {}
+                          for op, keys in conditions.items():
+                              for k, v in keys.items():
+                                  if k == f"{GITHUB}:sub" and "Not" not in op:
+                                      subjects += many(v)
+                                  elif k != f"{GITHUB}:aud":
+                                      left.setdefault(op, {})[k] = v
+                          out += [(*workflow(x), left) for x in subjects] or [("**Any** GitHub repository's workflows", True, left)]
+                      elif kind == "Service":
+                          out.append((f"AWS service {code(value.removesuffix('.amazonaws.com'))}", False, conditions))
+                      elif account:
+                          out.append((f"AWS account {code(known.get(account[1], account[1]))}", False, conditions))
+                      elif arn and kind == "AWS":
+                          out.append((f"AWS {arn[2]} {code(arn[3])}" + (f" in account {code(known.get(arn[1], arn[1]))}" if arn[1] else ""), False, conditions))
+                      else:
+                          out.append((code(value), value in ("*", LATER), conditions))
+              return out
+
+
+          def powerful(action, resource):
+              """Rights over everything, or that lead to more rights."""
+              service, _, verb = action.lower().partition(":")
+              if action == "*" or action.startswith("everything") or verb == "*" and resource == "*":
+                  return True
+              if verb in ("passrole", "assumerole", "getsecretvalue", "getparameter", "getparameters", "decrypt"):
+                  return resource == "*" or resource.endswith((":role/*", ":secret:*", ":key/*", ":parameter/*"))
+              return service in ("iam", "sts", "organizations", "sso", "identitystore", "account") and not re.match("get|list|describe|tag|generate|simulate", verb)
+
+
+          def rights(doc, known, holder=None, on=None):
+              """What a policy allows and blocks, one action on one resource at a time.
+              holder: who it is attached to. on: the resource it sits on."""
+              if doc in (None, ""):
+                  return
+              if statements(doc) is None:
+                  yield "says", holder or f"Someone, on {on}", "rights this plan can't show yet: read them in the code", True
+              for s in statements(doc) or []:
+                  actions, wheres = [str(a) for a in many(s.get("Action"))], [str(w) for w in many(s.get("Resource"))] or ["*"]
+                  if "NotAction" in s:
+                      actions = ["everything but " + ", ".join(sorted(map(str, many(s["NotAction"]))))]
+                  if "NotResource" in s:
+                      wheres = ["everything but " + ", ".join(sorted(map(str, many(s["NotResource"]))))]
+                  for who, wide, conditions in [(holder, False, s.get("Condition"))] if holder else principals(s, known):
+                      for a in actions:
+                          for w in [""] if on else wheres:
+                              where = on or ("everything" if w == "*" else code(w))
+                              yield "rights", (s.get("Effect"), who, a, where, when(conditions)), wide or powerful(a, w)
+
+
+          def trust(doc, role, known):
+              """Who may use a role."""
+              if statements(doc) is None:
+                  yield "trust", ("Someone this plan can't show yet", role, ""), True
+              for s in statements(doc) or []:
+                  for who, wide, conditions in principals(s, known):
+                      if s.get("Effect") == "Allow":
+                          yield "trust", (who, role, when(conditions)), wide
+                      else:
+                          yield "guards", f"AWS role {code(role)}", f"refuses {who}{only(when(conditions))}"
+
+
+          def flat(x):
+              """CloudFormation's functions as text."""
+              if isinstance(x, list):
+                  return [flat(v) for v in x]
+              if not isinstance(x, dict):
+                  return x
+              for f, v in x.items() if len(x) == 1 else ():
+                  if f in ("Ref", "Fn::GetAtt"):
+                      return "${%s}" % ".".join(many(v))
+                  if f == "Fn::Sub":
+                      return many(v)[0]
+                  if f == "Fn::Join":
+                      return v[0].join(str(flat(p)) for p in v[1])
+              return {k: flat(v) for k, v in x.items()}
+
+
+          def template(v):
+              """A CloudFormation template's resources: name -> (type, properties). {} when it isn't JSON."""
+              try:
+                  body = json.loads((v or {}).get("template_body") or "{}").get("Resources") or {}
+              except ValueError:
+                  return {}
+              return {n: (r.get("Type"), flat(r.get("Properties") or {})) for n, r in body.items()}
+
+
+          # ---- What a resource gives and protects ---------------------------------------
+          # Each yields ("says", who, what they have, worth a second look), ("guards",
+          # what, rule), and ("trust", ...) and ("rights", ...) from policies.
+          def on_people(kind, key, v, known, name):
+              parts = str(key).split("/") if isinstance(key, str) else []
+              look = lambda x: known.get(x, x)
+
+              if kind == "googleworkspace_user" and not v.get("suspended"):
+                  yield "says", code(v.get("primary_email")), "a Google account", False
+              elif kind == "googleworkspace_group_members":
+                  group = key or look(v.get("group_id"))
+                  for m in many(v.get("members")):
+                      role = str(m.get("role")).lower()
+                      yield "says", code(m.get("email")), f"group {code(group)}" + (f" as {role}" if role in ("owner", "manager") else ""), strong(group)
+              elif kind == "googleworkspace_role_assignment":
+                  role, who = (parts[0], parts[-1]) if len(parts) > 1 else (look(v.get("role_id")), look(v.get("assigned_to")))
+                  yield "says", code(who), f"Google admin role {code(role)}", True
+              elif kind == "aws_identitystore_user":
+                  yield "says", code(v.get("user_name")), "an AWS sign-in", False
+              elif kind == "aws_identitystore_group_membership":
+                  group, who = (parts[0], parts[-1]) if len(parts) > 1 else (look(v.get("group_id")), look(v.get("member_id")))
+                  yield "says", code(who), f"group {code(group)}", strong(group)
+              elif kind == "aws_ssoadmin_account_assignment":
+                  group, account = (parts[0], parts[-1]) if len(parts) > 1 else (look(v.get("principal_id")), look(v.get("target_id")))
+                  role = tail(look(v.get("permission_set_arn") or LATER))
+                  who = f"Group {code(group)}" if v.get("principal_type") == "GROUP" else code(look(v.get("principal_id")))
+                  yield "says", who, f"AWS account {code(account)}" + (f" as {code(role)}" if role != LATER else ""), strong(group) or strong(role)
+              elif kind in ("aws_ssoadmin_managed_policy_attachment", "aws_ssoadmin_customer_managed_policy_attachment"):
+                  policy = tail(v.get("managed_policy_arn") or first(v.get("customer_managed_policy_reference")).get("name"))
+                  yield "says", f"Permission set {code(parts[0] if len(parts) > 1 else look(v.get('permission_set_arn')))}", f"policy {code(policy)}", strong(policy)
+              elif kind == "aws_ssoadmin_permission_set_inline_policy":
+                  yield from rights(v.get("inline_policy"), known, holder=f"Permission set {code(key or look(v.get('permission_set_arn')))}")
+              elif kind == "cloudflare_account_member":
+                  for role in many(v.get("roles")):
+                      yield "says", code(v.get("email")), f"Cloudflare role {code(look(role))}", strong(look(role))
+                  if v.get("policies"):
+                      yield "says", code(v.get("email")), f"{len(v['policies'])} Cloudflare permissions of its own", True
+              elif kind in ("cloudflare_zero_trust_access_group", "cloudflare_zero_trust_access_policy"):
+                  this = f"Cloudflare {kind.split('_')[-1]} {code(name)}"
+                  for part, rule in ((k, r) for k in ("include", "require", "exclude") for r in many(v.get(k))):
+                      for test, x in ((t, x) for t, x in rule.items() if x is not None):
+                          value = next((x[k] for k in ("email", "domain", "attribute_value", "group", "ip", "id", "name") if x.get(k)), None) if isinstance(x, dict) else x
+                          who = f"{test.replace('_', ' ').capitalize()} {code(look(value))}" if value else test.replace("_", " ").capitalize()
+                          if part != "include" or v.get("decision") == "deny":
+                              yield "guards", this, f"{'requires' if part == 'require' else 'refuses'} {who}"
+                          else:
+                              wide = test == "everyone" or v.get("decision") == "bypass"
+                              yield "says", ANYONE if wide else who, this, wide
+
+
+          REPO_ROLES = {"pull": "read", "push": "write"}
+          ACTORS = {"Integration": "GitHub app", "Team": "GitHub team", "RepositoryRole": "GitHub role", "OrganizationAdmin": "Any owner of the GitHub organization", "DeployKey": "Any GitHub deploy key"}
+          RULES = {
+              "pull_request": "changes only through a pull request", "non_fast_forward": "no force pushes", "deletion": "can't be deleted", "required_linear_history": "no merge commits",
+              "required_signatures": "signed commits only", "creation": "only those with a way around may create one", "update": "only those with a way around may move one",
+              "require_code_owner_review": "a code owner approves", "dismiss_stale_reviews_on_push": "a new push drops approvals", "require_last_push_approval": "someone else approves the last push",
+              "required_review_thread_resolution": "every conversation is resolved", "strict_required_status_checks_policy": "up to date before merging",
+          }
+
+
+          def on_github(kind, key, v, known, name):
+              look = lambda x: known.get(x, x)
+              repo = code(v.get("repository"))
+
+              if kind == "github_membership":
+                  owner = v.get("role") == "admin"
+                  yield "says", code(v.get("username")), f"{'owner' if owner else 'member'} of the GitHub organization", owner
+              elif kind == "github_team_members":
+                  team = key or look(v.get("team_slug") or v.get("team_id"))
+                  for m in many(v.get("members")):
+                      yield "says", code(m.get("username")), f"GitHub team {code(team)}", strong(team)
+              elif kind in ("github_repository_collaborators", "github_repository_collaborator", "github_team_repository"):
+                  for x in many(v.get("team")) + many(v.get("user")) + ([v] if "permission" in v else []):
+                      role = REPO_ROLES.get(x.get("permission"), x.get("permission"))
+                      yield "says", code(x["username"]) if x.get("username") else f"GitHub team {code(look(x.get('team_id')))}", f"{role} on repo {repo}", role == "admin"
+              elif kind == "github_repository" and v.get("visibility") == "public":
+                  yield "says", ANYONE, f"read on repo {code(name)}", True
+              elif kind == "github_repository_deploy_key":
+                  yield "says", f"GitHub deploy key {code(v.get('title'))}", f"{'read' if v.get('read_only') else 'write'} on repo {repo}", not v.get("read_only")
+              elif kind == "github_organization_settings" and v.get("default_repository_permission") not in (None, "none"):
+                  yield "says", "Every member of the GitHub organization", f"{v['default_repository_permission']} on every repo", True
+              elif kind == "github_repository_environment":
+                  place = f"environment {code(v.get('environment'))} of {repo}"
+                  if v.get("deployment_branch_policy"):
+                      yield "guards", place, "only the branches or tags it lists deploy to it"
+                  if v.get("reviewers"):
+                      yield "guards", place, "a reviewer approves each deploy"
+              elif kind == "github_repository_environment_deployment_policy":
+                  where = f"Any tag {code(v['tag_pattern'])}" if v.get("tag_pattern") else f"Branch {code(v.get('branch_pattern'))}"
+                  yield "says", f"{where} of {repo}", f"the right to deploy to environment {code(v.get('environment'))}", False
+              elif kind in ("github_organization_ruleset", "github_repository_ruleset") and v.get("enforcement") == "active":
+                  conditions = first(v.get("conditions"))
+                  refs, repos = (first(conditions.get(k)).get("include") or [] for k in ("ref_name", "repository_name"))
+                  many_ = "tags" if v.get("target") == "tag" else "branches"
+                  subject = "the default branch" if refs == ["~DEFAULT_BRANCH"] else f"all {many_}" if refs == ["~ALL"] else f"{many_} {some(code(re.sub('^refs/(heads|tags)/', '', r)) for r in refs)}"
+                  subject += " of " + (repo if "repository" in v else "every repo" if repos == ["~ALL"] else some(map(code, repos)))
+                  rules = first(v.get("rules"))
+                  pull, checks = first(rules.get("pull_request")), first(rules.get("required_status_checks"))
+                  said = [text for k, text in RULES.items() if rules.get(k) or pull.get(k) or checks.get(k)]
+                  said += [f"{pull['required_approving_review_count']} approvals needed"] if pull.get("required_approving_review_count") else []
+                  said += [f"{code(c.get('context'))} must pass" for c in many(checks.get("required_check"))]
+                  said += [f"{k.replace('_', ' ')} rule" for k, x in rules.items() if x and k not in RULES and k not in ("required_status_checks", "update_allows_fetch_and_merge")]
+                  yield from (("guards", subject, rule) for rule in said)
+                  for a in many(v.get("bypass_actors")):
+                      who = ACTORS.get(a.get("actor_type"), str(a.get("actor_type")))
+                      who += f" {code(look(str(a.get('actor_id'))))}" if a.get("actor_type") in ("Integration", "Team", "RepositoryRole") else ""
+                      yield "says", who, f"a way around the rules for {subject}", True
+
+
+          # type -> what it does while it exists, and the setting that turns it off
+          GUARDS = {
+              "aws_cloudtrail": ("records every AWS call", "enable_logging"), "aws_guardduty_detector": ("watches for attacks", "enable"),
+              "aws_backup_vault_lock_configuration": ("its backups can't be deleted early", ""), "aws_s3_bucket_object_lock_configuration": ("its files can't be deleted early", ""),
+              "aws_wafv2_web_acl_association": ("behind a firewall", ""), "aws_ssoadmin_permissions_boundary_attachment": ("held back by a boundary policy", ""),
+          }
+
+
+          def on_aws(kind, key, v, known, name):
+              look = lambda x: known.get(x, x)
+
+              # Roles, and what they may do
+              if kind == "aws_iam_role":
+                  yield from trust(v.get("assume_role_policy"), name, known)
+                  if v.get("permissions_boundary"):
+                      yield "guards", f"AWS role {code(name)}", "held back by a boundary policy"
+                  for arn in many(v.get("managed_policy_arns")):
+                      yield "says", f"AWS role {code(name)}", f"policy {code(tail(arn))}", strong(tail(arn))
+                  for p in many(v.get("inline_policy")):
+                      yield from rights(p.get("policy"), known, holder=f"AWS role {code(name)}")
+              elif re.fullmatch("aws_iam_(role|user|group)_policy", kind):
+                  holder = kind.split("_")[2]
+                  yield from rights(v.get("policy"), known, holder=f"AWS {holder} {code(look(v.get(holder)))}")
+              elif re.fullmatch("aws_iam_(role|user|group)_policy_attachment", kind):
+                  holder, policy = kind.split("_")[2], tail(look(v.get("policy_arn")))
+                  yield "says", f"AWS {holder} {code(look(v.get(holder)))}", f"policy {code(policy)}", strong(policy)
+              elif kind == "aws_iam_policy":
+                  yield from rights(v.get("policy"), known, holder=f"Whoever has policy {code(name)}")
+              elif kind == "aws_iam_access_key":
+                  yield "says", f"AWS user {code(v.get('user'))}", "a long-lived access key", True
+              elif kind in ("aws_iam_openid_connect_provider", "aws_iam_saml_provider"):
+                  yield "says", f"Any sign-in from {code(str(v.get('url') or name).removeprefix('https://'))}", "the trust of an AWS account", True
+              elif kind == "aws_organizations_policy":
+                  yield from (f for f in rights(v.get("content"), known, holder=f"organization policy {code(name)}") if f[0] == "says" or f[1][0] == "Deny")
+              elif kind == "aws_organizations_policy_attachment":
+                  yield "guards", f"organization policy {code(look(v.get('policy_id')) if v.get('policy_id') != LATER else key or LATER)}", f"covers {code(look(v.get('target_id')))}"
+              elif kind in ("aws_cloudformation_stack_set", "aws_cloudformation_stack"):
+                  for n, (t, p) in template(v).items():
+                      if t == "AWS::IAM::Role":
+                          yield from on_aws("aws_iam_role", None, {
+                              "assume_role_policy": p.get("AssumeRolePolicyDocument"), "permissions_boundary": p.get("PermissionsBoundary"), "managed_policy_arns": p.get("ManagedPolicyArns"),
+                              "inline_policy": [{"policy": x.get("PolicyDocument")} for x in many(p.get("Policies"))]}, known, p.get("RoleName") or n)
+                      elif t in ("AWS::IAM::ManagedPolicy", "AWS::IAM::Policy", "AWS::IAM::RolePolicy"):
+                          yield from rights(p.get("PolicyDocument"), known, holder=f"Whoever has policy {code(p.get('ManagedPolicyName') or p.get('PolicyName') or n)}")
+                      elif t == "AWS::IAM::OIDCProvider":
+                          yield "says", f"Any sign-in from {code(str(p.get('Url')).removeprefix('https://'))}", f"the trust of every account with {code(name)}", True
+
+              # What is open to whom
+              elif kind in ("aws_vpc_security_group_ingress_rule", "aws_security_group_rule", "aws_security_group"):
+                  group = code(name if kind == "aws_security_group" else look(v.get("security_group_id")))
+                  for x in many(v.get("ingress")) if kind == "aws_security_group" else [v] if v.get("type", "ingress") == "ingress" else []:
+                      a, b = x.get("from_port"), x.get("to_port")
+                      every = a in (None, -1) or str(x.get("ip_protocol") or x.get("protocol")) == "-1"
+                      opens = f"{'every port' if every else f'port {a}' if a == b else f'ports {a} to {b}'} of security group {group}"
+                      for r in (r for k in ("cidr_ipv4", "cidr_ipv6", "cidr_blocks", "ipv6_cidr_blocks") for r in many(x.get(k))):
+                          wide = r in ("0.0.0.0/0", "::/0")
+                          yield "says", ANYONE if wide else f"Any address in {code(r)}", opens, wide
+                      for s in (s for k in ("referenced_security_group_id", "source_security_group_id", "security_groups", "prefix_list_id", "prefix_list_ids") for s in many(x.get(k))):
+                          yield "says", f"{'Address list' if str(s).startswith('pl-') else 'Security group'} {code(look(s))}", opens, False
+              elif kind in ("aws_db_instance", "aws_rds_cluster_instance") and v.get("publicly_accessible"):
+                  yield "says", ANYONE, f"a public address for database {code(name)}", True
+              elif kind == "aws_lambda_function_url" and v.get("authorization_type") == "NONE":
+                  yield "says", ANYONE, f"function {code(v.get('function_name'))} by its URL", True
+              elif kind == "aws_lambda_permission":
+                  who = str(v.get("principal"))
+                  who = "**Anyone**" if who == "*" else f"AWS service {code(who.removesuffix('.amazonaws.com'))}" if who.endswith(".amazonaws.com") else f"AWS account {code(look(who))}"
+                  yield "says", who, f"function {code(str(v.get('function_name')).split(':')[-1])}", who == "**Anyone**"
+              elif kind == "aws_s3_bucket_acl" and "public" in str(v.get("acl")):
+                  yield "says", ANYONE, f"{v['acl'].replace('-', ' ')} on bucket {code(look(v.get('bucket')))}", True
+              elif kind == "aws_s3_bucket_public_access_block":
+                  if all(v.get(k) for k in ("block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets")):
+                      yield "guards", f"bucket {code(look(v.get('bucket')))}", "can't be made public"
+              elif not re.search("^aws_(iam|vpc_endpoint)|lifecycle|scaling", kind):
+                  # Policies that sit on a resource and name who may use it.
+                  doc = next((v[k] for k in ("policy", "access_policy", "resource_policy") if v.get(k) == LATER or statements(v.get(k)) is not None), None)
+                  place = next((v[k] for k in ("bucket", "repository", "backup_vault_name", "event_bus_name", "name", "description", "secret_arn", "arn", "queue_url", "sink_identifier")
+                                if v.get(k) not in (None, "", LATER)), key or LATER)
+                  yield from rights(doc, known, on=f"{label(re.sub('_policy$', '', kind))} {code(tail(str(look(place)).split(':')[-1]))}")
+
+              if kind in GUARDS and v.get(GUARDS[kind][1], True) is not False:
+                  what = label(re.sub("_(lock_|object_lock_)?(configuration|attachment|association)$", "", kind))
+                  yield "guards", f"{what} {code(tail(look(v.get('bucket') or v.get('backup_vault_name') or v.get('resource_arn') or key or name)))}", GUARDS[kind][0]
+              if v.get("deletion_protection") is True:
+                  yield "guards", f"{label(kind)} {code(name)}", "can't be deleted by mistake"
+
+
+          def facts(r, v, known):
+              if v is None:
+                  return []
+              name = next((v[k] for k in ("name", "display_name", "bucket", "function_name", "identifier", "cluster_identifier") if v.get(k) not in (None, "", LATER)), r.key or LATER)
+              read = [on_people, *([on_github] if r.kind.startswith("github_") else []), *([on_aws] if re.match("aws_(?!identitystore|ssoadmin_(?!permissions_b))", r.kind) else [])]
+              try:
+                  return [f for part in read for f in part(r.kind, r.key, v, known, name)]
+              except Exception as e:  # say so, rather than leave it out
+                  print(f"::warning title=Report::{r.address}: {type(e).__name__}: {e}", file=sys.stderr)
+                  return [("says", f"{label(r.kind)} {code(title(r))}", "something this report can't read: see its plan", True)]
+
+
+          # ---- Comparing --------------------------------------------------------------
+          class Side:
+              """Everything one version of a stack gives and protects."""
+
+              def __init__(self, found, which, known):
+                  self.says, self.guards, self.trust, self.rights = {}, {}, {}, {}
+                  for r in found:
+                      for kind, *f in facts(r, getattr(r, which), known):
+                          # {what it says: worth a second look}
+                          key = f[0] if kind in ("trust", "rights") else (f[0], f[1])
+                          getattr(self, kind)[key] = getattr(self, kind).get(key, False) or f[-1] is True
+                  # What is deleted itself doesn't lose a protection.
+                  self.gone = {f[1] for r in found if r.action == "delete" and re.fullmatch("aws_(iam_role|db_instance|rds_cluster|lb|dynamodb_table)|github_repository_environment", r.kind)
+                               for f in facts(r, r.before, known) if f[0] == "guards"}
+                  self.gone |= {f"bucket {code(title(r))}" for r in found if r.action == "delete" and r.kind == "aws_s3_bucket"}
+
+
+          def grouped(rights):
+              """Rights that share their actions or their resources, in one line each."""
+              by_action, lines = collections.defaultdict(set), collections.defaultdict(set)
+              for effect, who, action, where, condition in rights:
+                  by_action[effect, who, action, condition].add(where)
+              for (effect, who, action, condition), wheres in by_action.items():
+                  lines[effect, who, condition, tuple(sorted(wheres))].add(action)
+              for (effect, who, condition, wheres), actions in sorted(lines.items()):
+                  what = f"{some('every action' if a == '*' else code(a) for a in sorted(actions))} on {some(wheres, 3)}"
+                  what = "full admin rights" if "*" in actions and "everything" in wheres and effect == "Allow" else what
+                  yield effect, who, what + only(condition), any(rights[effect, who, a, w, condition] for a in actions for w in wheres)
+
+
+          LEVELS = ("read", "triage", "write", "maintain", "admin", "member", "owner")
+
+
+          def difference(new, old, admins):
+              """[(who, what, whether they gain it, worth a second look)], and [(what, rule, whether it is added)]"""
+              access, guards = {}, set()
+              for a, b, gain in ((new, old, True), (old, new, False)):
+                  for (who, what), marked in a.says.items():
+                      if (who, what) not in b.says:
+                          access[who, what, gain] = marked
+                  for (who, role, condition), marked in a.trust.items():
+                      if (who, role, condition) not in b.trust:
+                          full = f"AWS role {code(role)}" in admins
+                          access[who, f"use of AWS role {code(role)}{' (full admin)' * full}{only(condition)}", gain] = marked or full
+                  for effect, who, what, marked in grouped({k: m for k, m in a.rights.items() if k not in b.rights}):
+                      if effect == "Allow":
+                          access[who, what, gain] = marked
+                      else:
+                          guards.add((who, f"blocks {what}", gain))
+                  guards |= {(*g, gain) for g in a.guards if g not in b.guards and (gain or g[0] not in new.gone)}
+              # From read to write is one step up, not a gain and a loss.
+              for who, what, _ in [k for k in access if k[2]]:
+                  level, _, thing = what.partition(" ")
+                  old = next((x for x in LEVELS if level in LEVELS and (who, f"{x} {thing}", False) in access), None)
+                  if old:
+                      marked, _ = access.pop((who, what, True)), access.pop((who, f"{old} {thing}", False))
+                      up = LEVELS.index(level) > LEVELS.index(old)
+                      access[who, f"{level if up else old} {thing} ({f'had {old}' if up else f'keeps {level}'})", up] = marked
+              return [[*k, m and k[2]] for k, m in access.items()], sorted(map(list, guards))
+
+
+          def people(side):
+              """Group, team or permission set -> who is in it."""
+              inside, sets = collections.defaultdict(set), collections.defaultdict(set)
+              for who, what in side.says:
+                  if re.match("(GitHub team|group) `", what):
+                      inside[what.lower()].add(who)
+                  if who.startswith("Group ") and " as `" in what:
+                      sets["permission set " + what.split(" as ")[1].lower()].add(who.lower())
+              return {**inside, **{s: set().union(*(inside.get(g, ()) for g in groups)) for s, groups in sets.items()}}
+
+
+          # Types about access, and the settings of theirs that the lines above tell.
+          ACCESS = re.compile("_iam_|identitystore|ssoadmin|organizations_(policy|delegated)|_(membership|members?|collaborators?|role_assignment|ruleset|deploy_key|organization_settings|group_settings)$"
+                              "|deployment_policy|zero_trust_access_|(api|account)_token$|security_group_(ingress_)?rule$|public_access_block|_bucket_(policy|acl)|lambda_permission|function_url|_(topic|queue|key|repository|bus|vault|sink|secret)_policy$")
+          TOLD = re.compile("(assume_role_policy|policy|inline_policy|content|managed_policy_arns|permissions_boundary|members|team|user|roles?|include|exclude|require|decision|rules|conditions|bypass_actors|enforcement|suspended"
+                            "|permission|visibility|acl|cidr_.*|.*_port|ip_protocol|(block|ignore|restrict)_public_.*|default_repository_permission|deletion_protection|publicly_accessible)")
+          NOISE = re.compile("(id|arn|etag|tags_all|node_id|revision|version(_id)?|.*_(at|on|date)|(last|latest)_.*)")
+          SIZE = ("engine", "instance_class", "instance_type", "node_type", "allocated_storage", "desired_count", "cpu", "memory")
+
+
+          def detail(r, old, told):
+              """What changes in a resource, beyond the access it changes."""
+              new, said = r.after or {}, []
+              if r.action == "add":
+                  return some(f"{k.replace('_', ' ')} {code(new[k])}" for k in SIZE if new.get(k) not in (None, "", LATER))
+              if r.action == "replace":
+                  return f"because {some(k.replace('_', ' ') for k in r.because)} can't change in place" if r.because else ""
+              for k in sorted({*old, *new}) if r.action == "change" else ():
+                  a, b = old.get(k), new.get(k)
+                  if a == b or NOISE.fullmatch(k) or told and TOLD.fullmatch(k) or b == LATER and a in (None, "", [], {}):
+                      continue
+                  if k == "template_body":
+                      x, y = template(old), template(new)
+                      parts = [f"{'adds' if n not in x else 'removes' if n not in y else 'changes'} {code(n)} ({(y.get(n) or x[n])[0]})" for n in sorted({*x, *y})
+                               if x.get(n) != y.get(n) and not (told and "::IAM::" in str((y.get(n) or x[n])[0]))]
+                      said += [(b, p) for p in parts] or ([] if told else [(b, "template")])
+                      continue
+                  short = all(x is None or isinstance(x, (str, int, float, bool)) and len(str(x)) <= 60 for x in (a, b))
+                  said.append((b, k.replace("_", " ") + (f" {code('none' if a in (None, '') else a)} → {code('none' if b in (None, '') else b)}" if short else "")))
+              # What only follows from the change says less.
+              return some([text for b, text in said if b != LATER] or [text for _, text in said])
+
+
+          def items(found, base, known):
+              """Each resource that changes, with what the access lines don't tell: here, and waiting on main."""
+              waiting, here, there = {r.address: r for r in base if r.action}, [], []
+              for r in found:
+                  if not r.action:
+                      continue
+                  other = waiting.get(r.address)
+                  same = other and (other.action, other.after) == (r.action, r.after)
+                  before, after = (set(map(str, facts(r, v, known))) for v in (r.before, r.after))
+                  access, told = bool(ACCESS.search(r.kind)), before != after
+                  text = detail(r, (other.after if other and not same else None) or r.before or {}, told)
+                  # Nothing more to say: the access lines have it all.
+                  if told and not text and (access or r.action == "change"):
+                      continue
+                  (there if same else here).append([r.action, label(r.kind), code(title(r)) if title(r) else "", text, access])
+              return here, there
+
+
+          def config(path):
+              """GitHub login -> email, and who and what -> the last day of a grant, from
+              jumpstart.yaml. Entries there take one line each: - { email: ..., github: ... }"""
+              emails, until = {}, {}
+              for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines() if pathlib.Path(path).is_file() else ():
+                  x = {k: v.strip().strip("\"'") for k, v in re.findall(r"(\w+):\s*(\"[^\"]*\"|'[^']*'|[^,{}]+)", line.split(" #")[0])} if re.match(r"\s*-\s*\{", line) else {}
+                  if x.get("email") and x.get("github"):
+                      emails[code(x["github"])] = code(x["email"].lower())
+                  if x.get("person") and x.get("expires"):
+                      scope, role = x.get("scope"), x.get("role")
+                      what = {"aws": f"group {code(f'aws-{scope}-{role}')}", "cloudflare": f"group {code(f'cf-shared-{role}')}", "google": f"Google admin role {code(role)}",
+                              "github": "owner of the GitHub organization" if role == "owner" else f"{role} on repo {code(scope)}"}.get(x.get("system", "aws"))
+                      until[code(x["person"].lower()), what] = x["expires"]
+              return emails, until
+
+
+          def problems(plan):
+              """What the modules' own checks warn about."""
+              return {p["message"] for c in plan.get("checks") or [] if c.get("status") == "fail" for i in c.get("instances") or [] for p in i.get("problems") or []}
+
+
+          def describe(stack, path, head, base=None):
+              found, before, known = resources(head), resources(base or {}), {**names(base or {}), **names(head)}
+              now, new = Side(found, "before", known), Side(found, "after", known)
+              old = Side(before, "after", known) if base is not None else now
+              admins = {who for side in (now, new, old) for who, what in side.says if what == "policy `AdministratorAccess`"}
+              admins |= {who for side in (now, new, old) for effect, who, action, where, _ in side.rights if (effect, action, where) == ("Allow", "*", "everything")}
+              here, there = items(found, before, known)
+              emails, until = config(path)
+              email = lambda who: emails.get(who, who)
+              report = {"stack": stack, "compared": base is not None, "people": {group: sorted(map(email, who)) for group, who in people(new).items()},
+                        "warnings": sorted(problems(head) - problems(base)) if base is not None else []}
+              for part, listed, sides in (("here", here, (new, old)), ("main", there, (old, now))):
+                  access, guards = difference(*sides, admins)
+                  for a in access:
+                      a[0] = email(a[0])
+                      last = until.get((a[0], a[1].split(" (had ")[0]))
+                      a[1] += f" until {last}" if last and a[2] else ""
+                  report[part] = {"access": access, "guards": guards, "items": listed}
+              return report
+
+
+          if __name__ == "__main__":
+              print(json.dumps(describe(*sys.argv[1:3], *map(load, sys.argv[3:]))))
+          PY
+          name="jumpstart-report-$KEY-${STACK//\//--}"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          out="$RUNNER_TEMP/$name.json"
+          if [ "$OUTCOME" = failed ]; then
+            jq -n --arg stack "$STACK" '{stack: $stack, failed: true}' > "$out"
+            exit 0
+          fi
+          plan_base() {
+            terraform -chdir="$1" init -no-color -backend-config=backend.hcl &&
+              timeout 15m terraform -chdir="$1" plan -no-color -lock=false -out=tfplan
+          }
+          base=()
+          if [ -d .jumpstart-base ]; then
+            dir=".jumpstart-base/$STACK_DIR"   # missing when the stack is new
+            if [ ! -d "$dir" ] || plan_base "$dir" > "$RUNNER_TEMP/base.log" 2>&1; then
+              base=("$dir")
+            else
+              echo "::warning title=Report::$STACK doesn't plan on the base branch, so the report compares it with what is live now."
+              tail -n 20 "$RUNNER_TEMP/base.log"
+            fi
+          fi
+          if ! python3 -I "$RUNNER_TEMP/describe.py" "$STACK" "$CONFIG" "$STACK_DIR" "${base[@]}" > "$out"; then
+            echo "::warning title=Report::The report can't read the plan for $STACK."
+            jq -n --arg stack "$STACK" '{stack: $stack, unread: true}' > "$out"
+          fi
+
+      # Names and settings only: values Terraform marks as sensitive are left out.
+      - name: Keep it for the report
+        if: ${{ !cancelled() && steps.report.outputs.name != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.report.outputs.name }}
+          path: ${{ runner.temp }}/${{ steps.report.outputs.name }}.json
+          retention-days: 7
+          overwrite: true   # a re-run replaces its own
 
       - name: Artifact name
         id: kept
@@ -487,3 +1296,211 @@ jobs:
         run: |
           echo "::error title=Drift in $STACK::Live infrastructure no longer matches the code. See the job summary."
           exit 1
+
+  report:
+    name: Report what changes
+    needs: [stacks, plan]
+    if: ${{ !cancelled() && inputs.comment_on_pr && github.event_name == 'pull_request' && needs.stacks.result == 'success' && needs.stacks.outputs.list != '[]' }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: jumpstart-report-${{ needs.stacks.outputs.key }}-*
+          path: ${{ runner.temp }}/report
+          merge-multiple: true
+
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          COMMIT: ${{ github.event.pull_request.head.sha }}
+          KEY: ${{ needs.stacks.outputs.key }}
+          STACKS: ${{ needs.stacks.outputs.list }}
+          ONLY_ENVS: ${{ inputs.only_envs }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/comment.py" <<'PY'
+          """Writes one comment from what every plan job kept.
+
+              comment.py FOLDER     env: STACKS (every stack, as a JSON list), TITLE, FOOTER"""
+          import collections, json, os, pathlib, re, sys
+
+          LINES, EACH = 40, 12     # the most lines in a section, and under one line
+          CODE = re.compile("(`[^`]*`)")
+
+
+          def cut(lines, limit, indent=""):
+              return lines[:limit] + ([f"{indent}- **and {len(lines) - limit} more**: read the full plans"] if len(lines) > limit else [])
+
+
+          def joined(texts):
+              """[group `a`, an AWS sign-in, group `b`] -> [groups `a`, `b`, an AWS sign-in]"""
+              left, out = list(dict.fromkeys(texts)), []
+              while left:
+                  first, best = CODE.split(left[0]), [left[0]]
+                  # Texts that differ in one name only: the last one, else an earlier one.
+                  for i in range(len(first) - 2, 0, -2):
+                      same = [t for t in left if (p := CODE.split(t))[:i] + p[i + 1:] == first[:i] + first[i + 1:]]
+                      if len(same) > len(best) and not first[i - 1].endswith("only if "):
+                          names = ", ".join(CODE.split(t)[i] for t in same)
+                          start = re.sub(r"\b(role|group|team|account|policy|environment|repo|bucket|user|app) $", lambda m: m[1].removesuffix("y") + ("ies " if m[1].endswith("y") else "s "), first[i - 1])
+                          best, text = same, "".join([*first[:i - 1], start, names, *first[i + 1:]])
+                  out.append(text if len(best) > 1 else left[0])
+                  left = [t for t in left if t not in best]
+              return out
+
+
+          def access_lines(stacks, part):
+              """One line per person, team, role or workflow, the ones worth a second look first."""
+              groups, found = collections.defaultdict(set), collections.defaultdict(dict)
+              for s in stacks:
+                  for g, who in s["people"].items():
+                      groups[g] |= set(who)
+                  for who, what, gain, marked in s[part]["access"]:
+                      found[who][what, gain] = marked or found[who].get((what, gain), False)
+
+              same = collections.defaultdict(list)
+              for who, has in found.items():
+                  inside = sorted(groups[who[0].lower() + who[1:].lower()])
+                  some = f" ({', '.join(inside[:3])}{f' and {len(inside) - 3} more' * (len(inside) > 3)})" if inside else ""
+                  same[some, tuple(sorted(has.items()))].append(who)
+              entries = [(who, some, dict(has)) for (some, has), found in same.items() for who in joined(sorted(found))]
+
+              def rank(entry):
+                  who, _, has = entry
+                  kind = next((i for i, start in enumerate(("**", "`", "Group", "Permission set", "GitHub")) if who.startswith(start)), 6 if who.startswith("AWS service") else 5)
+                  return not any(has.values()), kind, who.lower()
+
+              lines = []
+              for who, some, has in sorted(entries, key=rank):
+                  s = "" if len(CODE.findall(who)) > 1 and who not in found else "s"
+                  said = [(verb, t) for gain, verb in ((True, "gain"), (False, "lose")) for t in joined(sorted((w for w, g in has if g == gain), key=lambda w: (not has[w, gain], w)))]
+                  start = "- " + "⚠️ " * any(has.values()) + who + some
+                  if len(said) == 1:
+                      lines.append(f"{start} **{said[0][0]}{s}** {said[0][1]}")
+                  else:
+                      lines.append("\n".join([start, *cut([f"  - **{verb}{s}** {t}" for verb, t in said], EACH, "  ")]))
+              return lines
+
+
+          def guard_lines(stacks, part):
+              """What a rule covers, together with everything else that gets the same rules."""
+              by, same = collections.defaultdict(list), collections.defaultdict(list)
+              for what, rule, gain in sorted({tuple(g) for s in stacks for g in s[part]["guards"]}):
+                  by[what, gain].append(rule)
+              for (what, gain), rules in by.items():
+                  checks = [r.removesuffix(" must pass") for r in rules if r.endswith(" must pass")]
+                  same[gain, "; ".join([r for r in rules if not r.endswith(" must pass")] + [f"{', '.join(checks)} must pass"] * bool(checks))].append(what)
+              return [f"- {'Added to' if gain else '⚠️ **Removed** from'} {t}: {rules}" for (gain, rules), what in sorted(same.items(), key=lambda x: x[0][0]) for t in joined(what)]
+
+
+          VERBS = {"delete": "⚠️ **Deleted:**", "replace": "⚠️ **Deleted and made again:**", "add": "Added:", "change": "Changed:", "import": "Now managed by Terraform:", "forget": "No longer managed by Terraform:"}
+
+
+          def item_lines(items):
+              """What happens to resources, the same kinds together."""
+              lines = []
+              for action, verb in VERBS.items():
+                  by = collections.defaultdict(list)
+                  for a, kind, title, text, _ in items:
+                      if a == action:
+                          by[kind].append(" ".join([title] * bool(title) + [f"({text})"] * bool(text)))
+                  parts = []
+                  for kind, found in sorted(by.items(), key=lambda x: x[0].lower()):
+                      kinds = kind if len(found) == 1 else f"{len(found)} {kind[:-1] + 'ies' if kind.endswith('y') else kind + 's'}"
+                      # Every name, for what is deleted.
+                      parts.append(kinds + " " * any(found) + (", ".join(sorted(filter(None, found))) if len(found) < 5 or action in ("delete", "replace") else ""))
+                  if parts:
+                      lines += [f"  - {verb} {parts[0]}"] if len(parts) == 1 else [f"  - {verb}", *cut([f"    - {p}" for p in parts], EACH * 2, "    ")]
+              return lines
+
+
+          def sections(stacks, part):
+              out = []
+              access, guards = access_lines(stacks, part), guard_lines(stacks, part)
+              settings = item_lines([i for s in stacks for i in s[part]["items"] if i[4]])
+              if access or settings:
+                  out += ["**Access**", "", *cut(access, LINES), *(["- Settings behind it", *settings] if settings else []), ""]
+              if guards:
+                  out += ["**Protections**", "", *cut(guards, LINES), ""]
+              built = [line for s in stacks for lines in [item_lines([i for i in s[part]["items"] if not i[4]])] if lines for line in [f"- `{s['stack']}`", *lines]]
+              if built:
+                  out += ["**Infrastructure**", "", *built, ""]
+              return out
+
+
+          def summary(stacks):
+              """One line for someone who reads nothing else, and whether something needs a second look."""
+              access, guards, items = ([x for s in stacks for x in s["here"][k]] for k in ("access", "guards", "items"))
+              gain, lose = (len({a[0] for a in access if a[2] is x}) for x in (True, False))
+              on, off = (len({g[0] for g in guards if g[2] is x}) for x in (True, False))
+              n = collections.Counter(i[0] for i in items if not i[4])
+              gone = n["delete"] + n["replace"]
+              said = [f"{gain} gain{'s' * (gain == 1)} access"] * bool(gain) + [f"{lose} lose{'s' * (lose == 1)} some"] * bool(lose)
+              text = f"**Access:** {', '.join(said) or ('settings change' if any(i[4] for i in items) else 'no changes')}."
+              said = [f"added in {on} place{'s' * (on > 1)}"] * bool(on) + [f"**removed in {off}**"] * bool(off)
+              text += f" **Protections:** {', '.join(said)}." if said else ""
+              said = [f"{n[a]} {w}" for a, w in (("add", "added"), ("change", "changed"), ("import", "taken over"), ("forget", "let go")) if n[a]] + [f"**{gone} deleted**"] * bool(gone)
+              text += f" **Infrastructure:** {', '.join(said) or 'no changes'}."
+              return text, bool(off or gone or any(a[3] for a in access))
+
+
+          def comment(stacks, wanted, limit=60000):
+              done = [s for s in stacks if "here" in s]
+              missing = [f"`{s}`" for s in wanted if s not in {x["stack"] for x in stacks if "failed" not in x}]
+              unread = [f"`{s['stack']}`" for s in stacks if "unread" in s]
+              text, look = summary(done)
+              here, waiting = sections(done, "here"), sections(done, "main")
+              out = [f"### {'❌' if missing else '⚠️' if look or unread else '✅'} {os.environ['TITLE']}", ""]
+              if missing:
+                  out += [f"❌ **No plan for {', '.join(missing)}**, so this leaves it out. The run below has the error.", ""]
+              if unread:
+                  out += [f"⚠️ **This report can't read the plan for {', '.join(unread)}.** Read it in full below.", ""]
+              out += [text, ""] if done else []
+              if look:
+                  out += ["⚠️ marks admin rights, public access, lost protections and deletions. An admin should read those before this merges.", ""]
+              out += here
+              if any(i[0] in ("delete", "replace") and not i[4] for s in done for i in s["here"]["items"]):
+                  out += ["The apply stops at a deletion until someone runs it by hand with `allow_destroy`.", ""]
+              # As text: no HTML, and no mention of whoever has that name on GitHub.
+              warnings = sorted({re.sub(r"(?<!\w)@", "@\u200b", " ".join(w.split()).replace("<", "&lt;")) for s in done for w in s["warnings"]})
+              if warnings:
+                  out += ["**New warnings**", "", *cut([f"- {w}" for w in warnings], EACH), ""]
+              if waiting:
+                  out += ["<details><summary>Also in the plans, but not from this pull request</summary>", "", "Merged earlier and not applied yet, or changed outside Terraform.", "", *waiting, "</details>", ""]
+              alone = [f"`{s['stack']}`" for s in done if not s["compared"] and any(s["here"].values())]
+              if alone:
+                  out += [f"Compared with what is live now, so {', '.join(alone)} may include changes that were merged earlier.", ""]
+              quiet = [f"`{s['stack']}`" for s in done if not any(s["here"].values())]
+              if quiet:
+                  out += [f"No changes in {', '.join(quiet)}.", ""]
+              text, end = "\n".join(out), f"\n{os.environ['FOOTER']}\n"
+              if len(text) > limit:   # GitHub takes 65,536 characters
+                  text = text.split("<details>")[0][:limit].rsplit("\n", 1)[0] + "\n\n**The rest doesn't fit in a comment.** Read the full plans.\n"
+              return text + end
+
+
+          if __name__ == "__main__":
+              print(comment([json.loads(p.read_text()) for p in sorted(pathlib.Path(sys.argv[1]).glob("*.json"))], json.loads(os.environ["STACKS"])), end="")
+          PY
+          TITLE="What this $([ -n "$REF" ] && echo release || echo "pull request") changes${ONLY_ENVS:+ in $ONLY_ENVS}"
+          FOOTER="_Commit ${COMMIT:0:7}, [run $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Each changed stack's full plan is in a comment of its own._"
+          export TITLE FOOTER
+          mkdir -p "$RUNNER_TEMP/report"   # missing when no job got as far as a plan
+          marker="<!-- jumpstart-report:$KEY -->"
+          body="$RUNNER_TEMP/report.md"
+          { echo "$marker"; python3 -I "$RUNNER_TEMP/comment.py" "$RUNNER_TEMP/report"; } > "$body"
+          cat "$body" >> "$GITHUB_STEP_SUMMARY"
+          # Only this workflow's own comment.
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
+            jq -r --arg m "$marker" '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m))) | .id')
+          id=${ids%%$'\n'*}
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$body" > /dev/null
+          fi
