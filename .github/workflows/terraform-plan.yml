@@ -699,10 +699,12 @@ jobs:
 
 
           WORDS = {
-              "acm": "ACM", "api": "API", "cloudformation": "CloudFormation", "appautoscaling": "autoscaling", "cloudfront": "CloudFront", "cloudtrail": "CloudTrail", "cloudwatch": "CloudWatch",
-              "db": "database", "dns": "DNS", "dynamodb": "DynamoDB", "ec2": "EC2", "ecr": "ECR", "ecs": "ECS", "eip": "Elastic IP", "elasticache": "ElastiCache",
-              "guardduty": "GuardDuty", "iam": "IAM", "identitystore": "sign-in", "kms": "KMS", "lambda": "Lambda", "lb": "load balancer", "nat": "NAT",
-              "rds": "RDS", "s3": "S3", "secretsmanager": "Secrets Manager", "sns": "SNS", "sqs": "SQS", "ssoadmin": "Identity Center", "vpc": "VPC", "wafv2": "WAF",
+              "acl": "ACL", "acm": "ACM", "actions": "Actions", "api": "API", "appautoscaling": "autoscaling", "cloudformation": "CloudFormation", "cloudfront": "CloudFront",
+              "cloudtrail": "CloudTrail", "cloudwatch": "CloudWatch", "codebuild": "CodeBuild", "codeconnections": "CodeConnections", "db": "database", "dns": "DNS",
+              "dynamodb": "DynamoDB", "ebs": "EBS", "ec2": "EC2", "ecr": "ECR", "ecs": "ECS", "efs": "EFS", "eip": "Elastic IP", "elasticache": "ElastiCache",
+              "guardduty": "GuardDuty", "iam": "IAM", "identitystore": "sign-in", "kms": "KMS", "lambda": "Lambda", "lb": "load balancer", "nat": "NAT", "oam": "monitoring",
+              "organizations": "AWS", "pages": "Pages", "r2": "R2", "rds": "RDS", "s3": "S3", "secretsmanager": "Secrets Manager", "sns": "SNS", "sqs": "SQS", "ssm": "SSM",
+              "ssoadmin": "Identity Center", "tls": "TLS", "vpc": "VPC", "wafv2": "WAF", "workers": "Workers",
           }
 
 
@@ -899,6 +901,12 @@ jobs:
                   yield "says", f"Permission set {code(parts[0] if len(parts) > 1 else look(v.get('permission_set_arn')))}", f"policy {code(policy)}", strong(policy)
               elif kind == "aws_ssoadmin_permission_set_inline_policy":
                   yield from rights(v.get("inline_policy"), known, holder=f"Permission set {code(key or look(v.get('permission_set_arn')))}")
+              elif kind == "aws_ssoadmin_permissions_boundary_attachment":
+                  yield "guards", f"permission set {code(key or look(v.get('permission_set_arn')))}", "held back by a boundary policy"
+              elif kind == "googleworkspace_group_settings" and v.get("who_can_join") in ("ANYONE_CAN_JOIN", "ALL_IN_DOMAIN_CAN_JOIN"):
+                  yield "says", ANYONE if "ANYONE" in v["who_can_join"] else "Everyone with a company Google account", f"the right to join group {code(key or v.get('email'))}", True
+              elif kind == "cloudflare_zero_trust_access_application" and v.get("domain"):
+                  yield "guards", code(v["domain"]), "opens only for those its Access policies let in"
               elif kind == "cloudflare_account_member":
                   for role in many(v.get("roles")):
                       yield "says", code(v.get("email")), f"Cloudflare role {code(look(role))}", strong(look(role))
@@ -976,11 +984,11 @@ jobs:
                       yield "says", who, f"a way around the rules for {subject}", True
 
 
-          # type -> what it does while it exists, and the setting that turns it off
+          # type -> (what it guards, how, and the setting that turns it off)
           GUARDS = {
-              "aws_cloudtrail": ("records every AWS call", "enable_logging"), "aws_guardduty_detector": ("watches for attacks", "enable"),
-              "aws_backup_vault_lock_configuration": ("its backups can't be deleted early", ""), "aws_s3_bucket_object_lock_configuration": ("its files can't be deleted early", ""),
-              "aws_wafv2_web_acl_association": ("behind a firewall", ""), "aws_ssoadmin_permissions_boundary_attachment": ("held back by a boundary policy", ""),
+              "aws_cloudtrail": ("trail", "records every AWS call", "enable_logging"), "aws_guardduty_detector": ("GuardDuty", "watches for attacks", "enable"),
+              "aws_backup_vault_lock_configuration": ("backup vault", "its backups can't be deleted early", ""), "aws_s3_bucket_object_lock_configuration": ("bucket", "its files can't be deleted early", ""),
+              "aws_wafv2_web_acl_association": ("load balancer", "behind a firewall", ""),
           }
 
 
@@ -1011,7 +1019,7 @@ jobs:
               elif kind == "aws_organizations_policy":
                   yield from (f for f in rights(v.get("content"), known, holder=f"organization policy {code(name)}") if f[0] == "says" or f[1][0] == "Deny")
               elif kind == "aws_organizations_policy_attachment":
-                  yield "guards", f"organization policy {code(look(v.get('policy_id')) if v.get('policy_id') != LATER else key or LATER)}", f"covers {code(look(v.get('target_id')))}"
+                  yield "guards", f"AWS account or unit {code(look(v.get('target_id')))}", f"held back by organization policy {code(look(v.get('policy_id')) if v.get('policy_id') != LATER else key or LATER)}"
               elif kind in ("aws_cloudformation_stack_set", "aws_cloudformation_stack"):
                   for n, (t, p) in template(v).items():
                       if t == "AWS::IAM::Role":
@@ -1048,6 +1056,8 @@ jobs:
               elif kind == "aws_s3_bucket_public_access_block":
                   if all(v.get(k) for k in ("block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets")):
                       yield "guards", f"bucket {code(look(v.get('bucket')))}", "can't be made public"
+              elif kind == "aws_s3_bucket_versioning" and first(v.get("versioning_configuration")).get("status") == "Enabled":
+                  yield "guards", f"bucket {code(look(v.get('bucket')))}", "keeps old versions of its files"
               elif not re.search("^aws_(iam|vpc_endpoint)|lifecycle|scaling", kind):
                   # Policies that sit on a resource and name who may use it.
                   doc = next((v[k] for k in ("policy", "access_policy", "resource_policy") if v.get(k) == LATER or statements(v.get(k)) is not None), None)
@@ -1055,9 +1065,11 @@ jobs:
                                 if v.get(k) not in (None, "", LATER)), key or LATER)
                   yield from rights(doc, known, on=f"{label(re.sub('_policy$', '', kind))} {code(tail(str(look(place)).split(':')[-1]))}")
 
-              if kind in GUARDS and v.get(GUARDS[kind][1], True) is not False:
-                  what = label(re.sub("_(lock_|object_lock_)?(configuration|attachment|association)$", "", kind))
-                  yield "guards", f"{what} {code(tail(look(v.get('bucket') or v.get('backup_vault_name') or v.get('resource_arn') or key or name)))}", GUARDS[kind][0]
+              if kind in GUARDS and v.get(GUARDS[kind][2], True) is not False:
+                  what, rule, _ = GUARDS[kind]
+                  place = str(look(v.get("bucket") or v.get("backup_vault_name") or v.get("resource_arn") or name))
+                  place = re.sub("^.*:loadbalancer/[^/]+/([^/]+)/.*$", r"\1", place)
+                  yield "guards", what + f" {code(place)}" * (place != LATER), rule
               if v.get("deletion_protection") is True:
                   yield "guards", f"{label(kind)} {code(name)}", "can't be deleted by mistake"
 
@@ -1066,7 +1078,7 @@ jobs:
               if v is None:
                   return []
               name = next((v[k] for k in ("name", "display_name", "bucket", "function_name", "identifier", "cluster_identifier") if v.get(k) not in (None, "", LATER)), r.key or LATER)
-              read = [on_people, *([on_github] if r.kind.startswith("github_") else []), *([on_aws] if re.match("aws_(?!identitystore|ssoadmin_(?!permissions_b))", r.kind) else [])]
+              read = [on_people, *([on_github] if r.kind.startswith("github_") else []), *([on_aws] if re.match("aws_(?!identitystore|ssoadmin)", r.kind) else [])]
               try:
                   return [f for part in read for f in part(r.kind, r.key, v, known, name)]
               except Exception as e:  # say so, rather than leave it out
@@ -1147,8 +1159,9 @@ jobs:
 
 
           # Types about access, and the settings of theirs that the lines above tell.
-          ACCESS = re.compile("_iam_|identitystore|ssoadmin|organizations_(policy|delegated)|_(membership|members?|collaborators?|role_assignment|ruleset|deploy_key|organization_settings|group_settings)$"
-                              "|deployment_policy|zero_trust_access_|(api|account)_token$|security_group_(ingress_)?rule$|public_access_block|_bucket_(policy|acl)|lambda_permission|function_url|_(topic|queue|key|repository|bus|vault|sink|secret)_policy$")
+          ACCESS = re.compile("_iam_|identitystore|ssoadmin|organizations_(policy|delegated)|zero_trust_access_|deployment_policy|_(api|account)_token$"
+                              "|_(membership|members?|collaborators?|role_assignment|deploy_key|organization_settings|group_settings)$|github_(team|.*_ruleset|.*_permissions)$|googleworkspace_(group|user)$"
+                              "|security_group_(ingress_)?rule$|public_access_block|_bucket_(policy|acl)|lambda_permission|function_url|_(topic|queue|key|repository|bus|vault|sink|secret)_policy$")
           TOLD = re.compile("(assume_role_policy|policy|inline_policy|content|managed_policy_arns|permissions_boundary|members|team|user|roles?|include|exclude|require|decision|rules|conditions|bypass_actors|enforcement|suspended"
                             "|permission|visibility|acl|cidr_.*|.*_port|ip_protocol|(block|ignore|restrict)_public_.*|default_repository_permission|deletion_protection|publicly_accessible)")
           NOISE = re.compile("(id|arn|etag|tags_all|node_id|revision|version(_id)?|.*_(at|on|date)|(last|latest)_.*)")
@@ -1182,7 +1195,7 @@ jobs:
               """Each resource that changes, with what the access lines don't tell: here, and waiting on main."""
               waiting, here, there = {r.address: r for r in base if r.action}, [], []
               for r in found:
-                  if not r.action:
+                  if not r.action or r.kind in ("time_sleep", "null_resource"):
                       continue
                   other = waiting.get(r.address)
                   same = other and (other.action, other.after) == (r.action, r.after)
@@ -1197,10 +1210,13 @@ jobs:
 
 
           def config(path):
-              """GitHub login -> email, and who and what -> the last day of a grant, from
-              jumpstart.yaml. Entries there take one line each: - { email: ..., github: ... }"""
-              emails, until = {}, {}
+              """From jumpstart.yaml: GitHub login -> email, who and what -> the last day of
+              a grant, and app ID -> name. Entries take one line: - { email: ..., github: ... }"""
+              emails, until, apps = {}, {}, {}
               for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines() if pathlib.Path(path).is_file() else ():
+                  app = re.match(r"\s*release_app_id:\s*[\"']?(\d+)", line)
+                  if app:
+                      apps[app[1]] = "release"
                   x = {k: v.strip().strip("\"'") for k, v in re.findall(r"(\w+):\s*(\"[^\"]*\"|'[^']*'|[^,{}]+)", line.split(" #")[0])} if re.match(r"\s*-\s*\{", line) else {}
                   if x.get("email") and x.get("github"):
                       emails[code(x["github"])] = code(x["email"].lower())
@@ -1209,7 +1225,7 @@ jobs:
                       what = {"aws": f"group {code(f'aws-{scope}-{role}')}", "cloudflare": f"group {code(f'cf-shared-{role}')}", "google": f"Google admin role {code(role)}",
                               "github": "owner of the GitHub organization" if role == "owner" else f"{role} on repo {code(scope)}"}.get(x.get("system", "aws"))
                       until[code(x["person"].lower()), what] = x["expires"]
-              return emails, until
+              return emails, until, apps
 
 
           def problems(plan):
@@ -1218,13 +1234,13 @@ jobs:
 
 
           def describe(stack, path, head, base=None):
-              found, before, known = resources(head), resources(base or {}), {**names(base or {}), **names(head)}
+              emails, until, apps = config(path)
+              found, before, known = resources(head), resources(base or {}), {**apps, **names(base or {}), **names(head)}
               now, new = Side(found, "before", known), Side(found, "after", known)
               old = Side(before, "after", known) if base is not None else now
               admins = {who for side in (now, new, old) for who, what in side.says if what == "policy `AdministratorAccess`"}
               admins |= {who for side in (now, new, old) for effect, who, action, where, _ in side.rights if (effect, action, where) == ("Allow", "*", "everything")}
               here, there = items(found, before, known)
-              emails, until = config(path)
               email = lambda who: emails.get(who, who)
               report = {"stack": stack, "compared": base is not None, "people": {group: sorted(map(email, who)) for group, who in people(new).items()},
                         "warnings": sorted(problems(head) - problems(base)) if base is not None else []}
@@ -1446,7 +1462,7 @@ jobs:
               text += f" **Protections:** {', '.join(said)}." if said else ""
               said = [f"{n[a]} {w}" for a, w in (("add", "added"), ("change", "changed"), ("import", "taken over"), ("forget", "let go")) if n[a]] + [f"**{gone} deleted**"] * bool(gone)
               text += f" **Infrastructure:** {', '.join(said) or 'no changes'}."
-              return text, bool(off or gone or any(a[3] for a in access))
+              return text, bool(off or any(a[3] for a in access) or any(i[0] in ("delete", "replace") for i in items))
 
 
           def comment(stacks, wanted, limit=60000):

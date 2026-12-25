@@ -172,9 +172,9 @@ class Protections(unittest.TestCase):
     def test_rulesets(self):
         rules = {"github_organization_ruleset.this": ruleset("deletion", "non_fast_forward")}
         self.assertIn("- Added to the default branch of `app`: can't be deleted; no force pushes\n", report({}, rules))
-        text = report(rules, {"github_organization_ruleset.this": ruleset("deletion", bypass=["42"])})
+        text = report(rules, {"github_organization_ruleset.this": ruleset("deletion", bypass=["42", "77"])}, config='github:\n  release_app_id: "77"\n')
         self.assertIn("- ⚠️ **Removed** from the default branch of `app`: no force pushes\n", text)
-        self.assertIn("- ⚠️ GitHub app `42` **gains** a way around the rules for the default branch of `app`\n", text)
+        self.assertIn("- ⚠️ GitHub apps `42`, `release` **gain** a way around the rules for the default branch of `app`\n", text)
         self.assertIn("**Protections:** **removed in 1**.", text)
 
     def test_same_rules_share_a_line(self):
@@ -186,7 +186,7 @@ class Protections(unittest.TestCase):
         rules, trail = ruleset("deletion"), {"name": "org", "enable_logging": True}
         text = report({"github_organization_ruleset.r": rules, "aws_cloudtrail.org": trail},
                       {"github_organization_ruleset.r": rules | {"enforcement": "disabled"}, "aws_cloudtrail.org": trail | {"enable_logging": False}})
-        self.assertIn("- ⚠️ **Removed** from CloudTrail `org`: records every AWS call\n", text)
+        self.assertIn("- ⚠️ **Removed** from trail `org`: records every AWS call\n", text)
         self.assertIn("- ⚠️ **Removed** from the default branch of `app`: can't be deleted\n", text)
 
     def test_public_bucket(self):
@@ -195,6 +195,23 @@ class Protections(unittest.TestCase):
         self.assertIn("- ⚠️ **Removed** from bucket `acme-files`: can't be made public\n", report(live, live | {"aws_s3_bucket_public_access_block.files": block | {"block_public_policy": False}}))
         # A bucket that is deleted has nothing left to protect.
         self.assertNotIn("**Protections**", report(live, {}))
+
+
+    def test_who_may_open_or_join(self):
+        """A company app without its sign-in, and a group people can add themselves to."""
+        app = {"cloudflare_zero_trust_access_application.console": {"domain": "console.acme.example", "policies": []}}
+        self.assertIn("- ⚠️ **Removed** from `console.acme.example`: opens only for those its Access policies let in\n", report(app, {}))
+        text = report({}, {'googleworkspace_group_settings.this["aws-prod-admin"]': {"who_can_join": "ALL_IN_DOMAIN_CAN_JOIN"}})
+        self.assertIn("- ⚠️ Everyone with a company Google account **gains** the right to join group `aws-prod-admin`\n", text)
+
+    def test_organization_policies(self):
+        deny = json.dumps({"Statement": [{"Effect": "Deny", "Action": "cloudtrail:StopLogging", "Resource": "*"}]})
+        live = {"aws_organizations_organizational_unit.w": {"id": "ou-abcd-11111111", "name": "Workloads"},
+                "aws_organizations_policy.guard": {"id": "p-12345678", "name": "guard", "content": deny},
+                "aws_organizations_policy_attachment.guard": {"policy_id": "p-12345678", "target_id": "ou-abcd-11111111"}}
+        self.assertIn("- Added to organization policy `guard`: blocks `cloudtrail:StopLogging` on everything\n", report({}, live))
+        text = report(live, {k: v for k, v in live.items() if "attachment" not in k})
+        self.assertIn("- ⚠️ **Removed** from AWS account or unit `Workloads`: held back by organization policy `guard`\n", text)
 
 
 class Infrastructure(unittest.TestCase):
