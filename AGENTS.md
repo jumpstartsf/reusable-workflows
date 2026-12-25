@@ -36,7 +36,9 @@ merge on their next run. To use the workflows, start with the
   production.
 - Checkout uses `persist-credentials: false`.
 - Validate account IDs and regions before using them.
-- Never upload a JSON plan, and never print a secret scan's finding.
+- Never upload a JSON plan, and never print a secret scan's finding. The report
+  on a pull request takes every value through `seen`, which hides sensitive
+  ones, and prints names with `code`, so they can't add Markdown.
 
 **Behavior**
 

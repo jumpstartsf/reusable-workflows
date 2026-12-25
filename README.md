@@ -74,7 +74,7 @@ Every input, secret and permission is in [docs/workflows.md](docs/workflows.md).
 
 | Workflow | What it does |
 | --- | --- |
-| [`terraform-plan`](docs/workflows.md#terraform-planyml) | Plans each stack and comments the result on the pull request. Also scans the Terraform and finds drift |
+| [`terraform-plan`](docs/workflows.md#terraform-planyml) | Plans each stack and comments on the pull request who gains or loses access and what is added, changed or deleted. Also scans the Terraform and finds drift |
 | [`terraform-apply`](docs/workflows.md#terraform-applyyml) | Applies the stacks in order after a merge or a release, and stops before destroying anything |
 | [`terraform-module-test`](docs/workflows.md#terraform-module-testyml) | Formats, validates, tests and scans a repo of Terraform modules |
 

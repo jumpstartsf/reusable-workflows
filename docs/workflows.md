@@ -65,7 +65,7 @@ leave out runs on the workflow's `runner` input.
 
 | Class | Jobs | Needs |
 | --- | --- | --- |
-| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `semver-release`, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
+| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `semver-release`, `terraform-plan`'s report, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
 | `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
 | `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
@@ -88,9 +88,26 @@ runs-on: ${{ fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TR
 
 ### terraform-plan.yml
 
-Plans every stack under `infra/` and comments the result on the pull request,
-one comment per stack. Also used nightly to find drift, and on a release pull
-request to show what production will get.
+Plans every stack under `infra/` and comments on the pull request what it
+changes. Also used nightly to find drift, and on a release pull request to show
+what production will get.
+
+The first comment is one report for every stack, in plain words:
+
+- **Access:** each person, group, role, workflow and app that gains or loses
+  something in AWS, Google Workspace, GitHub or Cloudflare. GitHub logins read
+  as the emails in `jumpstart.yaml`, and a temporary grant says until when.
+- **Protections:** rules that come or go, such as what a branch requires, a
+  role's boundary policy, or a bucket that can't be made public.
+- **Infrastructure:** what is deleted, added or changed, deletions first.
+
+⚠️ marks admin rights, public access, lost protections and deletions. Each stack
+that changes is also planned on the base branch, so work that was merged earlier
+and isn't applied yet is folded at the end instead of counted. Values Terraform
+marks as sensitive are never shown. The report is there to help a review, not to
+replace it: some policies are only known after the apply, and it says which.
+
+The full plan of each changed stack follows in a comment of its own.
 
 | Input | Default | Notes |
 | --- | --- | --- |
@@ -104,7 +121,7 @@ request to show what production will get.
 | `terraform_version` | `1.17.2` | |
 | `fail_on_changes` | `false` | Fail when a plan has changes |
 | `keep_changes` | `false` | Nightly drift check: keep what each plan would change for [drift-report](#drift-reportyml), as an artifact with names and no values |
-| `comment_on_pr` | `true` | One comment per stack, edited in place |
+| `comment_on_pr` | `true` | The report, and each changed stack's full plan. Both are edited in place |
 | `scan_fail_on` | `CRITICAL` | `HIGH`, `MEDIUM`, or `""` to report only |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity` |
 | `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-plan-role` |
