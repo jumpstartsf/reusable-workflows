@@ -30,6 +30,9 @@ on:
       app_private_key:
         description: That app's private key.
         required: true
+      modules_ssh_key:
+        description: Read-only deploy key, when the config module's source is git::ssh.
+        required: false
 
 permissions:
   contents: read
@@ -74,13 +77,32 @@ jobs:
               for m in re.finditer(r'source\s*=\s*"([^"]*//modules/config(?:\?ref=[^"]*)?)"', text):
                   found[m.group(1)] += 1
           source = found.most_common(1)[0][0] if found else ""
-          if not re.fullmatch(r"git::https://github\.com/[A-Za-z0-9-]+/modules\.git//modules/config(\?ref=[A-Za-z0-9._/-]+)?", source):
+          if not re.fullmatch(r"git::(https://|ssh://git@)github\.com/[A-Za-z0-9-]+/modules(-pro)?\.git//modules/config(\?ref=[A-Za-z0-9._/-]+)?", source):
               print("::error::No stack names a GitHub source for Jumpstart's config module, so there is no access to review.")
               sys.exit(1)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"source={source}\n")
           print(f"config module: {source}")
           PY
+
+      # Only for module sources that use git::ssh.
+      - name: Jumpstart modules key
+        env:
+          KEY: ${{ secrets.modules_ssh_key }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY" ] || { echo "No modules key passed."; exit 0; }
+          # RUNNER_TEMP is emptied when the job ends.
+          dir="$RUNNER_TEMP/jumpstart-ssh"
+          install -d -m 700 "$dir"
+          (umask 077 && printf '%s\n' "$KEY" > "$dir/key")
+          ssh-keygen -y -f "$dir/key" > /dev/null 2>&1 ||
+            { echo "::error::modules_ssh_key isn't a valid unencrypted SSH private key."; exit 1; }
+          # GitHub's published host keys.
+          curl -fsSL --retry 3 https://api.github.com/meta |
+            jq -re '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts" ||
+            { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
+          echo "GIT_SSH_COMMAND=ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
 
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
