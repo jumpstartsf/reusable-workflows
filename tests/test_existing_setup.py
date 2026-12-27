@@ -5,8 +5,11 @@ PyYAML, jq and terraform:
 
     python3 -m unittest tests.test_existing_setup -v
 """
+import base64
+import contextlib
 import copy
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -15,11 +18,13 @@ import shutil
 import subprocess
 import threading
 import unittest
+import unittest.mock
 
 from tests.test_cancel import QUICK, Job, State, script
-from tests.test_plan_report import READ, WORKFLOW, plan, report, write
+from tests.test_plan_report import READ, WORKFLOW, plan, report, script as python, write
 
 ON = "existing_setup: true\n"
+READ_GUARDRAILS = python("plan", "Check what guardrails would block")
 MEMBER, REPO, ORG = 'github_membership.this["raj"]', "github_repository.this", "aws_organizations_organization.this"
 SHARED = re.compile(r"( *# The same in terraform-plan\.yml.*?)\n *# ---- \(end of the shared part\)", re.S)
 
@@ -80,6 +85,10 @@ class Report(unittest.TestCase):
         text = first(people, people, prior_state=state)
         self.assertIn("Not touched:\n\n- 1 AWS account: `Production`\n- 1 Google account: `bo@acme.example`\n", text)
 
+    def test_an_account_becomes_an_environment(self):
+        same = {'module.organization.aws_organizations_account.adopted["prod-workloads"]': {"name": "Production", "email": "b@acme.example"}}
+        self.assertIn("AWS account `Production` becomes the `prod` environment. What runs in it isn't touched.", first(same, same))
+
     def test_only_with_the_setting(self):
         live, code = {REPO: {"name": "shop", "has_wiki": True}}, {REPO: {"name": "shop", "has_wiki": False}}
         for config in ("", "existing_setup: false\n", "# existing_setup: true\n"):
@@ -104,6 +113,114 @@ class Lost(unittest.TestCase):
     def test_both_workflows_have_the_same_code(self):
         plan_, apply = (SHARED.search((WORKFLOW.parent / f"terraform-{w}.yml").read_text())[1] for w in ("plan", "apply"))
         self.assertEqual(plan_, apply)
+
+
+class Guardrails(unittest.TestCase):
+    """An account the client already had moves under the guardrails. A stand-in for
+    the AWS CLI answers for it."""
+    maxDiff = None
+    ID, SSO = "111122223333", "/aws-reserved/sso.amazonaws.com/"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.check = staticmethod(READ_GUARDRAILS["check"])
+        cls.now = READ_GUARDRAILS["NOW"].date()
+
+    def rules(self):
+        ci = "arn:aws:iam::*:role/aws-*-terraform-*-role"
+        return [
+            {"Effect": "Deny", "Action": "*", "Resource": "*", "Condition": {"StringLike": {"aws:PrincipalArn": "arn:aws:iam::*:root"}}},
+            {"Effect": "Deny", "Action": ["cloudtrail:StopLogging"], "Resource": "*", "Condition": {"ArnNotLike": {"aws:PrincipalArn": ci}}},
+            {"Effect": "Deny", "NotAction": ["iam:*", "sts:*"], "Resource": "*", "Condition": {"StringNotEquals": {"aws:RequestedRegion": ["us-west-2"]}, "ArnNotLike": {"aws:PrincipalArn": ci}}},
+            {"Effect": "Deny", "Action": ["iam:CreateUser"], "Resource": "*"},
+            {"Effect": "Deny", "Action": "*", "Resource": "*", "Condition": {"ArnLike": {"aws:PrincipalArn": f"arn:aws:iam::*:role{self.SSO}*"}, "ArnNotLike": {"aws:PrincipalArn": [f"arn:aws:iam::*:role{self.SSO}*AWSReservedSSO_aws-prod-admin-ps_*"]}}},
+        ]
+
+    def event(self, source, name, user=None, **more):
+        return {"EventSource": f"{source}.amazonaws.com", "EventName": name, "EventTime": f"{self.now}T10:00:00+00:00",
+                "CloudTrailEvent": json.dumps({"userIdentity": user or {"type": "IAMUser", "userName": "jenkins", "arn": f"arn:aws:iam::{self.ID}:user/jenkins"}, **more})}
+
+    def look(self, busy=True, closed=False, no_bills=False):
+        role = lambda name: {"RoleName": f"AWSReservedSSO_{name}_0123456789abcdef", "Arn": f"arn:aws:iam::{self.ID}:role{self.SSO}us-west-2/AWSReservedSSO_{name}_0123456789abcdef"}
+        assumed = lambda name, path="": {"type": "AssumedRole", "sessionContext": {"sessionIssuer": {"userName": name, "arn": f"arn:aws:iam::{self.ID}:role/{path}{name}"}}}
+        seen = {
+            ("eu-west-1", "false"): [self.event("ec2", "RunInstances"), self.event("iam", "CreateRole")],
+            # A failed call, AWS's own service, and Jumpstart's CI are no use of the region.
+            ("us-east-1", "false"): [self.event("ec2", "RunInstances", errorCode="AccessDenied"), self.event("ec2", "CreateTags", assumed("AWSServiceRoleForAutoScaling", "aws-service-role/autoscaling.amazonaws.com/")),
+                                     self.event("s3", "CreateBucket", assumed("aws-prod-terraform-apply-role")), self.event("iam", "CreateRole")],
+            ("us-east-1", "CreateUser"): [self.event("iam", "CreateUser"), self.event("transfer", "CreateUser")],
+        } if busy else {}
+        calls = []
+
+        def aws(*args, role=None, region=None):
+            calls.append((args, role))
+            if role and closed:
+                raise RuntimeError("AccessDenied")
+            command, get = args[:2], lambda flag: args[args.index(flag) + 1]
+            if command == ("cloudtrail", "lookup-events"):
+                return {"Events": seen.get((region, get("--lookup-attributes").split("AttributeValue=")[1]), [])}
+            if command == ("ce", "get-cost-and-usage"):
+                if no_bills:
+                    raise RuntimeError("DataUnavailableException")
+                cost = lambda r, s, a: {"Keys": [r, s], "Metrics": {"UnblendedCost": {"Amount": a}}}
+                return {"ResultsByTime": [{"Groups": [cost("eu-west-1", "Amazon Simple Storage Service", "1.2"), cost("us-east-1", "AWS CloudTrail", "2"), cost("us-east-1", "Amazon DynamoDB", "0")]}]} if busy else {}
+            if command == ("iam", "get-credential-report"):
+                last = f"{self.now}T09:00:00+00:00" if busy else "no_information"
+                return {"Content": base64.b64encode(f"user,password_last_used,access_key_1_active,access_key_1_last_used_date,access_key_2_active,access_key_2_last_used_date\n<root_account>,{last},{str(busy).lower()},N/A,false,N/A\n".encode()).decode()}
+            if command == ("iam", "list-roles"):
+                return {"Roles": [role_("aws-prod-admin-ps")] + [role_("PowerUsers")] * busy}
+            return {
+                ("sts", "get-caller-identity"): {}, ("ec2", "describe-regions"): {"Regions": [{"RegionName": r} for r in ("us-west-2", "us-east-1", "eu-west-1")]},
+                ("iam", "generate-credential-report"): {"State": "COMPLETE"}, ("iam", "get-role"): {"Role": {"RoleLastUsed": {"LastUsedDate": f"{self.now}T08:00:00+00:00"}}},
+                ("organizations", "list-parents"): {"Parents": [{"Id": {self.ID: "ou-live", "ou-live": "ou-work"}.get(args[-1], "r-abcd")}]},
+                ("organizations", "list-roots"): {"Roots": [{"PolicyTypes": [{"Type": "SERVICE_CONTROL_POLICY", "Status": "ENABLED"}]}]},
+                ("organizations", "list-policies-for-target"): {"Policies": [{"Name": "FullAWSAccess", "AwsManaged": True}] + [{"Name": "no-public-s3", "AwsManaged": False}] * ("ou-work" in args)},
+                ("cloudformation", "list-stack-sets"): {"Summaries": [{"StackSetName": n, "PermissionModel": "SERVICE_MANAGED", "AutoDeployment": {"Enabled": on, "RetainStacksOnAccountRemoval": False}} for n, on in (("security-roles", True), ("aws-prod-adopted-stackset", False))]},
+                ("cloudformation", "list-stack-instances"): {"Summaries": [{"OrganizationalUnitId": "ou-work"}]},
+            }[command]
+
+        role_ = role
+        with unittest.mock.patch.dict(READ_GUARDRAILS, aws=aws), unittest.mock.patch.dict(os.environ, AWS_ROLE_ARN="arn:aws:iam::999999999999:role/aws-mgmt-terraform-plan-role"), contextlib.redirect_stderr(io.StringIO()):
+            found = self.check("prod", self.ID, self.rules())
+        self.assertEqual({r for _, r in calls if r}, {f"arn:aws:iam::{self.ID}:role/aws-prod-terraform-plan-role"})
+        self.assertFalse([a for a, _ in calls if not re.match("get|list|describe|lookup|generate", a[1])], "it only reads")
+        return write([{"stack": "foundation/aws-org", "compared": True, "people": {}, "warnings": [], "here": {"access": [], "guards": [], "items": []}, "main": {"access": [], "guards": [], "items": []}, "guardrails": [found]}])
+
+    def test_what_stops_working(self):
+        text = self.look()
+        self.assertTrue(text.startswith("### ⚠️"), text)
+        self.assertIn(f"""**Guardrails for prod** (account `{self.ID}`)
+
+⚠️ **In use now, and blocked once this is applied:**
+
+- Region `eu-west-1`: it makes changes there (`ec2:RunInstances`) and it pays for Amazon Simple Storage Service there. To keep it, add it to `client.regions.allowed`.
+- `iam:CreateUser`: used 1 time, last on {self.now}, by `jenkins`.
+- The root user: last used on {self.now}.
+- The root user's access key, which is active.
+- Everyone who signs in with permission set `PowerUsers` (last used on {self.now}).
+
+It moves to another unit, so what its current one gives it stops applying:
+
+- service control policy `no-public-s3`
+- StackSet `security-roles`, **which deletes its stacks from the account**
+""", text)
+
+    def test_nothing_in_use(self):
+        self.assertIn("Nothing it did in the last 90 days would be blocked.", self.look(busy=False))
+
+    def test_what_it_cannot_check(self):
+        text = self.look(no_bills=True)
+        self.assertIn("- Region `eu-west-1`: it makes changes there (`ec2:RunInstances`). To keep it", text)
+        self.assertIn("⚠️ Couldn't check the regions it uses. The run below has the error.", text)
+        text = self.look(closed=True)
+        self.assertIn("⚠️ **Not checked.** Jumpstart's roles aren't in this account yet", text)
+        self.assertNotIn("Nothing it did", text)
+
+    def test_only_accounts_that_move(self):
+        policy = lambda name, index, sid: {"type": "aws_organizations_policy", "name": name, "index": index, "change": {"after": {"content": json.dumps({"Statement": [{"Sid": sid}]})}}}
+        account = lambda key, old, new, unknown=False, name="adopted": {"type": "aws_organizations_account", "name": name, "index": f"{key}-workloads", "change": {"before": {"id": key, "parent_id": old}, "after": {"id": key, "parent_id": new}, "after_unknown": {"parent_id": True} if unknown else {}}}
+        made = {"resource_changes": [policy("baseline", None, "all"), policy("protected", "prod", "prod"), account("prod", "ou-1", None, True), account("staging", "ou-1", "ou-2"), account("dev", "ou-1", "ou-1"), account("logs", "ou-1", "ou-2", name="this")]}
+        self.assertEqual([(s, a, [x["Sid"] for x in d]) for s, a, d in READ_GUARDRAILS["moves"](made)], [("prod", "prod", ["all", "prod"]), ("staging", "staging", ["all"])])
 
 
 class Steps(unittest.TestCase):
