@@ -18,6 +18,27 @@ Workflows find the account and region in GitHub variables (`AWS_ACCOUNT_ID`,
 `AWS_REGION`, `AWS_MGMT_ACCOUNT_ID`), which the Jumpstart modules set. You can
 pass them as inputs instead.
 
+## Write keys
+
+Applies also need keys for GitHub, Cloudflare and Google sign-in. In your infra
+repo, save them as secrets of the `infra` environment, which only `main` can
+use: `CLOUDFLARE_API_TOKEN`, `TF_GITHUB_APP_ID`,
+`TF_GITHUB_APP_INSTALLATION_ID`, `TF_GITHUB_APP_PRIVATE_KEY` and
+`GOOGLE_IDP_CLIENT_SECRET`. Production applies from `infra-prod`. The apply on
+`main` copies the Cloudflare token there when it has none.
+
+Your workflow still passes each one by name, as the starter does. GitHub gives
+the apply the environment's value, and an empty one, with no error, for a key
+that [isn't passed](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows).
+
+On GitHub Free, private repos have no environments, so save the keys as
+repository secrets. A workflow on any branch can use those. Once you move to a
+paid plan and apply from `infra`, the first green apply copies them there, and
+its summary links to the page where you delete the old copies.
+
+To replace a key, change it in the environment, in `infra-prod` too for the
+Cloudflare token.
+
 ## From pull request to production
 
 ```
@@ -95,9 +116,9 @@ modules' [existing setup guide](https://github.com/jumpstartsf/modules/blob/main
 ## Security
 
 - **Read and write are separate.** Pull requests get read-only credentials.
-  Write credentials are secrets of the `infra` and `infra-prod` environments.
-  The exception is Google Workspace, where plan and apply share a service
-  account.
+  [Write keys](#write-keys) are secrets of the `infra` and `infra-prod`
+  environments. The exception is Google Workspace, where plan and apply share a
+  service account.
 - **Production trusts only releases.** Its roles refuse anything that runs from
   `main` or a pull request.
 - **Access needs its approvers.** Every grant is checked on the pull request,

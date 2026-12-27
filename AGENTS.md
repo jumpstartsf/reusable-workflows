@@ -33,7 +33,8 @@ merge on their next run. To use the workflows, start with the
   in. Never add stored keys or chain roles through another account.
 - Pull request jobs use read-only credentials. Write credentials come only from
   a GitHub environment that deploys from `main`, or from release tags for
-  production.
+  production. Callers pass each one by name, and one that isn't passed arrives
+  empty, so give a secret here the name it has in GitHub.
 - Checkout uses `persist-credentials: false`.
 - Validate account IDs and regions before using them.
 - Never upload a JSON plan, and never print a secret scan's finding. The report
@@ -56,6 +57,8 @@ merge on their next run. To use the workflows, start with the
 - A pull request's image scan fails only on what it adds, compared with `main`'s
   parts list. With no list, everything counts as added.
 - No step runs `terraform destroy`, `import` or `state`.
+- `terraform-apply` never applies a plan after which its own role wouldn't
+  trust the run.
 - `access_removal_types` holds only types whose deletion takes access away.
   Never a user, account, repo, zone or anything that holds data.
 - `skip_envs` and `only_envs` work the same in `terraform-plan` and

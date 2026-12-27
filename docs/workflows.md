@@ -152,7 +152,8 @@ release tag for production. Stops on any plan that destroys or replaces
 something until a person allows it. With `existing_setup: true` in
 `jumpstart.yaml`, it also stops when taking over something the client already
 had would remove part of it: a setting cleared or switched off, an entry dropped
-from a list, or a lower role.
+from a list, or a lower role. A plan that would lock CI out of its own AWS role
+always stops.
 
 | Input | Default | Notes |
 | --- | --- | --- |
@@ -163,18 +164,18 @@ from a list, or a lower role.
 | `only_envs` | `""` | For a release: apply only these environments' stacks. The run must be on a release tag. Foundation stacks are left out |
 | `infra_dir` | `infra` | |
 | `stacks` | `""` | Empty applies every stack |
-| `skip_stacks` | `foundation/bootstrap` | Stacks CI never applies. An admin applies bootstrap by hand |
+| `skip_stacks` | `foundation/bootstrap` | Stacks CI never applies. Pass `""` to apply bootstrap too, as the starter does |
 | `allow_destroy` | `false` | Set only from a manual run, after reading the plan |
 | `access_removal_types` | the access types | Resource types that may be deleted without `allow_destroy`, because deleting one only removes someone's access |
 | `terraform_version` | `1.17.2` | |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | |
 | `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-apply-role` |
 
-Secrets are the **write** credentials. Store them in the GitHub environment
-the job runs in (`infra`, and `infra-prod` for the ones production needs):
-`CLOUDFLARE_API_TOKEN`, `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
-`GITHUB_APP_PRIVATE_KEY` and `GOOGLE_IDP_CLIENT_SECRET`. The workflow reads
-them from there, so the caller passes nothing.
+Secrets are the **write** keys: `cloudflare_api_token`, `tf_github_app_id`,
+`tf_github_app_installation_id`, `tf_github_app_private_key` and
+`google_idp_client_secret`. Store them in the GitHub environment the job runs
+in, under the same names in capitals, and pass each one by name:
+[Write keys](guide.md#write-keys).
 
 One apply runs at a time per repo, and the next one waits.
 
