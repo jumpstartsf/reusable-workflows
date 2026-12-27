@@ -9,8 +9,8 @@
 # replaces anything stops the run until a person allows it with allow_destroy;
 # removing someone's access is the exception.
 #
-# Signs in to each account with GitHub OIDC; no stored keys. Safe to cancel:
-# Terraform saves its state and releases its lock first.
+# Signs in to each account with GitHub OIDC; no stored cloud keys. Safe to
+# cancel: Terraform saves its state and releases its lock first.
 # Inputs and secrets: docs/workflows.md
 name: terraform-apply
 
@@ -45,7 +45,7 @@ on:
         type: string
         default: ""
       skip_stacks:
-        description: Stacks never applied from CI. Bootstrap changes the CI roles themselves, so an admin applies it.
+        description: Stacks never applied from CI. Pass "" to apply bootstrap too; a plan that would lock CI out of its own role is stopped.
         type: string
         default: foundation/bootstrap
       allow_destroy:
@@ -84,16 +84,26 @@ on:
         description: Minutes before the apply job is stopped, the same clean way as a cancel. Keep it under GitHub's own limit for the runner (360 on hosted ones), which stops a job without warning.
         type: number
         default: 350
-    # Write credentials. Store them as secrets of the GitHub environment
-    # (inputs.environment); the job reads them from there.
+    # Write keys. Store them as secrets of the GitHub environment
+    # (inputs.environment), and pass each one by name all the same: one that
+    # isn't passed arrives empty, with no error.
     secrets:
       cloudflare_api_token:
         required: false
+      tf_github_app_id:
+        required: false
+      tf_github_app_installation_id:
+        required: false
+      tf_github_app_private_key:
+        required: false
       github_app_id:
+        description: Older name of tf_github_app_id.
         required: false
       github_app_installation_id:
+        description: Older name of tf_github_app_installation_id.
         required: false
       github_app_private_key:
+        description: Older name of tf_github_app_private_key.
         required: false
       modules_ssh_key:
         description: Read-only deploy key for module sources that use git::ssh (JUMPSTART_MODULES_SSH_KEY).
@@ -130,11 +140,12 @@ jobs:
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
       CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token }}
-      GITHUB_APP_ID: ${{ secrets.github_app_id }}
-      GITHUB_APP_INSTALLATION_ID: ${{ secrets.github_app_installation_id }}
+      GITHUB_APP_ID: ${{ secrets.tf_github_app_id || secrets.github_app_id }}
+      GITHUB_APP_INSTALLATION_ID: ${{ secrets.tf_github_app_installation_id || secrets.github_app_installation_id }}
       TF_VAR_google_idp_client_secret: ${{ secrets.google_idp_client_secret }}
       TF_VAR_console_github_app_private_key: ${{ secrets.console_github_app_private_key }}
       TF_VAR_app_google_client_secret: ${{ secrets.app_google_client_secret }}
+      LOCK_KEYS: ${{ inputs.environment != '' && inputs.only_envs == '' && secrets.tf_github_app_private_key != '' }}
     steps:
       - name: Only from main, or a release tag for release environments
         env:
@@ -228,7 +239,7 @@ jobs:
       # The GitHub provider reads the key itself, not a path.
       - name: GitHub App key
         env:
-          KEY: ${{ secrets.github_app_private_key }}
+          KEY: ${{ secrets.tf_github_app_private_key || secrets.github_app_private_key }}
         run: |
           set -euo pipefail
           if [ -n "$KEY" ]; then
@@ -417,6 +428,23 @@ jobs:
           PY
           existing=""
           if grep -qsE '^existing_setup: *true\b' "$INFRA_DIR/jumpstart.yaml"; then existing=true; fi
+          # When the plan stops this job's own role trusting it, prints whom the
+          # role would trust instead. CI couldn't sign in again to undo that.
+          role=${AWS_ROLE_ARN:-}
+          role=${role##*/}
+          sub=$(jq -rR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson.sub' "$RUNNER_TEMP/oidc/token" 2> /dev/null)
+          locked_out() {
+            jq -r --arg role "$role" --arg sub "$sub" '
+              def list: if type == "array" then .[] else . // empty end;
+              def matches: gsub("(?<c>[^A-Za-z0-9*?])"; "\\\(.c)") | gsub("\\*"; ".*") | gsub("\\?"; ".") | . as $like | $sub | test("^\($like)$");
+              .resource_changes[]?
+              | select(.type == "aws_iam_role" and .change.before.name == $role).change
+              | select(.before.assume_role_policy != .after.assume_role_policy)
+              | [.after.assume_role_policy // "{}" | fromjson.Statement | list | select(.Effect == "Allow").Condition
+                 | (.StringLike, .StringEquals)["token.actions.githubusercontent.com:sub"]? | list]
+              | select(any(.[]; matches) | not)
+              | if length > 0 then map("`\(.)`") | join(", ") else "nobody" end' "$RUNNER_TEMP/plan.json"
+          }
           echo "## Apply" >> "$summary"
           # On fd 3, so nothing Terraform runs can read the list.
           while IFS= read -r stack <&3; do
@@ -450,7 +478,17 @@ jobs:
               echo "- ❌ \`$stack\`: couldn't check what the plan changes in the existing setup" >> "$summary"
               exit 1
             fi
+            trusted=$(locked_out) || trusted="a policy this step can't read"
             rm -f "$RUNNER_TEMP/plan.json"
+            if [ -n "$trusted" ]; then
+              {
+                echo "- ⛔ \`$stack\`: stopped. \`$role\` would no longer trust this workflow, and CI couldn't sign in again to undo it."
+                echo "  This run is \`$sub\`. The role would trust: $trusted."
+                echo "  Change the workflow's \`environment\` first, so it runs as one of those."
+              } >> "$summary"
+              echo "::error title=$stack would lock CI out::Stopped before applying. See the job summary."
+              exit 1
+            fi
             if [ -n "$removals" ]; then
               {
                 echo "- \`$stack\`: removes access:"
@@ -541,3 +579,56 @@ jobs:
             [ -z "$left" ] || echo "- Not reached: \`${left// /\`, \`}\`"
             echo "- To finish, run this workflow by hand on \`$GITHUB_REF_NAME\`."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # After a move from GitHub Free, the keys are still the repo's own secrets,
+      # which a workflow on any branch can use. They have just worked, so this
+      # copies them into the environment.
+      - name: Token to lock the write keys
+        id: lock
+        if: env.LOCK_KEYS == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.tf_github_app_id }}
+          private-key: ${{ secrets.tf_github_app_private_key }}
+          permission-environments: write
+
+      - name: Lock the write keys to the environment
+        if: steps.lock.outputs.token != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.lock.outputs.token }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          RELEASE_ENVS: ${{ inputs.skip_envs }}
+          TF_GITHUB_APP_ID: ${{ secrets.tf_github_app_id }}
+          TF_GITHUB_APP_INSTALLATION_ID: ${{ secrets.tf_github_app_installation_id }}
+          TF_GITHUB_APP_PRIVATE_KEY: ${{ secrets.tf_github_app_private_key }}
+          GOOGLE_IDP_CLIENT_SECRET: ${{ secrets.google_idp_client_secret }}
+          CONSOLE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.console_github_app_private_key }}
+          APP_GOOGLE_CLIENT_SECRET: ${{ secrets.app_google_client_secret }}
+        run: |
+          set -euo pipefail
+          copied=()
+          copy() {  # environment, secrets: the ones it doesn't have yet
+            local environment="$1" have name
+            shift
+            have=$(gh api "repos/$GITHUB_REPOSITORY/environments/$environment/secrets?per_page=100" --jq '.secrets[].name') || return 1
+            for name in "$@"; do
+              if [ -n "${!name:-}" ] && ! grep -qx "$name" <<< "$have"; then
+                printf %s "${!name}" | gh secret set "$name" --env "$environment" --repo "$GITHUB_REPOSITORY" || return 1
+                copied+=("$name")
+              fi
+            done
+          }
+          copy "$ENVIRONMENT" CLOUDFLARE_API_TOKEN TF_GITHUB_APP_ID TF_GITHUB_APP_INSTALLATION_ID TF_GITHUB_APP_PRIVATE_KEY \
+            GOOGLE_IDP_CLIENT_SECRET CONSOLE_GITHUB_APP_PRIVATE_KEY APP_GOOGLE_CLIENT_SECRET
+          if [ "${#copied[@]}" -gt 0 ]; then
+            page="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/settings/secrets/actions"
+            names=$(printf ', %s' "${copied[@]}")
+            echo "- 🔒 The write keys are in the \`$ENVIRONMENT\` environment now, which only \`main\` can use. [Delete the repo's own copies]($page): ${names#, }" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Delete the old copies of the write keys::They are in the $ENVIRONMENT environment now, so the repo's own secrets can go: ${names#, }. $page"
+          fi
+          # Production's stacks need this one, in an environment of their own.
+          for env in $RELEASE_ENVS; do
+            copy "$ENVIRONMENT-$env" CLOUDFLARE_API_TOKEN || echo "::notice::The $ENVIRONMENT-$env environment has no Cloudflare token yet."
+          done
