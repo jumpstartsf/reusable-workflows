@@ -49,7 +49,7 @@ on:
         type: string
         default: foundation/bootstrap
       allow_destroy:
-        description: Apply plans that destroy or replace resources. Only from a manual run.
+        description: Apply plans that destroy or replace resources, or that remove a setting from a client's existing setup. Only from a manual run.
         type: boolean
         default: false
       access_removal_types:
@@ -61,7 +61,8 @@ on:
         default: >-
           aws_identitystore_group_membership aws_identitystore_user aws_ssoadmin_account_assignment
           googleworkspace_group_members googleworkspace_role_assignment
-          github_membership github_team_members cloudflare_account_member
+          github_membership github_team_members github_team_repository github_repository_collaborator
+          cloudflare_account_member
       terraform_version:
         type: string
         default: "1.17.2"
@@ -360,6 +361,62 @@ jobs:
             sed -n '/Lock Info:/,/Created:/p' "$run/log" | sed 's/^[^A-Za-z]*/  /'
             echo '  ```'
           }
+          cat > "$RUNNER_TEMP/takeover.py" <<'PY'
+          """What a plan would take away from the setup a client had before Jumpstart, one
+          line each.    takeover.py PLAN"""
+          import json, re, sys
+          # ---- Taking over what was there -----------------------------------------------
+          # The same in terraform-plan.yml and terraform-apply.yml.
+          # Settings that only Terraform has, or that no longer do anything.
+          IDLE = {"github_repository": ("auto_init", "archive_on_destroy", "has_downloads", "ignore_vulnerability_alerts_during_read"), "github_membership": ("downgrade_on_destroy",)}
+          COMPUTED = re.compile("(id|arn|etag|tags_all|node_id|revision|version(_id)?|.*_(at|on|date)|(last|latest)_.*)")
+          RANKS = ("none", "read", "pull", "triage", "member", "write", "push", "maintain", "admin", "owner")
+
+
+          def taken(before, after, unknown=None, key=""):
+              """Whether something that is there now is gone afterwards: a value cleared, a
+              switch turned off, an entry dropped, or someone's role lowered."""
+              nothing = (None, "", False, "off", 0)
+              if unknown is True or before == after or before in nothing or before in ([], {}):
+                  return False
+              if after in nothing or after in ([], {}):
+                  return True
+              if isinstance(before, dict) and isinstance(after, dict):
+                  return any(taken(v, after.get(k), (unknown or {}).get(k) if isinstance(unknown, dict) else None, k) for k, v in before.items())
+              if isinstance(before, list) and isinstance(after, list):
+                  if len(before) == len(after) == 1 and isinstance(before[0], dict):
+                      return taken(before[0], after[0], unknown[0] if isinstance(unknown, list) and unknown else None, key)
+                  return any(x not in after for x in before)
+              if key in ("role", "permission", "default_repository_permission") and before in RANKS and after in RANKS:
+                  return RANKS.index(after) < RANKS.index(before)
+              return False
+
+
+          def takeover(change):
+              """What an import changes in a resource: {setting: whether something is lost}, or
+              None when nothing is imported."""
+              c = change["change"]
+              if not c.get("importing"):
+                  return None
+              if "delete" in c["actions"]:
+                  return {"everything": True}
+              before, after, unknown = c.get("before") or {}, c.get("after") or {}, c.get("after_unknown") or {}
+              skip = ("timeouts", *IDLE.get(change["type"], ()))
+              return {k: taken(before.get(k), after.get(k), unknown.get(k), k) for k in sorted({*before, *after})
+                      if before.get(k) != after.get(k) and k not in skip and not COMPUTED.fullmatch(k) and not (unknown.get(k) and after.get(k) is None)}
+
+
+          # ---- (end of the shared part)
+
+
+          if __name__ == "__main__":
+              for r in json.load(open(sys.argv[1])).get("resource_changes") or []:
+                  lost = [k for k, gone in (takeover(r) or {}).items() if gone]
+                  if lost:
+                      print(f"{r['address']}: {', '.join(lost)}")
+          PY
+          existing=""
+          if grep -qsE '^existing_setup: *true\b' "$INFRA_DIR/jumpstart.yaml"; then existing=true; fi
           echo "## Apply" >> "$summary"
           # On fd 3, so nothing Terraform runs can read the list.
           while IFS= read -r stack <&3; do
@@ -387,6 +444,12 @@ jobs:
             ok_types=$(jq -cn --arg t "$ACCESS_REMOVAL_TYPES" '$t | split(" ") | map(select(length > 0))')
             deletes=$(jq -r --argjson ok "$ok_types" '.resource_changes[]? | select(.change.actions | index("delete")) | select(.type as $t | $ok | index($t) | not) | .address' "$RUNNER_TEMP/plan.json")
             removals=$(jq -r --argjson ok "$ok_types" '.resource_changes[]? | select(.change.actions | index("delete")) | select(.type as $t | $ok | index($t)) | .address' "$RUNNER_TEMP/plan.json")
+            lost=""
+            if [ "$existing" = true ] && ! lost=$(python3 -I "$RUNNER_TEMP/takeover.py" "$RUNNER_TEMP/plan.json"); then
+              rm -f "$RUNNER_TEMP/plan.json"
+              echo "- ❌ \`$stack\`: couldn't check what the plan changes in the existing setup" >> "$summary"
+              exit 1
+            fi
             rm -f "$RUNNER_TEMP/plan.json"
             if [ -n "$removals" ]; then
               {
@@ -401,6 +464,15 @@ jobs:
                 echo "  If that is intended, run this workflow by hand with allow_destroy."
               } >> "$summary"
               echo "::error title=$stack would destroy resources::Stopped before applying. See the job summary."
+              exit 1
+            fi
+            if [ -n "$lost" ] && [ "$ALLOW_DESTROY" != true ]; then
+              {
+                echo "- ⛔ \`$stack\`: stopped. The plan would remove settings that were there before Jumpstart:"
+                while IFS= read -r a; do echo "  - \`$a\`"; done <<< "$lost"
+                echo "  To keep them, change jumpstart.yaml. To let them go, run this workflow by hand with allow_destroy."
+              } >> "$summary"
+              echo "::error title=$stack would change your existing setup::Stopped before applying. See the job summary."
               exit 1
             fi
             echo applying > "$run/phase"
