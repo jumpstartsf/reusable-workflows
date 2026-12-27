@@ -394,12 +394,22 @@ jobs:
 
       - name: Plan
         id: plan
+        env:
+          CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
         run: |
           set +e -uo pipefail  # plan exits 2 when it has changes
           terraform -chdir="$STACK_DIR" plan -no-color -lock=false -detailed-exitcode -out=tfplan > "$RUNNER_TEMP/plan.log" 2>&1
           code=$?
           cat "$RUNNER_TEMP/plan.log"
           kept="$RUNNER_TEMP/changes-${STACK//\//--}.json"
+          # The first pull request of a client with an existing setup is planned
+          # before the accounts some stacks work in exist.
+          if [ "$code" -eq 1 ] && [ "$GITHUB_EVENT_NAME" = pull_request ] && grep -qE '^existing_setup: *true\b' "$CONFIG" &&
+            grep -q 'No stored state was found' "$RUNNER_TEMP/plan.log" && [ "$(grep -c 'Error: ' "$RUNNER_TEMP/plan.log")" -eq "$(grep -c 'Error: Unable to find remote state' "$RUNNER_TEMP/plan.log")" ]; then
+            echo "::notice title=$STACK::Planned after the first apply, which makes what this stack builds on."
+            echo "outcome=waiting" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$code" -eq 1 ]; then
             jq -n --arg stack "$STACK" '{stack: $stack, outcome: "failed", changes: []}' > "$kept"
             echo "outcome=failed" >> "$GITHUB_OUTPUT"
@@ -452,6 +462,7 @@ jobs:
             case "$OUTCOME" in
               failed)  echo "### ❌ \`$STACK\`: plan failed" ;;
               none)    echo "### ✅ \`$STACK\`: no changes" ;;
+              waiting) echo "### \`$STACK\`: planned after the first apply" ;;
               changes) echo "### \`$STACK\`: $ADD to add, $CHANGE to change, $REPLACE to replace, $DESTROY to destroy" ;;
             esac
             if [ -s "$RUNNER_TEMP/deletes.txt" ]; then
@@ -489,7 +500,7 @@ jobs:
           id=${ids%%$'\n'*}
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
-          elif [ "$OUTCOME" != none ]; then   # the report lists stacks with no changes
+          elif [ "$OUTCOME" != none ] && [ "$OUTCOME" != waiting ]; then   # the report lists these
             gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
           fi
 
@@ -510,6 +521,233 @@ jobs:
           persist-credentials: false
           ref: ${{ steps.base.outputs.commit }}
           path: .jumpstart-base
+
+      # An account the client already had, on its way under the guardrails. Its own
+      # plan role, there since an earlier apply, reads what it does.
+      - name: Check what guardrails would block
+        id: guardrails
+        if: ${{ !cancelled() && inputs.comment_on_pr && github.event_name == 'pull_request' && steps.plan.outputs.outcome == 'changes' }}
+        env:
+          CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+        run: |
+          set -euo pipefail
+          grep -qsE '^existing_setup: *true\b' "$CONFIG" || exit 0
+          cat > "$RUNNER_TEMP/guardrails.py" <<'PY'
+          """What Jumpstart's guardrails would block in an account that was there before
+          it, from what the account did in the last 90 days. Only reads.
+
+              guardrails.py FOLDER     FOLDER holds a tfplan. Prints a JSON list, with an
+                                       entry for each account the plan puts under them.
+
+          The rules come from the plan, so this follows whatever the policies say."""
+          import collections, concurrent.futures, csv, datetime, fnmatch, io, json, os, re, subprocess, sys, time
+
+          DAYS = 90
+          NOW = datetime.datetime.now(datetime.timezone.utc)
+          # On in every region for security, so a bill for them is no sign of use.
+          QUIET = {"AWS CloudTrail", "AWS Config", "Amazon GuardDuty", "AWS Security Hub", "AWS Key Management Service", "AmazonCloudWatch", "Tax"}
+
+
+          def many(x):
+              return x if isinstance(x, list) else [] if x is None else [x]
+
+
+          def aws(*args, role=None, region=None):
+              env = {**os.environ, "AWS_RETRY_MODE": "adaptive", "AWS_MAX_ATTEMPTS": "8", "AWS_PAGER": ""}
+              env.update({"AWS_ROLE_ARN": role} if role else {})
+              done = subprocess.run(["aws", *args, "--output", "json", *(["--region", region] if region else [])], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+              if done.returncode:
+                  raise RuntimeError(done.stderr.strip()[-300:])
+              return json.loads(done.stdout or "{}")
+
+
+          def moves(plan):
+              """[scope, account ID, the policies' statements] for each account that moves."""
+              content = {}
+              for r in plan.get("resource_changes") or []:
+                  if r["type"] == "aws_organizations_policy" and r["name"] in ("baseline", "protected"):
+                      content[r["name"], r.get("index")] = json.loads(((r["change"].get("after") or {}).get("content")) or "{}")
+              for r in plan.get("resource_changes") or []:
+                  c = r["change"]
+                  if r["type"] != "aws_organizations_account" or r["name"] != "adopted" or not c.get("before") or not c.get("after"):
+                      continue
+                  if (c.get("after_unknown") or {}).get("parent_id") or c["before"].get("parent_id") != c["after"].get("parent_id"):
+                      scope = r["index"].removesuffix("-workloads")
+                      yield scope, c["before"]["id"], [s for k in (("baseline", None), ("protected", scope)) for s in many(content.get(k, {}).get("Statement"))]
+
+
+          def like(text, patterns):
+              return any(fnmatch.fnmatchcase(text.lower(), p.lower()) for p in many(patterns))
+
+
+          def exempt(statement):
+              return many(((statement.get("Condition") or {}).get("ArnNotLike") or {}).get("aws:PrincipalArn"))
+
+
+          def who(event):
+              """Whose call it was, as a name and an ARN, or None when a policy never applies to it."""
+              x = json.loads(event["CloudTrailEvent"])
+              user = x.get("userIdentity") or {}
+              issuer = (user.get("sessionContext") or {}).get("sessionIssuer") or {}
+              arn = issuer.get("arn") or user.get("arn") or ""
+              if x.get("errorCode") or user.get("type") == "AWSService" or "/aws-service-role/" in arn:
+                  return None
+              return issuer.get("userName") or user.get("userName") or arn.split(":")[-1] or "someone", arn
+
+
+          def day(text):
+              return str(text)[:10]
+
+
+          def events(role, region, key, value, limit):
+              return aws("cloudtrail", "lookup-events", "--lookup-attributes", f"AttributeKey={key},AttributeValue={value}", "--max-items", str(limit), role=role, region=region).get("Events") or []
+
+
+          def other_regions(statements, role, account):
+              """Regions in use that the policy closes."""
+              for s in statements:
+                  allowed = many(((s.get("Condition") or {}).get("StringNotEquals") or {}).get("aws:RequestedRegion"))
+                  if not allowed or "NotAction" not in s:
+                      continue
+                  regions = [r["RegionName"] for r in aws("ec2", "describe-regions", role=role)["Regions"] if r["RegionName"] not in allowed]
+                  bills, failed, spent = collections.defaultdict(set), None, {}
+                  try:   # an account that never opened Cost Explorer has none
+                      spent = aws("ce", "get-cost-and-usage", "--time-period", f"Start={(NOW - datetime.timedelta(DAYS)).date()},End={NOW.date()}", "--granularity", "MONTHLY", "--metrics", "UnblendedCost",
+                                  "--filter", json.dumps({"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": [account]}}), "--group-by", "Type=DIMENSION,Key=REGION", "Type=DIMENSION,Key=SERVICE", region="us-east-1")
+                  except RuntimeError as e:
+                      failed = e
+                  for month in spent.get("ResultsByTime") or []:
+                      for g in month.get("Groups") or []:
+                          region, service = g["Keys"]
+                          if service not in QUIET and float(g["Metrics"]["UnblendedCost"]["Amount"]) > 0:
+                              bills[region].add(service)
+
+                  def used(region):
+                      found = collections.Counter()
+                      for e in events(role, region, "ReadOnly", "false", 200):
+                          action, person = f"{e['EventSource'].split('.')[0]}:{e['EventName']}", who(e)
+                          if person and not like(action, s["NotAction"]) and not action.startswith("signin:") and not like(person[1], exempt(s)):
+                              found[action] += 1
+                      return found
+
+                  with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                      for region, found in zip(regions, pool.map(used, regions)):
+                          said = [f"it makes changes there ({', '.join(f'`{a}`' for a, _ in found.most_common(3))})"] * bool(found) + [f"it pays for {', '.join(sorted(bills[region])[:4])} there"] * bool(bills[region])
+                          if said:
+                              yield f"Region `{region}`: {' and '.join(said)}. To keep it, add it to `client.regions.allowed`."
+                  if failed:
+                      raise failed
+
+
+          def actions(statements, role, account):
+              """Calls the policies refuse to everyone."""
+              wanted, home = collections.defaultdict(list), {"us-east-1"}
+              for s in statements:
+                  home |= set(many(((s.get("Condition") or {}).get("StringNotEquals") or {}).get("aws:RequestedRegion")))
+                  if s.get("Resource") == "*":
+                      for a in many(s.get("Action")):
+                          if "*" not in a:
+                              # IAM and Organizations keep their events in us-east-1.
+                              wanted[a] = [exempt(s), a.split(":")[0] in ("iam", "organizations")]
+
+              def look(region):
+                  found = []
+                  for a, (free, only) in wanted.items():
+                      if region == "us-east-1" or not only:
+                          service, name = a.split(":")
+                          found += [(a, e["EventTime"], p[0]) for e in events(role, region, "EventName", name, 50) if e["EventSource"].split(".")[0] == service and (p := who(e)) and not like(p[1], free)]
+                  return found
+
+              with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                  by = collections.defaultdict(list)
+                  for a, when, name in (x for found in pool.map(look, sorted(home)) for x in found):
+                      by[a].append((str(when), name))
+              for a, calls in sorted(by.items()):
+                  names = sorted({n for _, n in calls})
+                  yield f"`{a}`: used {len(calls)} time{'s' * (len(calls) > 1)}, last on {day(max(calls)[0])}, by {', '.join(f'`{n}`' for n in names[:3])}{f' and {len(names) - 3} more' * (len(names) > 3)}."
+
+
+          def root(statements, role, account):
+              """The root user."""
+              if not any(like("arn:aws:iam::1:root", ((s.get("Condition") or {}).get("StringLike") or {}).get("aws:PrincipalArn")) for s in statements):
+                  return
+              for _ in range(20):
+                  if aws("iam", "generate-credential-report", role=role).get("State") == "COMPLETE":
+                      break
+                  time.sleep(3)
+              text = subprocess.run(["base64", "-d"], input=aws("iam", "get-credential-report", role=role)["Content"], stdout=subprocess.PIPE, text=True, check=True).stdout
+              row = next(r for r in csv.DictReader(io.StringIO(text)) if r["user"] == "<root_account>")
+              dates = [row[k] for k in ("password_last_used", "access_key_1_last_used_date", "access_key_2_last_used_date") if re.match(r"\d{4}-", row.get(k) or "")]
+              if dates and day(max(dates)) >= str((NOW - datetime.timedelta(DAYS)).date()):
+                  yield f"The root user: last used on {day(max(dates))}."
+              if "true" in (row.get("access_key_1_active"), row.get("access_key_2_active")):
+                  yield "The root user's access key, which is active."
+
+
+          def sign_in(statements, role, account):
+              """People who sign in with a permission set that isn't Jumpstart's."""
+              for s in statements:
+                  prefix = ((s.get("Condition") or {}).get("ArnLike") or {}).get("aws:PrincipalArn")
+                  if s.get("Action") != "*" or not prefix:
+                      continue
+                  for r in aws("iam", "list-roles", "--path-prefix", "/aws-reserved/sso.amazonaws.com/", role=role).get("Roles") or []:
+                      if like(r["Arn"], prefix) and not like(r["Arn"], exempt(s)):
+                          last = (aws("iam", "get-role", "--role-name", r["RoleName"], role=role)["Role"].get("RoleLastUsed") or {}).get("LastUsedDate")
+                          name = re.sub(r"^AWSReservedSSO_|_[0-9a-f]{16}$", "", r["RoleName"])
+                          yield f"Everyone who signs in with permission set `{name}` ({f'last used on {day(last)}' if last else 'not used lately'})."
+
+
+          def leaving(account):
+              """What the account's units give it now, which stays behind when it moves."""
+              units, at = [], account
+              while not at.startswith("r-"):
+                  at = aws("organizations", "list-parents", "--child-id", at)["Parents"][0]["Id"]
+                  units.append(at)
+              kinds = [t["Type"] for r in aws("organizations", "list-roots")["Roots"] for t in r.get("PolicyTypes") or [] if t.get("Status") == "ENABLED"]
+              for unit in units[:-1]:
+                  for kind in kinds:
+                      for p in aws("organizations", "list-policies-for-target", "--target-id", unit, "--filter", kind).get("Policies") or []:
+                          if not p.get("AwsManaged"):
+                              yield f"{kind.replace('_', ' ').lower()} `{p['Name']}`"
+              for s in aws("cloudformation", "list-stack-sets", "--status", "ACTIVE").get("Summaries") or []:
+                  auto = s.get("AutoDeployment") or {}
+                  if s.get("PermissionModel") == "SERVICE_MANAGED" and auto.get("Enabled"):
+                      found = aws("cloudformation", "list-stack-instances", "--stack-set-name", s["StackSetName"], "--stack-instance-account", account).get("Summaries") or []
+                      if any(i.get("OrganizationalUnitId") in units[:-1] for i in found):
+                          yield f"StackSet `{s['StackSetName']}`" + ("" if auto.get("RetainStacksOnAccountRemoval") else ", **which deletes its stacks from the account**")
+
+
+          def check(scope, account, statements):
+              role = re.sub(r"::\d{12}:role/.*", f"::{account}:role/aws-{scope}-terraform-plan-role", os.environ["AWS_ROLE_ARN"])
+              out = {"scope": scope, "account": account, "blocked": [], "leaves": [], "unread": []}
+
+              def read(what, into, find):
+                  try:
+                      for line in find():
+                          out[into].append(line)
+                  except (RuntimeError, subprocess.SubprocessError, KeyError, ValueError, StopIteration) as e:
+                      print(f"::warning title=Guardrails::Couldn't check {what} in {account}: {' '.join(str(e).split())}", file=sys.stderr)
+                      out["unread"].append(what)
+
+              read("the policies it leaves behind", "leaves", lambda: leaving(account))
+              try:
+                  aws("sts", "get-caller-identity", role=role)
+              except RuntimeError as e:
+                  print(f"::warning title=Guardrails::{role}: {' '.join(str(e).split())}", file=sys.stderr)
+                  return {**out, "closed": True}
+              for what, find in (("the regions it uses", other_regions), ("the calls it makes", actions), ("the root user", root), ("who signs in", sign_in)):
+                  read(what, "blocked", lambda: find(statements, role, account))
+              return out
+
+
+          if __name__ == "__main__":
+              shown = subprocess.run(["terraform", f"-chdir={sys.argv[1]}", "show", "-json", "tfplan"], check=True, stdout=subprocess.PIPE).stdout
+              print(json.dumps([check(*m) for m in moves(json.loads(shown))]))
+          PY
+          if ! python3 -I "$RUNNER_TEMP/guardrails.py" "$STACK_DIR" > "$RUNNER_TEMP/guardrails.json"; then
+            echo "::warning title=Guardrails::Couldn't check what guardrails would block."
+            rm -f "$RUNNER_TEMP/guardrails.json"
+          fi
 
       - name: Read what changes
         id: report
@@ -534,7 +772,7 @@ jobs:
           Access is compared over the whole stack, not one resource at a time, so a rule
           that only moves to another resource is no change. Values Terraform marks as
           sensitive are never printed."""
-          import collections, json, pathlib, re, subprocess, sys
+          import collections, copy, json, pathlib, re, subprocess, sys
 
           LATER, SECRET = "(known after apply)", "(sensitive)"
           ANYONE = "**Anyone on the internet**"
@@ -563,6 +801,50 @@ jobs:
               return value
 
 
+          # ---- Taking over what was there -----------------------------------------------
+          # The same in terraform-plan.yml and terraform-apply.yml.
+          # Settings that only Terraform has, or that no longer do anything.
+          IDLE = {"github_repository": ("auto_init", "archive_on_destroy", "has_downloads", "ignore_vulnerability_alerts_during_read"), "github_membership": ("downgrade_on_destroy",)}
+          COMPUTED = re.compile("(id|arn|etag|tags_all|node_id|revision|version(_id)?|.*_(at|on|date)|(last|latest)_.*)")
+          RANKS = ("none", "read", "pull", "triage", "member", "write", "push", "maintain", "admin", "owner")
+
+
+          def taken(before, after, unknown=None, key=""):
+              """Whether something that is there now is gone afterwards: a value cleared, a
+              switch turned off, an entry dropped, or someone's role lowered."""
+              nothing = (None, "", False, "off", 0)
+              if unknown is True or before == after or before in nothing or before in ([], {}):
+                  return False
+              if after in nothing or after in ([], {}):
+                  return True
+              if isinstance(before, dict) and isinstance(after, dict):
+                  return any(taken(v, after.get(k), (unknown or {}).get(k) if isinstance(unknown, dict) else None, k) for k, v in before.items())
+              if isinstance(before, list) and isinstance(after, list):
+                  if len(before) == len(after) == 1 and isinstance(before[0], dict):
+                      return taken(before[0], after[0], unknown[0] if isinstance(unknown, list) and unknown else None, key)
+                  return any(x not in after for x in before)
+              if key in ("role", "permission", "default_repository_permission") and before in RANKS and after in RANKS:
+                  return RANKS.index(after) < RANKS.index(before)
+              return False
+
+
+          def takeover(change):
+              """What an import changes in a resource: {setting: whether something is lost}, or
+              None when nothing is imported."""
+              c = change["change"]
+              if not c.get("importing"):
+                  return None
+              if "delete" in c["actions"]:
+                  return {"everything": True}
+              before, after, unknown = c.get("before") or {}, c.get("after") or {}, c.get("after_unknown") or {}
+              skip = ("timeouts", *IDLE.get(change["type"], ()))
+              return {k: taken(before.get(k), after.get(k), unknown.get(k), k) for k in sorted({*before, *after})
+                      if before.get(k) != after.get(k) and k not in skip and not COMPUTED.fullmatch(k) and not (unknown.get(k) and after.get(k) is None)}
+
+
+          # ---- (end of the shared part)
+
+
           class Resource:
               # Copies of what other resources set. They count only when this resource
               # itself changes them.
@@ -573,6 +855,7 @@ jobs:
                   self.kind, self.address, self.module, self.key, actions = r["type"], r["address"], r.get("module_address", ""), r.get("index"), c["actions"]
                   self.action = "replace" if len(actions) > 1 else {
                       "create": "add", "update": "change", "delete": "delete", "forget": "forget"}.get(actions[0], "import" if c.get("importing") else None)
+                  self.takeover = takeover(r)
                   self.because = sorted({str(p[0]) for p in c.get("replace_paths") or [] if p})
                   self.before = seen(c.get("before"), None, c.get("before_sensitive"))
                   self.after = None if self.action in ("delete", "forget") else seen(c.get("after"), c.get("after_unknown"), c.get("after_sensitive"))
@@ -1209,6 +1492,52 @@ jobs:
               return here, there
 
 
+          def existing(plan, found):
+              """What was there before Jumpstart: what each import changes in it, and what
+              this stack leaves alone."""
+              entries = []
+              for r in found:
+                  if r.takeover is None:
+                      continue
+                  said = []
+                  for k, lost in r.takeover.items():
+                      a, b = ((v or {}).get(k) for v in (r.before, r.after))
+                      x, y = (v[0] if isinstance(v, list) and len(v) == 1 and isinstance(v[0], dict) else v for v in (a, b))
+                      parts = [(f"{k} {n}", x.get(n), y.get(n)) for n in sorted({*x, *y}) if x.get(n) != y.get(n)] if isinstance(x, dict) and isinstance(y, dict) else [(k, a, b)]
+                      for name, a, b in parts:
+                          name = name.replace("_", " ")
+                          if isinstance(a, list) or isinstance(b, list):
+                              gone, new = ([v for v in many(p) if v not in many(q)] for p, q in ((a, b), (b, a)))
+                              words = lambda vs: some(code(v if not isinstance(v, dict) else next((v[n] for n in ("name", "schema_name", "value", "id") if v.get(n)), "an entry"), 60) for v in vs)
+                              said += [[f"{name}: {' and '.join([f'removes {words(gone)}'] * bool(gone) + [f'adds {words(new)}'] * bool(new)) or 'new order'}", lost]]
+                          elif isinstance(a, dict) or isinstance(b, dict):
+                              said.append([name, lost])
+                          else:
+                              said.append([f"{name} {code('none' if a in (None, '') else a, 60)} → {code('none' if b in (None, '') else b, 60)}", lost])
+                  entries.append([label(r.kind), code(title(r)) if title(r) else "", said])
+
+              ours = lambda kind, k: {str((r.after or {}).get(k)).lower() for r in found if r.kind == kind}
+              alone = collections.defaultdict(set)
+
+              def walk(module):
+                  for r in module.get("resources") or []:
+                      v = r.get("values") or {}
+                      if r.get("mode") == "data" and r["type"] == "aws_organizations_organization":
+                          mine = ours("aws_organizations_account", "email")
+                          alone["AWS account"] |= {a.get("name") for a in many(v.get("accounts")) if a.get("status") != "SUSPENDED" and a.get("id") != v.get("master_account_id") and str(a.get("email")).lower() not in mine}
+                      elif r.get("mode") == "data" and r["type"] == "googleworkspace_users":
+                          alone["Google account"] |= {u.get("primary_email") for u in many(v.get("users"))} - {u.get("primary_email") for u in many(v.get("users")) if str(u.get("primary_email")).lower() in ours("googleworkspace_user", "primary_email")}
+                      elif r.get("mode") == "data" and r["type"] == "github_organization":
+                          alone["GitHub repo"] |= {n for n in many(v.get("repositories")) if str(n).split("/")[-1].lower() not in ours("github_repository", "name")}
+                          alone["GitHub member"] |= {n for n in many(v.get("members")) if str(n).lower() not in ours("github_membership", "username")}
+                  for m in module.get("child_modules") or []:
+                      walk(m)
+
+              walk(((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {})
+              joins = [[code(title(r)), scope[1]] for r in found if r.takeover is not None and (scope := re.search(r'aws_organizations_account\.adopted\["(.+)-workloads"\]$', r.address))]
+              return {"taken": entries, "joins": joins, "alone": {k: sorted(filter(None, v)) for k, v in alone.items() if any(v)}}
+
+
           def config(path):
               """From jumpstart.yaml: GitHub login -> email, who and what -> the last day of
               a grant, and app ID -> name. Entries take one line: - { email: ..., github: ... }"""
@@ -1237,13 +1566,20 @@ jobs:
               emails, until, apps = config(path)
               found, before, known = resources(head), resources(base or {}), {**apps, **names(base or {}), **names(head)}
               now, new = Side(found, "before", known), Side(found, "after", known)
-              old = Side(before, "after", known) if base is not None else now
+              # What the head imports was there before the base's code, whether it says so or not.
+              kept = [copy.copy(r) for r in found if r.takeover is not None and r.address not in {b.address for b in before}]
+              for r in kept:
+                  r.after = r.before
+              old = Side(before + kept, "after", known) if base is not None else now
               admins = {who for side in (now, new, old) for who, what in side.says if what == "policy `AdministratorAccess`"}
               admins |= {who for side in (now, new, old) for effect, who, action, where, _ in side.rights if (effect, action, where) == ("Allow", "*", "everything")}
-              here, there = items(found, before, known)
+              took = pathlib.Path(path).is_file() and re.search(r"^existing_setup: *true\b", pathlib.Path(path).read_text(encoding="utf-8"), re.M)
+              here, there = items([r for r in found if not took or r.takeover is None], before, known)
               email = lambda who: emails.get(who, who)
               report = {"stack": stack, "compared": base is not None, "people": {group: sorted(map(email, who)) for group, who in people(new).items()},
                         "warnings": sorted(problems(head) - problems(base)) if base is not None else []}
+              if took:
+                  report["existing"] = existing(head, found)
               for part, listed, sides in (("here", here, (new, old)), ("main", there, (old, now))):
                   access, guards = difference(*sides, admins)
                   for a in access:
@@ -1264,6 +1600,10 @@ jobs:
             jq -n --arg stack "$STACK" '{stack: $stack, failed: true}' > "$out"
             exit 0
           fi
+          if [ "$OUTCOME" = waiting ]; then
+            jq -n --arg stack "$STACK" '{stack: $stack, waiting: true}' > "$out"
+            exit 0
+          fi
           plan_base() {
             terraform -chdir="$1" init -no-color -backend-config=backend.hcl &&
               timeout 15m terraform -chdir="$1" plan -no-color -lock=false -out=tfplan
@@ -1281,6 +1621,9 @@ jobs:
           if ! python3 -I "$RUNNER_TEMP/describe.py" "$STACK" "$CONFIG" "$STACK_DIR" "${base[@]}" > "$out"; then
             echo "::warning title=Report::The report can't read the plan for $STACK."
             jq -n --arg stack "$STACK" '{stack: $stack, unread: true}' > "$out"
+          fi
+          if [ -s "$RUNNER_TEMP/guardrails.json" ]; then
+            jq --slurpfile g "$RUNNER_TEMP/guardrails.json" '. + {guardrails: $g[0]}' "$out" > "$out.new" && mv "$out.new" "$out"
           fi
 
       # Names and settings only: values Terraform marks as sensitive are left out.
@@ -1449,6 +1792,57 @@ jobs:
               return out
 
 
+          def existing_lines(stacks):
+              """What happens to the setup a client had before Jumpstart, and whether it loses something."""
+              taken = [e for s in stacks for e in s.get("existing", {}).get("taken", [])]
+              alone = collections.defaultdict(set)
+              for s in stacks:
+                  for kind, found in s.get("existing", {}).get("alone", {}).items():
+                      alone[kind] |= set(found)
+              if not any("existing" in s for s in stacks):
+                  return [], 0
+              changed = [e for e in taken if e[2]]
+              lost = sum(l for _, _, said in taken for _, l in said)
+              out = ["**Your existing setup**", ""]
+              out += [f"⚠️ **{lost} thing{'s' * (lost > 1)} you have now would be removed.** The apply stops there until someone runs it by hand with `allow_destroy`. To keep them, change `jumpstart.yaml`.", ""] if lost else ["Nothing you have now is removed.", ""]
+              lines = []
+              for kind, title, said in sorted(changed, key=lambda e: (not any(l for _, l in e[2]), e[0], e[1])):
+                  said = [("⚠️ " * l) + t for t, l in sorted(said, key=lambda x: not x[1])]
+                  name = f"{kind} {title}".strip()
+                  lines.append(f"- {name}: {said[0]}" if len(said) == 1 else "\n".join([f"- {name}", *cut([f"  - {t}" for t in said], EACH, "  ")]))
+              if lines:
+                  out += ["Changes to what you have:", "", *cut(lines, LINES), ""]
+              count = lambda kinds: ", ".join(f"{n} {k}{'s' * (n > 1)}" for k, n in sorted(collections.Counter(kinds).items()))
+              same = [k for k, _, said in taken if not said]
+              if same:
+                  out += [f"Managed by Terraform from now on, with nothing changed: {count(same)}.", ""]
+              for title, scope in sorted(j for s in stacks for j in s.get("existing", {}).get("joins", [])):
+                  out += [f"AWS account {title} becomes the `{scope}` environment. What runs in it isn't touched. It gets the roles CI signs in with, and people get the sign-in roles for `{scope}`.", ""]
+              if alone:
+                  names = lambda found: ", ".join("`%s`" % n.replace("`", "'") for n in sorted(found)[:5]) + (f" and {len(found) - 5} more" if len(found) > 5 else "")
+                  out += ["Not touched:", "", *[f"- {len(found)} {kind}{'s' * (len(found) > 1)}: {names(found)}" for kind, found in sorted(alone.items())], ""]
+              return out, lost
+
+
+          def guardrail_lines(stacks):
+              """What guardrails would block in accounts that were there before Jumpstart."""
+              out, look = [], False
+              for g in (g for s in stacks for g in s.get("guardrails", [])):
+                  out += [f"**Guardrails for {g['scope']}** (account `{g['account']}`)", ""]
+                  if g.get("closed"):
+                      out += ["⚠️ **Not checked.** Jumpstart's roles aren't in this account yet, so it can't see what guardrails would block. Merge it without `guardrails` first, then turn them on in a pull request of its own.", ""]
+                  elif g["blocked"]:
+                      out += ["⚠️ **In use now, and blocked once this is applied:**", "", *cut([f"- {b}" for b in g["blocked"]], LINES), ""]
+                  elif not g["unread"]:
+                      out += ["Nothing it did in the last 90 days would be blocked.", ""]
+                  if g["leaves"]:
+                      out += ["It moves to another unit, so what its current one gives it stops applying:", "", *cut([f"- {l}" for l in g["leaves"]], LINES), ""]
+                  if g["unread"]:
+                      out += [f"⚠️ Couldn't check {', '.join(g['unread'])}. The run below has the error.", ""]
+                  look = look or bool(g.get("closed") or g["blocked"] or g["leaves"] or g["unread"])
+              return out, look
+
+
           def summary(stacks):
               """One line for someone who reads nothing else, and whether something needs a second look."""
               access, guards, items = ([x for s in stacks for x in s["here"][k]] for k in ("access", "guards", "items"))
@@ -1468,9 +1862,13 @@ jobs:
           def comment(stacks, wanted, limit=60000):
               done = [s for s in stacks if "here" in s]
               missing = [f"`{s}`" for s in wanted if s not in {x["stack"] for x in stacks if "failed" not in x}]
+              later = [f"`{s['stack']}`" for s in stacks if "waiting" in s]
               unread = [f"`{s['stack']}`" for s in stacks if "unread" in s]
               text, look = summary(done)
               here, waiting = sections(done, "here"), sections(done, "main")
+              before, lost = existing_lines(done)
+              guardrails, stop = guardrail_lines(done)
+              look = look or bool(lost) or stop
               out = [f"### {'❌' if missing else '⚠️' if look or unread else '✅'} {os.environ['TITLE']}", ""]
               if missing:
                   out += [f"❌ **No plan for {', '.join(missing)}**, so this leaves it out. The run below has the error.", ""]
@@ -1478,8 +1876,8 @@ jobs:
                   out += [f"⚠️ **This report can't read the plan for {', '.join(unread)}.** Read it in full below.", ""]
               out += [text, ""] if done else []
               if look:
-                  out += ["⚠️ marks admin rights, public access, lost protections and deletions. An admin should read those before this merges.", ""]
-              out += here
+                  out += ["⚠️ marks admin rights, public access, lost protections, deletions and what would stop working. An admin should read those before this merges.", ""]
+              out += before + guardrails + here
               if any(i[0] in ("delete", "replace") and not i[4] for s in done for i in s["here"]["items"]):
                   out += ["The apply stops at a deletion until someone runs it by hand with `allow_destroy`.", ""]
               # As text: no HTML, and no mention of whoever has that name on GitHub.
@@ -1491,6 +1889,8 @@ jobs:
               alone = [f"`{s['stack']}`" for s in done if not s["compared"] and any(s["here"].values())]
               if alone:
                   out += [f"Compared with what is live now, so {', '.join(alone)} may include changes that were merged earlier.", ""]
+              if later:
+                  out += [f"Planned after the first apply, because they build in AWS accounts it creates: {', '.join(later)}.", ""]
               quiet = [f"`{s['stack']}`" for s in done if not any(s["here"].values())]
               if quiet:
                   out += [f"No changes in {', '.join(quiet)}.", ""]

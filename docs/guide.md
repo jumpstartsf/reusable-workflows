@@ -84,6 +84,14 @@ fails and its summary shows who holds the lock and since when.
 4. Run the apply again. If it wants to create something that already exists,
    import it first.
 
+## Bringing an existing setup
+
+For a client that already uses AWS, Google, GitHub or Cloudflare, set
+`existing_setup: true` in `jumpstart.yaml`. The first pull request then says what
+would change in what they have, and the apply stops before it removes any of it.
+To let something go, run the apply by hand with `allow_destroy`. More in the
+modules' [existing setup guide](https://github.com/jumpstartsf/modules/blob/main/docs/existing-setup.md).
+
 ## Security
 
 - **Read and write are separate.** Pull requests get read-only credentials.

@@ -101,11 +101,24 @@ The first comment is one report for every stack, in plain words:
   role's boundary policy, or a bucket that can't be made public.
 - **Infrastructure:** what is deleted, added or changed, deletions first.
 
-⚠️ marks admin rights, public access, lost protections and deletions. Each stack
-that changes is also planned on the base branch, so work that was merged earlier
+⚠️ marks admin rights, public access, lost protections, deletions and what would
+stop working. Each stack that changes is also planned on the base branch, so work that was merged earlier
 and isn't applied yet is folded at the end instead of counted. Values Terraform
 marks as sensitive are never shown. The report is there to help a review, not to
 replace it: some policies are only known after the apply, and it says which.
+
+With `existing_setup: true` in `jumpstart.yaml`, the report starts with **Your
+existing setup**: what the client already had that would be removed (⚠️), changed,
+only managed from now on, or not touched at all. On a pull request, a stack that
+reads the state of one that isn't applied yet is listed as planned after the
+first apply, instead of failing.
+
+When a pull request puts one of the client's own AWS accounts under Jumpstart's
+guardrails, the report also says what the account did in the last 90 days that
+they would block: regions, calls, the root user and sign-in roles. It names the
+policies and StackSets that stop applying when the account changes units. The
+plan job reads this with its read-only role in that account, from CloudTrail, IAM
+and Cost Explorer (one request, $0.01 a run).
 
 The full plan of each changed stack follows in a comment of its own.
 
@@ -136,7 +149,10 @@ Permissions: `contents: read`, `id-token: write`, `pull-requests: write`.
 
 Applies the stacks in dependency order: from `main` after a merge, or from a
 release tag for production. Stops on any plan that destroys or replaces
-something until a person allows it.
+something until a person allows it. With `existing_setup: true` in
+`jumpstart.yaml`, it also stops when taking over something the client already
+had would remove part of it: a setting cleared or switched off, an entry dropped
+from a list, or a lower role.
 
 | Input | Default | Notes |
 | --- | --- | --- |
