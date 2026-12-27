@@ -669,24 +669,20 @@ jobs:
                       if m["login"].lower() not in known:
                           add("github_repository_collaborator", m["login"])
 
-              def org_rules():
-                  known = state.values("github_organization_ruleset", "name")
-                  for r in pages(f"orgs/{org}/rulesets"):
-                      if r["name"].lower() not in known:
-                          add("github_organization_ruleset", r["name"])
-
-              def plan_allows(read):
-                  """GitHub Free has no rulesets to read in some places."""
-                  try:
-                      read()
-                  except urllib.error.HTTPError as e:
-                      if e.code not in (403, 404):
-                          raise
-
               def rules(name):
-                  known = state.pairs("github_repository_ruleset", "repository", "name")
-                  for r in pages(f"repos/{org}/{name}/rulesets?includes_parents=false"):
-                      if (name, r["name"]) not in known:
+                  """The repo's rules, and the organization's that cover it. GitHub shows the
+                  organization's own list only to an app that may change it."""
+                  known, shared = state.pairs("github_repository_ruleset", "repository", "name"), state.values("github_organization_ruleset", "name")
+                  try:
+                      live = pages(f"repos/{org}/{name}/rulesets?includes_parents=true")
+                  except urllib.error.HTTPError as e:
+                      if e.code in (403, 404):    # GitHub Free has no rules in private repos
+                          return
+                      raise
+                  for r in live:
+                      if r["source_type"] == "Organization" and r["name"].lower() not in shared:
+                          org_wide.add(r["name"])
+                      elif r["source_type"] == "Repository" and (name, r["name"]) not in known:
                           add("github_repository_ruleset", f"{name}/{r['name']}")
 
               def keys(name):
@@ -699,10 +695,12 @@ jobs:
               part(unread, where, "teams", teams)
               part(unread, where, "members", people)
               part(unread, where, "outside collaborators", outsiders)
-              part(unread, where, "organization rulesets", lambda: plan_allows(org_rules))
+              org_wide = set()
               for name in mine:
-                  part(unread, where, f"{name}: rulesets", lambda: plan_allows(lambda: rules(name)))
+                  part(unread, where, f"{name}: rulesets", lambda: rules(name))
                   part(unread, where, f"{name}: deploy keys", lambda: keys(name))
+              for name in org_wide:
+                  add("github_organization_ruleset", name)
 
 
           def scan_cloudflare(state, found, unread):

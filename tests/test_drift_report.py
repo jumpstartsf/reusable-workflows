@@ -378,6 +378,20 @@ class Saas(unittest.TestCase):
                                                                        "github_repository_deploy_key/infra/laptop", "github_team/b"])
         self.assertEqual(report["unread"], [])    # no rulesets on GitHub Free
 
+    def test_github_rules(self):
+        """The organization's rules show up on each repo they cover, and count once."""
+        w = World()
+        w.config["github_org"] = "acme"
+        w.state += [managed("github_repository", name="app"), managed("github_repository", name="infra"), managed("github_repository_ruleset", repository="infra", name="main"),
+                    managed("github_organization_ruleset", name="Managed")]
+        rules = [{"name": "Managed", "source_type": "Organization"}, {"name": "By hand", "source_type": "Organization"}, {"name": "main", "source_type": "Repository"}]
+        gh = "https://api.github.com"
+        w.web = {f"{gh}/orgs/acme/{x}": [] for x in ("teams", "members", "outside_collaborators")} | {f"{gh}/orgs/acme/repos": [{"name": "app"}, {"name": "infra"}]} | {
+            f"{gh}/repos/acme/{r}/{x}": rows for r in ("app", "infra") for x, rows in (("keys", []), ("rulesets", rules))}
+        report = w.night()
+        self.assertEqual([r["resource"] for r in report["resources"]], ["github_organization_ruleset/By hand", "github_repository_ruleset/app/main"])
+        self.assertEqual(report["unread"], [])
+
     def test_cloudflare(self):
         w = World()
         w.config["cloudflare_account"] = "cf"
