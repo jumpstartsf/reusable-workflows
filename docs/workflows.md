@@ -399,7 +399,8 @@ kept in `<infra_dir>/access-reviews/`.
 | `terraform_version` | `"1.17.2"` | For reading the config |
 | `app_client_id` | required | Client ID of the GitHub App that opens the PR, with Contents and Pull requests write |
 
-Secret: `app_private_key`, required.
+Secrets: `app_private_key`, required, and `modules_ssh_key`, only for a config
+module that uses `git::ssh`.
 
 The teams in `compliance.access_reviewers` are asked to review. If the
 quarter's review already exists, it does nothing.
@@ -441,7 +442,8 @@ Jumpstart's app and console show.
 | `gcp_service_account` | `""` | The identity stack's service account, which reads the users |
 | `terraform_version` | `"1.17.2"` | For the SOC 2 grades |
 
-Secret: `cloudflare_api_token`, read-only. Empty leaves Cloudflare out.
+Secrets: `cloudflare_api_token`, read-only (empty leaves Cloudflare out), and
+`modules_ssh_key`, only for a config module that uses `git::ssh`.
 
 It only reads, and writes nothing with `jumpstart.mode: self-managed`. A part
 that fails is listed under `errors`, and the job still succeeds.
@@ -462,7 +464,8 @@ works: [SOC 2](https://github.com/jumpstartsf/modules/blob/main/docs/soc2.md#the
 | `report_artifact` | `jumpstart-report` | The report to include, when its job ran first (`needs: report`) |
 | `app_client_id` | `""` | A GitHub App installed on the org with Pull requests and Checks read. Covers every repo in `github.repos`; empty covers only this one |
 
-Secret: `app_private_key`, that app's key.
+Secrets: `app_private_key`, that app's key, and `modules_ssh_key`, only for a
+config module that uses `git::ssh`.
 
 Does nothing while the locker is off. If a snapshot can't be written, the job
 fails, so you know about the gap. Each snapshot is also kept as the artifact
@@ -481,6 +484,8 @@ Exports the evidence between two dates for an auditor. Run it from `main`.
 | `to` | required | Last day, `YYYY-MM-DD` (UTC), on or after `from` and at most 400 days later |
 | `infra_dir` | `infra` | |
 | `terraform_version` | `"1.17.2"` | For reading the config |
+
+Secret: `modules_ssh_key`, only for a config module that uses `git::ssh`.
 
 You get one artifact, `evidence-<from>-<to>`, kept for 7 days:
 
@@ -505,6 +510,8 @@ A GitHub issue warns the owner first, and a tag keeps anything they still need.
 | `mgmt_account_id` | `""` | Empty uses the `AWS_MGMT_ACCOUNT_ID` variable |
 | `terraform_version` | `"1.17.2"` | For reading the config |
 | `runner` | `ubuntu-24.04` | |
+
+Secret: `modules_ssh_key`, only for a config module that uses `git::ssh`.
 
 Nothing is deleted without a warning, or on a night when part of an account
 can't be read. The artifact `jumpstart-sandbox` (14 days) lists what is in each
@@ -553,7 +560,8 @@ jobs:
 
 Secrets, all optional and **read-only**, the ones the plans get:
 `cloudflare_api_token`, `github_app_id`, `github_app_installation_id` and
-`github_app_private_key`. Without one, that system isn't scanned.
+`github_app_private_key`. Without one, that system isn't scanned. Also
+`modules_ssh_key`, only for a config module that uses `git::ssh`.
 
 The job fails when something was changed outside Terraform or a plan failed.
 Unmanaged resources, and merged code that has waited a week to be applied,
