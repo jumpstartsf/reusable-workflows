@@ -76,7 +76,8 @@ merge on their next run. To use the workflows, start with the
 - Say what a thing is and how to use it, briefly. Leave out history and design
   reasoning. Keep a comment that stops someone from breaking something.
 - A new input goes in [docs/workflows.md](docs/workflows.md), and a new
-  workflow also in the [README](README.md).
+  workflow also in the [README](README.md) and, with its minutes and what it
+  needs first, in [docs/costs.md](docs/costs.md). A test checks that.
 
 ## Before you open a pull request
 

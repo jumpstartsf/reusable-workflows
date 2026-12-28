@@ -1,7 +1,8 @@
 # Workflow reference
 
 Inputs, outputs, secrets and permissions of every workflow. For what each one
-is for, see the [README](../README.md#the-workflows).
+is for, see the [README](../README.md#the-workflows). For what each one costs
+and needs first, see [Costs](costs.md).
 
 ```yaml
 # .github/workflows/infra-plan.yml in your repo
