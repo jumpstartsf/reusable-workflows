@@ -46,6 +46,7 @@ pull request:   service-check and container-build ─> "<service> ready" (requir
 push to main:   build ─> test and scan ─> deploy to dev
 release tag:    the image dev ran ─> deploy to prod
                 the infra code dev ran ─> apply to prod
+hotfix tag:     build ─> test and scan ─> deploy to prod
 ```
 
 - An image is built once and identified by its digest. Each environment gets
@@ -54,6 +55,9 @@ release tag:    the image dev ran ─> deploy to prod
   (`vX.Y.Z`), created after a reviewed pull request.
 - A release never builds. It uses what already ran in dev, and stops if that
   run failed.
+- A hotfix is the exception, for emergencies. It is the latest release plus one
+  approved fix, built and tested once on its tag, and it skips dev. The next
+  release is refused until `main` has the fix.
 
 Cutting releases, hotfixes and rollbacks:
 [Releases](https://github.com/jumpstartsf/modules/blob/main/docs/releases.md).
@@ -71,7 +75,7 @@ Cutting releases, hotfixes and rollbacks:
 | `secret-scan` | Every commit in a pull request | Any secret |
 
 - **A pull request fails only on image vulnerabilities it adds.** Ones already
-  on `main` show as warnings. `main` itself fails on all of them.
+  on `main` show as warnings. So does a hotfix. `main` itself fails on all of them.
 - **Vulnerabilities with no fix yet aren't reported.**
 - **`image-rescan` watches between builds.** It rebuilds an image when an
   updated system package fixes the problem, and tells you when a library needs

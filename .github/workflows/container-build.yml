@@ -40,6 +40,10 @@ on:
         description: Fail on fixable vulnerabilities, or secrets, at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. A pull request fails only on vulnerabilities it adds; ones already in main's image are warnings there. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
         type: string
         default: HIGH
+      scan_only_added:
+        description: Fail only on vulnerabilities that aren't in main's image already, as on a pull request. For a hotfix.
+        type: boolean
+        default: false
       fresh:
         description: Build without the layer cache and pull the base image again, so packages are installed anew with their latest patches. image-rescan sets it when main's image needs them.
         type: boolean
@@ -203,7 +207,7 @@ jobs:
       # request adds. The key never matches, so the newest entry under the
       # prefix wins.
       - name: Main's parts list
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.scan_only_added
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/baseline
@@ -216,7 +220,7 @@ jobs:
           DOCKERFILE: ${{ inputs.dockerfile }}
           FAIL_ON: ${{ inputs.scan_fail_on }}
           CACHE: ${{ runner.temp }}/trivy-cache
-          PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+          ONLY_ADDED: ${{ github.event_name == 'pull_request' || inputs.scan_only_added }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/trivy-out"
@@ -239,7 +243,7 @@ jobs:
           # Vulnerabilities main's image already has. With no list yet,
           # everything counts as added.
           echo '[]' > "$out/known.json"
-          if [ "$PULL_REQUEST" = true ] && [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
+          if [ "$ONLY_ADDED" = true ] && [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
             trivy sbom /baseline/sbom.cdx.json --ignore-unfixed --format json --output /out/main.json
             jq '[.Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] | unique' \
               "$out/main.json" > "$out/known.json"
@@ -270,7 +274,7 @@ jobs:
           if [ -n "$FAIL_ON" ]; then
             known=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select(.known and ($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
             if [ "$known" -gt 0 ]; then
-              echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are already on main. They don't fail this pull request, but main can't deploy until they are fixed."
+              echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are already on main. They don't fail this run, but main can't deploy until they are fixed."
             fi
             under=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select((.config | not) and ($r[.sev] // 0) < $r[$f])] | length' "$out/findings.json")
             if [ "$under" -gt 0 ]; then
