@@ -14,8 +14,8 @@ merge on their next run. To use the workflows, start with the
   A change that can't meet that goes in a new file (`<name>-v2.yml`).
 - Never rename the GitHub variables the workflows read: `AWS_ACCOUNT_ID`,
   `AWS_REGION`, `SOURCE_ENVIRONMENT`, `SOURCE_AWS_ACCOUNT_ID`,
-  `AWS_MGMT_ACCOUNT_ID`, `AWS_EVIDENCE_ACCOUNT_ID`, `JUMPSTART_RUNNERS` and
-  `JUMPSTART_RUNNERS_FIRST_TRY`.
+  `AWS_MGMT_ACCOUNT_ID`, `AWS_EVIDENCE_ACCOUNT_ID`, `CLOUDFLARE_ACCOUNT_ID`,
+  `JUMPSTART_RUNNERS` and `JUMPSTART_RUNNERS_FIRST_TRY`.
 - AWS names follow Jumpstart's naming by default. An override is an optional
   input that defaults to empty. Check it against AWS's naming rules.
 
@@ -52,8 +52,12 @@ merge on their next run. To use the workflows, start with the
   `release-hotfix` fail closed: on an error, or anything they can't read, they fail. They take their
   rules from the base branch, never from the pull request.
 - A person's own approval never counts toward their own grant.
-- Images are built only in `container-build` and deployed by digest. A release
-  never builds, except what a hotfix changed.
+- Images are built only in `container-build` and deployed by digest, and Workers
+  are bundled only in `worker-build`. A release never builds, except what a
+  hotfix changed.
+- `worker-deploy` holds a key, so it never checks out the repo or runs the app's
+  scripts or its own copy of wrangler. When you bump wrangler there, bump its
+  integrity too.
 - A hotfix skips waiting, never approval. It ships the latest release plus the
   pull request's commits and nothing else, and no release goes out until `main`
   has it. Its tag's message (`Hotfix-Of:`, `Pull-Request:`) is a contract with
@@ -90,7 +94,8 @@ merge on their next run. To use the workflows, start with the
    [starter's workflows](https://github.com/jumpstartsf/modules/tree/main/starter/.github/workflows)
    next to these, point `uses:` at `./.github/workflows/<file>.yml`, and run
    `actionlint` on the copy.
-5. `end-to-end.yml` runs `container-build` and `service-check` for real. Try
+5. `end-to-end.yml` runs `container-build`, `worker-build` and `service-check`
+   for real. Try
    any other changed workflow from your branch's commit SHA before merging.
 6. Title it so the version is right: `feat:` minor, `feat!:` major, anything
    else patch. Merging releases it; never tag by hand.

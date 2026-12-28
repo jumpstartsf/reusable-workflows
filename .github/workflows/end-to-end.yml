@@ -1,4 +1,5 @@
-# Tests container-build and service-check on the sample app in tests/app.
+# Tests container-build and service-check on the sample app in tests/app, and
+# worker-build on the one in tests/worker.
 name: end-to-end
 
 on:
@@ -40,6 +41,13 @@ jobs:
           set -euo pipefail
           skopeo copy --preserve-digests --multi-arch all "oci-archive:$RUNNER_TEMP/image/image.tar" "dir:$RUNNER_TEMP/copy"
           [ "sha256:$(sha256sum < "$RUNNER_TEMP/copy/manifest.json" | cut -d' ' -f1)" = "$DIGEST" ]
+
+  worker:
+    uses: ./.github/workflows/worker-build.yml
+    with:
+      service: fixture
+      path: tests/worker
+      retention_days: 1
 
   check:
     uses: ./.github/workflows/service-check.yml
