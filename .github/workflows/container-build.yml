@@ -2,6 +2,10 @@
 # image is kept as a workflow artifact and identified by its digest, ready for
 # ecs-deploy to put in any environment.
 #
+# When a system package in the new image has a High or Critical vulnerability
+# with a fix, the build installs the fixed package on top before the tests and
+# the scan. Libraries need a new version in the service's lock file.
+#
 # Holds no cloud credentials.
 # Inputs and outputs: docs/workflows.md
 name: container-build
@@ -37,7 +41,7 @@ on:
         type: string
         default: ""
       scan_fail_on:
-        description: Fail on fixable vulnerabilities, or secrets, at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. A pull request fails only on vulnerabilities it adds; ones already in main's image are warnings there. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
+        description: Fail on fixable vulnerabilities, or secrets, at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. A pull request fails only on vulnerabilities it adds; ones already in main's image are warnings there. On main, one published after the last build is a warning for 2 days (Critical) or 7 days (the rest) before it fails. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
         type: string
         default: HIGH
       scan_only_added:
@@ -73,6 +77,11 @@ permissions:
 env:
   # Pinned by digest.
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  # Copacetic, which adds fixed system packages to an image. Bump the version
+  # and both checksums together.
+  COPA_VERSION: "0.16.0"
+  COPA_SHA256_X64: 49fcebeaf5456b7aaaf9f9d2d03d89601e87138107d6567dd1e7b19ad81fa196
+  COPA_SHA256_ARM64: e19d15468226f26c651b34c66a51a941c6edf691261d7022ff55b23677c2cdf6
 
 jobs:
   build:
@@ -81,7 +90,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       artifact: ${{ steps.names.outputs.artifact }}
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.patch.outputs.digest || steps.build.outputs.digest }}
       tag: ${{ steps.names.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,9 +108,11 @@ jobs:
             echo "tag=$tag"
             echo "local=jumpstart/$SERVICE:$tag"
             echo "artifact=image-$SERVICE"
+            echo "day=$(date -u +%Y-%m-%d)"
           } >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: buildx
 
       # Layer cache, per service.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -123,9 +134,90 @@ jobs:
           cache-from: type=gha,scope=${{ inputs.service }}
           cache-to: type=gha,scope=${{ inputs.service }},mode=max
 
+      # The scan job keeps this up to date.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trivy-cache
+          key: trivy-${{ runner.os }}-${{ steps.names.outputs.day }}
+          restore-keys: trivy-${{ runner.os }}-
+
+      # Replaces the archive only once the patched image is complete. If this
+      # fails, the image stays as it was built, and the scan decides.
+      - name: Patch system packages
+        id: patch
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          SERVICE: ${{ inputs.service }}
+          FAIL_ON: ${{ inputs.scan_fail_on || 'HIGH' }}
+          PLATFORM: ${{ inputs.platform }}
+          LOCAL: ${{ steps.names.outputs.local }}
+          BUILDER: ${{ steps.buildx.outputs.name }}
+          CACHE: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/patch"
+          rm -rf "$work"
+          mkdir -p "$work/built" "$work/context" "$CACHE"
+          ignore=()
+          [ -f .trivyignore.yaml ] && ignore=(--ignorefile .trivyignore.yaml)
+          # System packages with a fix that would fail the scan.
+          scan() {
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$1:/image:ro" -v "$work:/out" -v "$CACHE:/cache" -w /src \
+              "$TRIVY_IMAGE" image --input /image/image.tar --scanners vuln --pkg-types os --ignore-unfixed \
+              "${ignore[@]}" --format json --output /out/all.json --cache-dir /cache --quiet
+            jq --arg f "$FAIL_ON" '{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1} as $r
+              | .Results = [.Results[]? | .Vulnerabilities = [(.Vulnerabilities // [])[] | select(($r[.Severity] // 0) >= $r[$f])]]' \
+              "$work/all.json" > "$work/$2.json"
+          }
+          scan "$RUNNER_TEMP/image" report
+          count=$(jq '[.Results[].Vulnerabilities[]] | length' "$work/report.json")
+          if [ "$count" -eq 0 ]; then echo "No system package needs a patch."; exit 0; fi
+
+          case "$(uname -m)" in
+            x86_64) arch=amd64 sum="$COPA_SHA256_X64" ;;
+            aarch64 | arm64) arch=arm64 sum="$COPA_SHA256_ARM64" ;;
+            *) echo "::warning::No Copacetic for $(uname -m)."; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o "$work/copa.tar.gz" \
+            "https://github.com/project-copacetic/copacetic/releases/download/v$COPA_VERSION/copa_${COPA_VERSION}_linux_$arch.tar.gz"
+          echo "$sum  $work/copa.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$work/copa.tar.gz" -C "$work" copa
+
+          tar -xf "$RUNNER_TEMP/image/image.tar" -C "$work/built"
+          patch() {
+            "$work/copa" patch --input-oci-layout "$work/built" --report "$work/report.json" --oci-dir "$work/patched" \
+              --tag "docker.io/$LOCAL" --compression gzip --addr "buildx://$BUILDER" --progress plain --timeout 5m "$@"
+          }
+          # One package that won't install doesn't hold back the others.
+          patch || { echo "Trying again without the packages that failed."; patch --ignore-errors; }
+
+          # The same kind of archive as the build's.
+          echo "FROM image" > "$work/context/Dockerfile"
+          docker buildx build --builder "$BUILDER" --platform "$PLATFORM" --provenance=false --metadata-file "$work/built.json" \
+            --build-context "image=oci-layout://$work/patched@$(jq -re '.manifests[0].digest' "$work/patched/index.json")" \
+            --output "type=docker,oci-mediatypes=true,dest=$work/image.tar,name=$LOCAL" "$work/context"
+          digest=$(jq -re '."containerimage.digest"' "$work/built.json")
+          scan "$work" left
+          {
+            echo "## Patched: $SERVICE"
+            echo
+            echo "The build installed the fixed version of these system packages:"
+            echo
+            echo "| Severity | ID | Package |"
+            echo "| --- | --- | --- |"
+            jq -r --slurpfile left "$work/left.json" '[$left[0].Results[].Vulnerabilities[] | "\(.VulnerabilityID) \(.PkgName)"] as $left
+              | [.Results[].Vulnerabilities[] | select("\(.VulnerabilityID) \(.PkgName)" | IN($left[]) | not)
+                 | "| \(.Severity) | \(.VulnerabilityID) | \(.PkgName) \(.InstalledVersion) → \(.FixedVersion) |"] | unique | .[:200][]' "$work/report.json"
+          } > "$work/summary.md"
+          mv "$work/image.tar" "$RUNNER_TEMP/image/image.tar"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          cat "$work/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Check the digest
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.patch.outputs.digest || steps.build.outputs.digest }}
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::The build reported no image digest."; exit 1; }
@@ -203,16 +295,22 @@ jobs:
           key: trivy-${{ runner.os }}-${{ steps.day.outputs.day }}
           restore-keys: trivy-${{ runner.os }}-
 
-      # What main's image already contains, to tell apart what this pull
-      # request adds. The key never matches, so the newest entry under the
-      # prefix wins.
+      # What main's last image contains, to tell apart what this change adds,
+      # and when each of its vulnerabilities was first seen: by a build of main
+      # (since.json), or by image-rescan (seen). The keys never match, so the
+      # newest entry under each prefix wins.
       - name: Main's parts list
-        if: github.event_name == 'pull_request' || inputs.scan_only_added
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/baseline
           key: image-parts-${{ inputs.service }}.none
           restore-keys: image-parts-${{ inputs.service }}.
+      - name: When image-rescan first saw them
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/seen
+          key: image-seen-${{ inputs.service }}.none
+          restore-keys: image-seen-${{ inputs.service }}.
 
       - name: Trivy
         env:
@@ -224,7 +322,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/trivy-out"
-          mkdir -p "$out" "$CACHE" "$RUNNER_TEMP/baseline"
+          mkdir -p "$out" "$CACHE" "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/seen"
           trivy() {
             docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
               -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/image:/image:ro" -v "$RUNNER_TEMP/baseline:/baseline" -v "$out:/out" -v "$CACHE:/cache" -w /src \
@@ -240,21 +338,37 @@ jobs:
           trivy config "${ignore[@]}" --format json --output /out/dockerfile.json "$DOCKERFILE"
           # A bill of materials (SBOM) for this exact image.
           trivy image --input /image/image.tar --format cyclonedx --output /out/sbom.cdx.json
-          # Vulnerabilities main's image already has. With no list yet,
+          # Vulnerabilities main's last image already has. With no list yet,
           # everything counts as added.
           echo '[]' > "$out/known.json"
-          if [ "$ONLY_ADDED" = true ] && [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
+          if [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
             trivy sbom /baseline/sbom.cdx.json --ignore-unfixed --format json --output /out/main.json
             jq '[.Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] | unique' \
               "$out/main.json" > "$out/known.json"
           fi
-          jq -c --slurpfile known "$out/known.json" '.Results[]? | .Target as $t |
-            ((.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)" as $key |
-              {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)", at: $t,
-               known: ($known[0] | index($key) != null)}),
+          # When main first had each one, in seconds. 0: a change to main added
+          # it, so it gets no time.
+          for file in baseline/since.json seen/since.json; do
+            [ -s "$RUNNER_TEMP/$file" ] || echo '{}' > "$RUNNER_TEMP/$file"
+          done
+          jq -c --slurpfile known "$out/known.json" --argjson now "$(date +%s)" \
+            --slurpfile built "$RUNNER_TEMP/baseline/since.json" --slurpfile seen "$RUNNER_TEMP/seen/since.json" '.Results[]? | .Target as $t |
+            ((.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)" as $key | ($known[0] | index($key) != null) as $known |
+              {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)", at: $t, known: $known, key: $key,
+               since: (if $known then ([$built[0][$key], $seen[0][$key]] | map(values) | min // $now) else 0 end)}),
             ((.Secrets // [])[] | {sev: .Severity, id: .RuleID, title: .Title, at: "\($t):\(.StartLine // "")"}),
             ((.Misconfigurations // [])[] | {sev: .Severity, id: (.AVDID // .ID), title: .Title, at: $t, config: true})' \
             "$out/image.json" "$out/dockerfile.json" > "$out/findings.json"
+          jq -s 'map(select(.key) | {(.key): .since}) | add // {}' "$out/findings.json" > "$out/since.json"
+          # On main, one that a change to main didn't add may stay for 2 days
+          # (Critical) or 7 days (the rest).
+          if [ "$ONLY_ADDED" != true ]; then
+            jq -c --argjson now "$(date +%s)" 'if .key then
+                (if .since > 0 then .since + (if .sev == "CRITICAL" then 2 else 7 end) * 86400 else 0 end) as $until
+                | .known = ($until > $now) | if .known then .until = ($until | todate[:10]) else . end
+              else . end' "$out/findings.json" > "$out/dated.json"
+            mv "$out/dated.json" "$out/findings.json"
+          fi
           rank='{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1}'
           {
             echo "## Trivy: $SERVICE image"
@@ -262,7 +376,7 @@ jobs:
             if [ -s "$out/findings.json" ]; then
               echo "| Severity | ID | Where | Finding |"
               echo "| --- | --- | --- | --- |"
-              jq -rs --argjson r "$rank" 'unique | sort_by(.known // false, -($r[.sev] // 0)) | .[:200][] | "| \(.sev) | \(.id) | `\(.at)` | \(.title)\(if .known then " (already on main)" else "" end) |"' "$out/findings.json"
+              jq -rs --argjson r "$rank" --arg f "$FAIL_ON" 'unique | sort_by(.known // false, -($r[.sev] // 0)) | .[:200][] | "| \(.sev) | \(.id) | `\(.at)` | \(.title)\(if .until and ($r[.sev] // 0) >= ($r[$f] // 9) then " (fix by \(.until))" elif .known and (.until | not) then " (already on main)" else "" end) |"' "$out/findings.json"
               echo
               echo "Vulnerabilities list only those with a fix: update the base image or the package."
             else
@@ -273,8 +387,11 @@ jobs:
           # reported.
           if [ -n "$FAIL_ON" ]; then
             known=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select(.known and ($r[.sev] // 0) >= $r[$f])] | length' "$out/findings.json")
-            if [ "$known" -gt 0 ]; then
-              echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are already on main. They don't fail this run, but main can't deploy until they are fixed."
+            if [ "$known" -gt 0 ] && [ "$ONLY_ADDED" = true ]; then
+              echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are already on main. They don't fail this run, but main stops deploying if they stay: after 2 days for Critical, 7 for the rest."
+            elif [ "$known" -gt 0 ]; then
+              until=$(jq -rs --argjson r "$rank" --arg f "$FAIL_ON" '[.[] | select(.until and ($r[.sev] // 0) >= $r[$f]) | .until] | min' "$out/findings.json")
+              echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are new since the last build. Fix them by $until, or main stops deploying."
             fi
             under=$(jq -s --argjson r "$rank" --arg f "$FAIL_ON" '[unique[] | select((.config | not) and ($r[.sev] // 0) < $r[$f])] | length' "$out/findings.json")
             if [ "$under" -gt 0 ]; then
@@ -300,12 +417,14 @@ jobs:
         id: keep
         if: always() && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         env:
-          SBOM: ${{ runner.temp }}/trivy-out/sbom.cdx.json
+          OUT: ${{ runner.temp }}/trivy-out
           BASELINE: ${{ runner.temp }}/baseline
         run: |
-          [ -s "$SBOM" ] || exit 0
+          # Both or neither: a list without its dates would give what a change
+          # added more time.
+          if [ ! -s "$OUT/sbom.cdx.json" ] || [ ! -s "$OUT/since.json" ]; then exit 0; fi
           mkdir -p "$BASELINE"
-          cp "$SBOM" "$BASELINE/sbom.cdx.json"
+          cp "$OUT/sbom.cdx.json" "$OUT/since.json" "$BASELINE/"
           echo "saved=true" >> "$GITHUB_OUTPUT"
       - if: always() && steps.keep.outputs.saved == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

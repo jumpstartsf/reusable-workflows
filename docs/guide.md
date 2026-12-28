@@ -78,11 +78,19 @@ Cutting releases, hotfixes and rollbacks:
 | `secret-scan` | Every commit in a pull request | Any secret |
 
 - **A pull request fails only on vulnerabilities it adds.** Ones already
-  on `main` show as warnings. So does a hotfix. `main` itself fails on all of them.
+  on `main` show as warnings. So does a hotfix.
+- **`main` gets time for new ones.** One published since its last build is a
+  warning for 2 days (Critical) or 7 days (High), then fails. One that a change
+  added fails at once.
+- **`container-build` patches system packages itself,** so those rarely need
+  anyone. A library needs a new version in the lock file.
+- **`security-label` marks the pull requests to merge first.** One that fixes a
+  High or Critical vulnerability gets the labels `High Priority` and `Security`,
+  whether Dependabot or a person opened it.
 - **Vulnerabilities with no fix yet aren't reported.**
 - **`image-rescan` watches between builds.** It rebuilds an image when an
   updated system package fixes the problem, and tells you when a library needs
-  a new version.
+  a new version, and by when.
 - **To accept a finding**, put `#trivy:ignore:<check>` above the resource with
   the reason, or add a `.trivyignore.yaml` at the repo root.
 

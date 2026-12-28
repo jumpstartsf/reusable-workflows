@@ -2,8 +2,10 @@
 findings, with a stand-in for the scanner.
 
 The rule: a pull request fails only on High and Critical vulnerabilities it
-adds; main fails on any of them; one with no fix yet is never reported (Trivy
-leaves it out); a secret in the image always fails. Needs bash, jq and PyYAML:
+adds. Main fails on the ones a change added, and on one published later once it
+has stayed for 2 days (Critical) or 7 days (High). One with no fix yet is never
+reported (Trivy leaves it out); a secret in the image always fails. Needs bash,
+jq and PyYAML:
 
     python3 -m unittest tests.test_scan_rule -v
 """
@@ -12,6 +14,7 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
 
 import yaml
@@ -49,11 +52,14 @@ def report(flaws=(), secrets=()):
     return {"Results": results}
 
 
+NOW = int(time.time())
+
+
 class Step(unittest.TestCase):
-    def run_step(self, code, out_dir, files, env, baseline=True):
+    def run_step(self, code, out_dir, files, env, baseline=True, built=None, seen=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
-            for folder in ("bin", "fake", "work", "temp/baseline", "temp/image", f"temp/{out_dir}"):
+            for folder in ("bin", "fake", "work", "temp/baseline", "temp/seen", "temp/image", f"temp/{out_dir}"):
                 (tmp / folder).mkdir(parents=True)
             (tmp / "bin/docker").write_text(DOCKER)
             (tmp / "bin/docker").chmod(0o755)
@@ -61,6 +67,9 @@ class Step(unittest.TestCase):
                 (tmp / f"fake/{name}.json").write_text(json.dumps(value))
             if baseline:
                 (tmp / "temp/baseline/sbom.cdx.json").write_text("{}")
+            for folder, since in (("baseline", built), ("seen", seen)):
+                if since is not None:
+                    (tmp / f"temp/{folder}/since.json").write_text(json.dumps(since))
             done = subprocess.run(
                 ["bash", "-c", code], cwd=tmp / "work", capture_output=True, text=True,
                 env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "FAKE": str(tmp / "fake"),
@@ -68,16 +77,17 @@ class Step(unittest.TestCase):
                      "GITHUB_WORKSPACE": str(tmp / "work"), "TRIVY_IMAGE": "trivy", "SERVICE": "api",
                      "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "GITHUB_OUTPUT": str(tmp / "output"), **env})
             read = lambda name: (tmp / name).read_text() if (tmp / name).exists() else ""
+            self.since = json.loads(read(f"temp/{out_dir}/since.json") or read("temp/seen/since.json") or "null")
             return done, read("summary"), read("output")
 
 
 class ContainerBuild(Step):
-    def scan(self, image, main=None, pull_request=True, baseline=True, fail_on="HIGH", dockerfile=None):
+    def scan(self, image, main=None, pull_request=True, baseline=True, fail_on="HIGH", dockerfile=None, **since):
         files = {"image": image, "main": main or report(), "dockerfile": dockerfile or report()}
         done, summary, _ = self.run_step(
             script("container-build.yml", "scan", "Trivy"), "trivy-out", files,
             {"DOCKERFILE": "Dockerfile", "FAIL_ON": fail_on, "CACHE": "/tmp/trivy-cache",
-             "ONLY_ADDED": str(pull_request).lower()}, baseline)
+             "ONLY_ADDED": str(pull_request).lower()}, baseline, **since)
         self.assertIn(done.returncode, (0, 1), done.stderr)
         self.assertNotIn("jq: error", done.stderr)
         return done, summary
@@ -103,11 +113,39 @@ class ContainerBuild(Step):
         done, _ = self.scan(report([flaw("CVE-1", "openssl", installed="1.1")]), main=report([flaw("CVE-1", "openssl")]))
         self.assertEqual(done.returncode, 0, done.stdout)
 
-    def test_main_fails_on_any_fixable_flaw(self):
-        both = report([flaw("CVE-1", "openssl")])
-        done, summary = self.scan(both, main=both, pull_request=False)
+    def test_main_fails_on_a_flaw_a_change_added(self):
+        done, _ = self.scan(report([flaw("CVE-1", "openssl")]), pull_request=False)
         self.assertEqual(done.returncode, 1)
-        self.assertNotIn("already on main", summary)
+        self.assertEqual(self.since, {"CVE-1 openssl": 0})
+
+    def test_main_keeps_failing_on_a_flaw_a_change_added(self):
+        both = report([flaw("CVE-1", "openssl")])
+        done, _ = self.scan(both, main=both, pull_request=False, built={"CVE-1 openssl": 0}, seen={"CVE-1 openssl": NOW})
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(self.since, {"CVE-1 openssl": 0})
+
+    def test_a_flaw_published_since_the_last_build_gets_time_on_main(self):
+        both = report([flaw("CVE-1", "left-pad", cls="lang-pkgs")])
+        done, summary = self.scan(both, main=both, pull_request=False)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("or main stops deploying", done.stdout)
+        self.assertIn("(fix by ", summary)
+        self.assertAlmostEqual(self.since["CVE-1 left-pad"], NOW, delta=120)
+
+    def test_the_time_runs_from_when_it_was_first_seen(self):
+        for severity, days, code in (("CRITICAL", 1.9, 0), ("CRITICAL", 2.1, 1), ("HIGH", 6.9, 0), ("HIGH", 7.1, 1)):
+            both = report([flaw("CVE-1", "left-pad", severity)])
+            old, new = {"CVE-1 left-pad": int(NOW - days * 86400)}, {"CVE-1 left-pad": NOW}
+            for since in ({"built": old, "seen": new}, {"built": new, "seen": old}, {"seen": old}):
+                with self.subTest(severity=severity, days=days, since=since):
+                    done, _ = self.scan(both, main=both, pull_request=False, **since)
+                    self.assertEqual(done.returncode, code, done.stdout)
+                    self.assertEqual(self.since, old)
+
+    def test_a_secret_fails_main_beside_a_flaw_with_time(self):
+        both = report([flaw("CVE-1", "openssl")])
+        done, _ = self.scan(report([flaw("CVE-1", "openssl")], secrets=["aws-key"]), main=both, pull_request=False)
+        self.assertEqual(done.returncode, 1)
 
     def test_without_a_parts_list_everything_counts_as_new(self):
         both = report([flaw("CVE-1", "openssl")])
@@ -128,10 +166,10 @@ class ContainerBuild(Step):
 
 
 class ImageRescan(Step):
-    def rescan(self, main, baseline=True):
+    def rescan(self, main, baseline=True, **since):
         done, summary, output = self.run_step(
             script("image-rescan.yml", "scan", "Rescan"), "rescan", {"scan": main, "main": main},
-            {"FAIL_ON": "HIGH"}, baseline)
+            {"FAIL_ON": "HIGH"}, baseline, **since)
         self.assertEqual(done.returncode, 0, done.stderr)
         return summary, output
 
@@ -145,6 +183,20 @@ class ImageRescan(Step):
         _, output = self.rescan(report([flaw("CVE-2", "left-pad", cls="lang-pkgs")]))
         self.assertNotIn("rebuild=true", output)
         self.assertIn("libraries=1", output)
+
+    def test_it_keeps_when_it_first_saw_one(self):
+        old = int(NOW - 3 * 86400)
+        flaws = report([flaw("CVE-1", "left-pad", cls="lang-pkgs"), flaw("CVE-2", "is-odd", cls="lang-pkgs")])
+        _, output = self.rescan(flaws, seen={"CVE-1 left-pad": old, "CVE-9 gone": old})
+        self.assertEqual(self.since["CVE-1 left-pad"], old)
+        self.assertAlmostEqual(self.since["CVE-2 is-odd"], NOW, delta=120)
+        self.assertNotIn("CVE-9 gone", self.since)
+        self.assertIn("until=on " + time.strftime("%Y-%m-%d", time.gmtime(old + 7 * 86400)), output)
+
+    def test_one_a_change_added_already_blocks(self):
+        _, output = self.rescan(report([flaw("CVE-1", "left-pad", cls="lang-pkgs")]), built={"CVE-1 left-pad": 0})
+        self.assertIn("until=now", output)
+        self.assertEqual(self.since, {})
 
     def test_nothing_to_do(self):
         _, output = self.rescan(report([flaw("CVE-3", "zlib", "MEDIUM")]))

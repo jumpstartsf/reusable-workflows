@@ -23,7 +23,7 @@ on:
         type: string
         default: "26"
       scan_fail_on:
-        description: Fail on fixable vulnerabilities at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. A pull request fails only on ones it adds; ones main already has are warnings there. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
+        description: Fail on fixable vulnerabilities at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. A pull request fails only on ones it adds; ones main already has are warnings there. On main, one published after the last build is a warning for 2 days (Critical) or 7 days (the rest) before it fails. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
         type: string
         default: HIGH
       scan_only_added:
@@ -85,8 +85,18 @@ jobs:
           key: trivy-${{ runner.os }}-${{ steps.names.outputs.day }}
           restore-keys: trivy-${{ runner.os }}-
 
+      # The packages main last scanned, and when each vulnerability in them was
+      # first seen. The key never matches, so the newest entry wins.
+      - name: Main's packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worker-main
+          key: worker-main-${{ inputs.service }}.none
+          restore-keys: worker-main-${{ inputs.service }}.
+
       # Before any of the app's own code runs.
       - name: Trivy
+        id: trivy
         env:
           SERVICE: ${{ inputs.service }}
           APP: ${{ steps.names.outputs.path }}
@@ -94,6 +104,8 @@ jobs:
           CACHE: ${{ runner.temp }}/trivy-cache
           # What to compare with: the pull request's base, or main for a hotfix.
           BASE: ${{ github.event.pull_request.base.sha || (inputs.scan_only_added && github.event.repository.default_branch) || '' }}
+          ONLY_ADDED: ${{ github.event_name == 'pull_request' || inputs.scan_only_added }}
+          MAIN: ${{ runner.temp }}/worker-main
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -114,15 +126,35 @@ jobs:
           scan new
           # With nothing to compare with, everything counts as added.
           echo '[]' > "$out/known.json"
-          if [ -n "$BASE" ] && curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
-            -o "$out/base/package-lock.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$APP/package-lock.json?ref=$BASE"; then
+          if [ "$ONLY_ADDED" != true ]; then
+            [ ! -s "$MAIN/package-lock.json" ] || cp "$MAIN/package-lock.json" "$out/base/"
+          elif [ -n "$BASE" ]; then
+            curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$out/base/package-lock.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$APP/package-lock.json?ref=$BASE" || true
+          fi
+          if [ -s "$out/base/package-lock.json" ]; then
             scan base
             jq '[.Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] | unique' "$out/base.json" > "$out/known.json"
           fi
-          jq -c --slurpfile known "$out/known.json" '.Results[]? | (.Vulnerabilities // [])[] |
-            "\(.VulnerabilityID) \(.PkgName)" as $key |
-            {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)",
-             known: ($known[0] | index($key) != null)}' "$out/new.json" > "$out/findings.json"
+          # On main, one that a change to main didn't add may stay for 2 days
+          # (Critical) or 7 days (the rest). since: when main first had it, in
+          # seconds. 0: a change added it, so it gets no time.
+          mkdir -p "$MAIN"
+          [ -s "$MAIN/since.json" ] || echo '{}' > "$MAIN/since.json"
+          jq -c --slurpfile known "$out/known.json" --slurpfile since "$MAIN/since.json" --argjson now "$(date +%s)" --arg pr "$ONLY_ADDED" '
+            .Results[]? | (.Vulnerabilities // [])[] |
+            "\(.VulnerabilityID) \(.PkgName)" as $key | ($known[0] | index($key) != null) as $known |
+            {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)", key: $key, known: $known,
+             since: (if $known then ($since[0][$key] // $now) else 0 end)} |
+            if $pr == "true" then . else
+              (if .since > 0 then .since + (if .sev == "CRITICAL" then 2 else 7 end) * 86400 else 0 end) as $until
+              | .known = ($until > $now) | if .known then .until = ($until | todate[:10]) else . end
+            end' "$out/new.json" > "$out/findings.json"
+          if [ "$ONLY_ADDED" != true ]; then
+            cp "$out/new/package-lock.json" "$MAIN/"
+            jq -s 'map({(.key): .since}) | add // {}' "$out/findings.json" > "$MAIN/since.json"
+            echo "scanned=true" >> "$GITHUB_OUTPUT"
+          fi
           rank='{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1}'
           {
             echo "## Trivy: $SERVICE's packages"
@@ -130,7 +162,7 @@ jobs:
             if [ -s "$out/findings.json" ]; then
               echo "| Severity | ID | Finding |"
               echo "| --- | --- | --- |"
-              jq -rs --argjson r "$rank" 'unique | sort_by(.known, -($r[.sev] // 0)) | .[:200][] | "| \(.sev) | \(.id) | \(.title)\(if .known then " (already on main)" else "" end) |"' "$out/findings.json"
+              jq -rs --argjson r "$rank" --arg f "$FAIL_ON" 'unique | sort_by(.known, -($r[.sev] // 0)) | .[:200][] | "| \(.sev) | \(.id) | \(.title)\(if .until and ($r[.sev] // 0) >= ($r[$f] // 9) then " (fix by \(.until))" elif .known and (.until | not) then " (already on main)" else "" end) |"' "$out/findings.json"
               echo
               echo "Each has a fix: update the package."
             else
@@ -141,8 +173,11 @@ jobs:
           read -r known under over < <(jq -rs --argjson r "$rank" --arg f "$FAIL_ON" 'unique
             | map(.over = ($r[.sev] // 0) >= $r[$f])
             | "\(map(select(.over and .known)) | length) \(map(select(.over | not)) | length) \(map(select(.over and (.known | not))) | length)"' "$out/findings.json")
-          if [ "$known" -gt 0 ]; then
-            echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are already on main. They don't fail this run, but main can't deploy until they are fixed."
+          if [ "$known" -gt 0 ] && [ "$ONLY_ADDED" = true ]; then
+            echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are already on main. They don't fail this run, but main stops deploying if they stay: after 2 days for Critical, 7 for the rest."
+          elif [ "$known" -gt 0 ]; then
+            until=$(jq -rs --argjson r "$rank" --arg f "$FAIL_ON" '[.[] | select(.until and ($r[.sev] // 0) >= $r[$f]) | .until] | min' "$out/findings.json")
+            echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are new since the last build. Fix them by $until, or main stops deploying."
           fi
           if [ "$under" -gt 0 ]; then
             echo "::warning title=Trivy::$under fixable finding(s) below $FAIL_ON. See the job summary."
@@ -151,6 +186,13 @@ jobs:
             echo "::error title=Trivy::$over vulnerability finding(s) at $FAIL_ON or above. See the job summary."
             exit 1
           fi
+
+      # Saved whether or not the scan passed.
+      - if: always() && steps.trivy.outputs.scanned == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worker-main
+          key: worker-main-${{ inputs.service }}.${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

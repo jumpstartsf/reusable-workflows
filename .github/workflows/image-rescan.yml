@@ -1,10 +1,11 @@
 # Checks the images main last built for vulnerabilities published since, every
 # day.
 #
-# When a rebuild can fix one, it starts deploy-<service>.yml with fresh=true: a
-# new build with today's packages, tested and deployed like any other. When the
-# fix needs a new library version in the lock file, the run fails and says
-# which.
+# When a system package needs a fix, it starts deploy-<service>.yml with
+# fresh=true: a new build with today's packages, tested and deployed like any
+# other. When the fix needs a new library version in the lock file, the run fails
+# and says which, and by when: main stops deploying 2 days (Critical) or 7 days
+# (the rest) after one is first seen.
 # Inputs: docs/workflows.md
 name: image-rescan
 
@@ -82,6 +83,13 @@ jobs:
           path: ${{ runner.temp }}/baseline
           key: image-parts-${{ matrix.service }}.none
           restore-keys: image-parts-${{ matrix.service }}.
+      # When this workflow first saw each vulnerability, for container-build.
+      - name: Seen before
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/seen
+          key: image-seen-${{ matrix.service }}.none
+          restore-keys: image-seen-${{ matrix.service }}.
 
       - name: Rescan
         id: rescan
@@ -92,7 +100,7 @@ jobs:
           set -euo pipefail
           sbom="$RUNNER_TEMP/baseline/sbom.cdx.json"
           out="$RUNNER_TEMP/rescan"
-          mkdir -p "$out"
+          mkdir -p "$out" "$RUNNER_TEMP/seen"
           if [ ! -s "$sbom" ]; then
             echo "No parts list for $SERVICE: main hasn't built it lately. Building it fresh."
             echo "rebuild=true" >> "$GITHUB_OUTPUT"
@@ -102,17 +110,27 @@ jobs:
             -v "$RUNNER_TEMP/baseline:/baseline:ro" -v "$out:/out" "$TRIVY_IMAGE" \
             sbom /baseline/sbom.cdx.json --cache-dir /tmp/cache --quiet \
             --ignore-unfixed --format json --output /out/scan.json
-          jq -c --arg f "$FAIL_ON" '{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1} as $r
+          for file in baseline/since.json seen/since.json; do
+            [ -s "$RUNNER_TEMP/$file" ] && cp "$RUNNER_TEMP/$file" "$out/${file%%/*}.json" || echo '{}' > "$out/${file%%/*}.json"
+          done
+          # since: when main first had it. 0: a change to main added it, and it
+          # already blocks main.
+          jq -c --arg f "$FAIL_ON" --argjson now "$(date +%s)" --slurpfile built "$out/baseline.json" --slurpfile seen "$out/seen.json" \
+            '{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1} as $r
             | [.Results[]? | .Class as $class | (.Vulnerabilities // [])[] | select(($r[.Severity] // 0) >= $r[$f])
-               | {system: ($class == "os-pkgs"), sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)"}]
+               | "\(.VulnerabilityID) \(.PkgName)" as $key | ([$built[0][$key], $seen[0][$key]] | map(values) | min // $now) as $since
+               | {system: ($class == "os-pkgs"), sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)",
+                  key: $key, since: $since, until: (if $since > 0 then $since + (if .Severity == "CRITICAL" then 2 else 7 end) * 86400 else 0 end)}]
             | unique[]' "$out/scan.json" > "$out/findings.json"
+          jq -s 'map(select(.since > 0) | {(.key): .since}) | add // {}' "$out/findings.json" > "$RUNNER_TEMP/seen/since.json"
+          echo "seen=true" >> "$GITHUB_OUTPUT"
           {
             echo "## $SERVICE"
             echo
             if [ -s "$out/findings.json" ]; then
-              echo "| Severity | ID | Finding | Fixed by |"
-              echo "| --- | --- | --- | --- |"
-              jq -r '"| \(.sev) | \(.id) | \(.title) | \(if .system then "a rebuild" else "a new version in the lock file" end) |"' "$out/findings.json"
+              echo "| Severity | ID | Finding | Fixed by | Main stops deploying |"
+              echo "| --- | --- | --- | --- | --- |"
+              jq -r --argjson now "$(date +%s)" '"| \(.sev) | \(.id) | \(.title) | \(if .system then "a rebuild" else "a new version in the lock file" end) | \(if .until <= $now then "now" else (.until | todate[:10]) end) |"' "$out/findings.json"
             else
               echo "Nothing fixable at $FAIL_ON or above."
             fi
@@ -121,6 +139,14 @@ jobs:
           libraries=$(jq -s 'map(select(.system | not)) | length' "$out/findings.json")
           if [ "$system" -gt 0 ]; then echo "rebuild=true" >> "$GITHUB_OUTPUT"; fi
           echo "libraries=$libraries" >> "$GITHUB_OUTPUT"
+          jq -rs --argjson now "$(date +%s)" 'map(select(.system | not) | .until) | min // empty
+            | "until=" + (if . <= $now then "now" else "on " + todate[:10] end)' "$out/findings.json" >> "$GITHUB_OUTPUT"
+
+      - if: steps.rescan.outputs.seen == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/seen
+          key: image-seen-${{ matrix.service }}.${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Rebuild on main
         if: steps.rescan.outputs.rebuild == 'true'
@@ -140,6 +166,7 @@ jobs:
         env:
           SERVICE: ${{ matrix.service }}
           COUNT: ${{ steps.rescan.outputs.libraries }}
+          UNTIL: ${{ steps.rescan.outputs.until }}
         run: |
-          echo "::error title=$SERVICE can't deploy::$COUNT vulnerable librar(ies) with a fix. Update them in the lock file; the job summary lists them."
+          echo "::error title=$SERVICE needs a library update::$COUNT vulnerable librar(ies) with a fix. Merge the pull request labeled Security, or update them in the lock file; the job summary lists them. Main stops deploying $UNTIL."
           exit 1

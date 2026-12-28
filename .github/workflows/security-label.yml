@@ -1,0 +1,90 @@
+# Labels a pull request "High Priority" and "Security" when it fixes a High or
+# Critical vulnerability in a library, whoever opened it. Jumpstart's app shows
+# every open pull request with both labels as an alert.
+#
+# It scans the lock files before and after the pull request, and compares. Holds
+# no cloud credentials.
+# Inputs: docs/workflows.md
+name: security-label
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner label (x64 or arm64 Linux with Docker). The JUMPSTART_RUNNERS docker class overrides it (docs/workflows.md, "Runner classes").
+        type: string
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+env:
+  # Pinned by digest.
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+
+jobs:
+  label:
+    name: Security label
+    # A fork's pull request gets a token that can't label.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
+    # pull-requests: write adds the labels. Nothing from the repo runs here.
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # The pull request merged into its base; the commit's first parent is the
+      # base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Compare
+        id: compare
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/security-label"
+          rm -rf "$work"
+          mkdir -p "$work/before" "$work/after" "$work/cache"
+          git archive HEAD^1 | tar -x -C "$work/before"
+          git archive HEAD | tar -x -C "$work/after"
+          for side in before after; do
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$work:/work" "$TRIVY_IMAGE" \
+              fs --scanners vuln --pkg-types library --ignore-unfixed --severity HIGH,CRITICAL \
+              --format json --output "/work/$side.json" --cache-dir /work/cache --quiet "/work/$side"
+          done
+          jq -r --slurpfile after "$work/after.json" '
+            def flaws: [.Results[]? | .Target as $t | (.Vulnerabilities // [])[] | {at: $t, id: .VulnerabilityID, pkg: .PkgName, sev: .Severity}];
+            ($after[0] | flaws | map([.at, .id, .pkg])) as $left
+            | flaws | map(select([.at, .id, .pkg] | IN($left[]) | not)) | unique[]
+            | "| \(.sev) | \(.id) | \(.pkg) | `\(.at)` |"' "$work/before.json" > "$work/fixed.md"
+          count=$(wc -l < "$work/fixed.md")
+          if [ "$count" -eq 0 ]; then echo "Fixes no High or Critical vulnerability."; exit 0; fi
+          {
+            echo "## This pull request fixes"
+            echo
+            echo "| Severity | ID | Library | Where |"
+            echo "| --- | --- | --- | --- |"
+            head -200 "$work/fixed.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "fixes=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Label
+        if: steps.compare.outputs.fixes != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Made once per repo. An existing label keeps its color.
+          label() {
+            gh api "repos/$REPO/labels/${1// /%20}" --silent 2>/dev/null ||
+              gh api "repos/$REPO/labels" -f name="$1" -f color="$2" -f description="$3" --silent
+          }
+          label "High Priority" b60205 "Merge this first"
+          label "Security" d93f0b "Fixes a High or Critical vulnerability"
+          gh api "repos/$REPO/issues/$PR/labels" -f 'labels[]=High Priority' -f 'labels[]=Security' --silent
+          echo "Labeled the pull request."
