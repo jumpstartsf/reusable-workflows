@@ -70,6 +70,8 @@ has a ready-made caller for each of them.
 ## The workflows
 
 Every input, secret and permission is in [docs/workflows.md](docs/workflows.md).
+What each one costs in GitHub minutes, and what it needs first, is in
+[docs/costs.md](docs/costs.md).
 
 **Infrastructure**
 
@@ -149,6 +151,8 @@ commit SHA.
   and what to do when a stack stays locked
 - [Workflow reference](docs/workflows.md): inputs, outputs, secrets and
   permissions
+- [Costs and what comes first](docs/costs.md): GitHub minutes, and what each
+  workflow needs before it works
 - [Changelog](CHANGELOG.md)
 - [AGENTS.md](AGENTS.md): for changing the workflows in this repo
 
