@@ -51,7 +51,7 @@ which say what they cost and need themselves.
 | [`jumpstart-evidence-export`](workflows.md#jumpstart-evidence-exportyml) | 1* | Snapshots that `jumpstart-evidence` saved |
 | [`sandbox-cleanup`](workflows.md#sandbox-cleanupyml) | 5 a night* | `aws-organization` with sandbox accounts on |
 | [`drift-report`](workflows.md#drift-reportyml) | 5 a night | `terraform-plan` in the same run, with `keep_changes: true` |
-| [`runner-fallback`](workflows.md#runner-fallbackyml) | 1 | CI runners of your own, and Jumpstart's GitHub App to start it |
+| [`runner-fallback`](workflows.md#runner-fallbackyml) | 1 | CI runners of your own, and the [Jumpstart-sf Write app](https://github.com/jumpstartsf/modules/blob/main/docs/runners.md#when-none-of-your-machines-is-free) to start it |
 
 `terraform-plan` can also cost $0.01 in AWS: it asks Cost Explorer once when a
 pull request puts an account you already had under Jumpstart's guardrails.

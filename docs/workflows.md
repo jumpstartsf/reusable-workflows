@@ -180,7 +180,8 @@ Secrets are the **write** keys: `cloudflare_api_token`, `tf_github_app_id`,
 `tf_github_app_installation_id`, `tf_github_app_private_key` and
 `google_idp_client_secret`. Store them in the GitHub environment the job runs
 in, under the same names in capitals, and pass each one by name:
-[Write keys](guide.md#write-keys).
+[Write keys](guide.md#write-keys). `modules_ssh_key`, a read-only deploy key, is only
+for module sources that use `git::ssh`.
 
 One apply runs at a time per repo, and the next one waits.
 
@@ -230,6 +231,7 @@ artifact, with a CycloneDX SBOM. Works in any repo, with no cloud credentials.
 | `scan_only_added` | `false` | Fail only on vulnerabilities `main`'s image doesn't have, as on a pull request. For a hotfix |
 | `fresh` | `false` | Build without the layer cache, so packages get their latest patches |
 | `retention_days` | `14` | How long the image archive stays, for re-running a deploy |
+| `scan_runner` | `ubuntu-24.04` | Where the scan job runs: x64 Linux with Docker. The `docker` runner class overrides it |
 
 Outputs: `artifact`, `digest` and `tag`, for `ecs-deploy`.
 
@@ -483,6 +485,8 @@ its policy names. How grants work:
 Outputs in `main` mode: `access_only` (`true` when the push changed only
 access) and `access_stacks` (the stacks that hold access). Name the caller's
 job `access` and require the check `access / approval`.
+
+Secret: `modules_ssh_key`, only for a config module that uses `git::ssh`.
 
 Permissions: `contents: read`, `pull-requests: read`.
 
