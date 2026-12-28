@@ -1,0 +1,9 @@
+{
+  "name": "fixture",
+  "main": "src/main.js", // comments and trailing commas are fine
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "public" },
+  "d1_databases": [{ "binding": "DB", "database_name": "fixture", "database_id": "local" }],
+  "vars": { "URL": "https://example.com/*not a comment*/" },
+  "env": { "prod": { "vars": { "URL": "prod" } } },
+}

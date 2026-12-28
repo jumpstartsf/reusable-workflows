@@ -1,0 +1,312 @@
+# Puts a bundle from worker-build on Cloudflare Workers, in one environment:
+# applies the database's new migrations, deploys, checks the app's health, and
+# goes back to the version before when the check fails.
+#
+# The bundle is either
+# - the one worker-build made in this run, or
+# - for a release, the one main made and dev ran (run_id, from release-resolve).
+#
+# The Worker, its address and its database come from Jumpstart's cf-app module.
+# Names default to:
+#   worker    cf-<env>-<service>-worker
+#   database  cf-<env>-<service>-d1
+#
+# Holds a Cloudflare key, so nothing of the repo's own code runs here.
+# Inputs and outputs: docs/workflows.md
+name: worker-deploy
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Service name, as under services in jumpstart.yaml.
+        type: string
+        required: true
+      environment:
+        description: Jumpstart environment, and the GitHub environment of the same name.
+        type: string
+        required: true
+      artifact:
+        description: worker-build's artifact name. Empty uses worker-<service>.
+        type: string
+        default: ""
+      run_id:
+        description: release-resolve's run_id output, for a release. The bundle comes from that run. Empty uses this run's.
+        type: string
+        default: ""
+      release:
+        description: The release tag, for the job summary.
+        type: string
+        default: ""
+      account_id:
+        description: Cloudflare account ID. Empty reads the GitHub environment's CLOUDFLARE_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      health_check:
+        description: Path that must answer 200 once the app is deployed. The same as health_check in jumpstart.yaml, which lets it past an internal app's sign-in.
+        type: string
+        default: /healthz
+      worker:
+        description: The Worker. Empty uses cf-<environment>-<service>-worker.
+        type: string
+        default: ""
+      database:
+        description: The D1 database. Empty uses cf-<environment>-<service>-d1.
+        type: string
+        default: ""
+      runner:
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has. The JUMPSTART_RUNNERS docker class overrides it (docs/workflows.md, "Runner classes").
+        type: string
+        default: ubuntu-24.04
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        description: Cloudflare token with Workers Scripts Edit and D1 Edit on the account. Keep it in the GitHub environments that deploy.
+        required: false
+    outputs:
+      url:
+        description: The app's address.
+        value: ${{ jobs.deploy.outputs.url }}
+      version:
+        description: The Worker version that is live.
+        value: ${{ jobs.deploy.outputs.version }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.service }} to ${{ inputs.environment }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.find.outputs.url }}
+    concurrency:
+      group: jumpstart-deploy-${{ github.repository }}-${{ inputs.environment }}-${{ inputs.service }}
+      cancel-in-progress: false
+    timeout-minutes: 20
+    outputs:
+      url: ${{ steps.find.outputs.url }}
+      version: ${{ steps.deploy.outputs.version }}
+    env:
+      SERVICE: ${{ inputs.service }}
+      ENV_NAME: ${{ inputs.environment }}
+      WORKER: ${{ inputs.worker || format('cf-{0}-{1}-worker', inputs.environment, inputs.service) }}
+      DATABASE: ${{ inputs.database || format('cf-{0}-{1}-d1', inputs.environment, inputs.service) }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account_id || vars.CLOUDFLARE_ACCOUNT_ID }}
+      HEALTH_CHECK: ${{ inputs.health_check }}
+      WORK: ${{ github.workspace }}/../worker-deploy
+      WRANGLER_SEND_METRICS: "false"
+      WRANGLER_HIDE_BANNER: "true"
+      NO_COLOR: "1"
+    steps:
+      - name: Check the inputs
+        env:
+          HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          for name in "$SERVICE" "$ENV_NAME" "$WORKER" "$DATABASE"; do
+            [[ "$name" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::Unexpected name $name."; exit 1; }
+          done
+          [[ "$HEALTH_CHECK" =~ ^/[A-Za-z0-9._/-]*$ ]] || { echo "::error::health_check must be a path, such as /healthz."; exit 1; }
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || {
+            echo "::error::No Cloudflare account ID. The github stack sets CLOUDFLARE_ACCOUNT_ID on the $ENV_NAME environment. On GitHub Free, pass account_id."; exit 1; }
+          [ "$HAS_TOKEN" = true ] || {
+            echo "::error::No CLOUDFLARE_API_TOKEN. Add it to the $ENV_NAME environment, and pass it by name: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/settings/environments"; exit 1; }
+          rm -rf "$WORK"
+          mkdir -p "$WORK/bundle"
+
+      - name: The bundle
+        id: bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact || format('worker-{0}', inputs.service) }}
+          path: ${{ runner.temp }}/worker-bundle
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: The bundle is gone
+        if: failure() && steps.bundle.outcome == 'failure' && inputs.run_id != ''
+        run: |
+          echo "::error::The bundle this release needs can't be read. The caller must grant actions: read, and a bundle is kept for worker-build's retention_days (90 by default): for an older commit, release a newer one."
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
+      # A version of our own, never the app's: this job holds a key.
+      - name: Wrangler
+        env:
+          VERSION: 4.177.0
+          INTEGRITY: sha512-VsIQ3DouDuQjOP2QoZJXFp4oSKqC0qT35qURLRTXcxlWQFx15ct70J+KyUCDxh1+oP8HeyKteG1qTH6o1fCpGA==
+        run: |
+          set -euo pipefail
+          tar -xzf "$RUNNER_TEMP/worker-bundle/worker.tar.gz" -C "$WORK/bundle" --no-same-owner
+          npm install --prefix "$WORK/tool" --ignore-scripts --no-audit --no-fund "wrangler@$VERSION"
+          got=$(jq -r '.packages["node_modules/wrangler"].integrity' "$WORK/tool/package-lock.json")
+          [ "$got" = "$INTEGRITY" ] || { echo "::error::wrangler $VERSION isn't the package this workflow expects."; exit 1; }
+          echo "$WORK/tool/node_modules/.bin" >> "$GITHUB_PATH"
+
+      # What cf-app made for this environment, and the config that puts the
+      # bundle there.
+      - name: Find the Worker and its database
+        id: find
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          api="${CLOUDFLARE_API_BASE_URL:-https://api.cloudflare.com/client/v4}/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          get() {
+            curl -sS --retry 3 --max-time 30 -H @<(echo "Authorization: Bearer $CLOUDFLARE_API_TOKEN") "$api/$1" -o "$WORK/answer.json"
+            jq -e '.success == true' "$WORK/answer.json" >/dev/null || {
+              echo "::error::Cloudflare refused to list $2: $(jq -r '[.errors[]?.message] | join("; ")' "$WORK/answer.json" 2>/dev/null). Does the token have $3 on this account?"; exit 1; }
+          }
+          missing() { echo "::error::$1 doesn't exist. Merge its service in infra/jumpstart.yaml and let infra apply finish, then re-run this job."; exit 1; }
+
+          get "workers/domains?service=$WORKER" "the app's address" "Workers Scripts Edit"
+          host=$(jq -r --arg w "$WORKER" '[.result[] | select(.service == $w) | .hostname][0] // ""' "$WORK/answer.json")
+          [ -n "$host" ] || missing "The address of $WORKER"
+          echo "url=https://$host" >> "$GITHUB_OUTPUT"
+
+          id=""
+          if jq -e --arg e "$ENV_NAME" '. + (.env[$e] // {}) | [.d1_databases[]? | select(has("database_id") | not)] | length > 0' "$WORK/bundle/config.json" >/dev/null; then
+            get "d1/database?name=$DATABASE&per_page=100" "databases" "D1 Edit"
+            id=$(jq -r --arg d "$DATABASE" '[.result[] | select(.name == $d) | .uuid][0] // ""' "$WORK/answer.json")
+            [ -n "$id" ] || missing "The database $DATABASE"
+            echo "database=true" >> "$GITHUB_OUTPUT"
+          fi
+          has() { if [ -e "$WORK/bundle/$1" ]; then echo true; else echo false; fi; }
+          echo "migrations=$(has migrations)" >> "$GITHUB_OUTPUT"
+
+          # env.<environment> goes over the rest, key by key.
+          jq --arg e "$ENV_NAME" --arg w "$WORKER" --arg a "$CLOUDFLARE_ACCOUNT_ID" --arg d "$DATABASE" --arg id "$id" '
+            . + (.env[$e] // {}) | del(.env)
+            | .name = $w | .account_id = $a | .main = "bundle/main.js"
+            | .no_bundle = true | .find_additional_modules = true
+            | .rules = [{type: "ESModule", globs: ["**/*.js", "**/*.mjs"], fallthrough: true}]
+            | .workers_dev = false | .preview_urls = false | .upload_source_maps = true
+            | .observability //= {enabled: true}
+            | if .d1_databases then .d1_databases |= map(if has("database_id") then . else
+                . + {database_name: $d, database_id: $id, migrations_dir: "migrations"} end) else . end
+          ' "$WORK/bundle/config.json" > "$WORK/bundle/wrangler.json"
+
+      # What to go back to.
+      - name: What is live now
+        id: before
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          HAS_DATABASE: ${{ steps.find.outputs.database }}
+        run: |
+          set -euo pipefail
+          cd "$WORK/bundle"
+          version=""
+          if wrangler deployments status --name "$WORKER" --json > "$WORK/live.json" 2> "$WORK/live.log"; then
+            version=$(jq -r '[.versions[]?] | max_by(.percentage) | .version_id // ""' "$WORK/live.json")
+          fi
+          if [ -n "$version" ]; then echo "Live: $version"; else echo "Nothing to go back to: this looks like the first deploy."; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_DATABASE" = true ]; then
+            wrangler d1 time-travel info "$DATABASE" --json > "$WORK/bookmark.json"
+            echo "bookmark=$(jq -r '.bookmark' "$WORK/bookmark.json")" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Each file is applied whole or not at all, and only once. When one
+      # fails, the version that is live stays.
+      - name: Migrate the database
+        if: steps.find.outputs.database == 'true' && steps.find.outputs.migrations == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$WORK/bundle"
+          wrangler d1 migrations apply "$DATABASE" --remote
+
+      - name: Deploy
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          cd "$WORK/bundle"
+          export WRANGLER_OUTPUT_FILE_PATH="$WORK/deploy.ndjson"
+          wrangler deploy --tag "${GITHUB_SHA:0:12}" --message "${RELEASE:-$GITHUB_SHA}"
+          version=$(jq -r 'select(.type == "deploy") | .version_id // empty' "$WORK/deploy.ndjson" | tail -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Right after a deploy, an answer can still come from the old version, so
+      # it has to pass a few times in a row.
+      - name: Check its health
+        id: health
+        env:
+          URL: ${{ steps.find.outputs.url }}
+          BEFORE: ${{ steps.before.outputs.version }}
+          PAUSE: "4"
+        run: |
+          set -euo pipefail
+          # The first deploy may still wait for the address's certificate.
+          tries=20; [ -n "$BEFORE" ] || tries=75
+          passed=0 code=000
+          for ((try = 1; try <= tries; try++)); do
+            sleep "$PAUSE"
+            code=$(curl -s -o /dev/null -D "$WORK/headers" -w '%{http_code}' --max-time 10 "$URL$HEALTH_CHECK") || code=000
+            if grep -qi '^cf-mitigated: *challenge' "$WORK/headers" 2>/dev/null; then
+              echo "::warning::Cloudflare's bot protection stopped the health check, so it says nothing about the app. Turn off Bot Fight Mode for this domain, or check $URL yourself."
+              exit 0
+            fi
+            if [ "$code" = 200 ]; then passed=$((passed + 1)); else passed=0; echo "Try $try: $code"; fi
+            [ "$passed" -lt 3 ] || { echo "$URL$HEALTH_CHECK is healthy."; exit 0; }
+          done
+          hint=""
+          case "$code" in
+            000) hint=" The address may not work yet: open it, and re-run this job." ;;
+            30?|401|403) hint=" Something asks for a sign-in first: health_check here and in jumpstart.yaml must be the same path." ;;
+          esac
+          echo "::error::$URL$HEALTH_CHECK answered $code.$hint"
+          exit 1
+
+      - name: Go back to the version before
+        id: back
+        if: failure() && steps.deploy.outcome != 'skipped' && steps.before.outputs.version != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          BEFORE: ${{ steps.before.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$WORK/bundle"
+          live=$(wrangler deployments status --name "$WORKER" --json | jq -r '[.versions[]?] | max_by(.percentage) | .version_id // ""')
+          if [ "$live" = "$BEFORE" ]; then echo "The version before is still live."; exit 0; fi
+          wrangler rollback "$BEFORE" --name "$WORKER" --yes --message "Failed its check in run $GITHUB_RUN_ID"
+          echo "::warning::$ENV_NAME is back on version $BEFORE. The database keeps the new migrations."
+
+      - name: Summary
+        if: always() && steps.find.outcome == 'success'
+        env:
+          URL: ${{ steps.find.outputs.url }}
+          RELEASE: ${{ inputs.release }}
+          FROM_RUN: ${{ inputs.run_id }}
+          BEFORE: ${{ steps.before.outputs.version }}
+          BOOKMARK: ${{ steps.before.outputs.bookmark }}
+          VERSION: ${{ steps.deploy.outputs.version }}
+          STATUS: ${{ job.status }}
+          WENT_BACK: ${{ steps.back.outcome }}
+        run: |
+          {
+            case "$STATUS" in
+              success) echo "### ✅ $SERVICE deployed to $ENV_NAME${RELEASE:+ ($RELEASE)}" ;;
+              *) echo "### ❌ $SERVICE wasn't deployed to $ENV_NAME${RELEASE:+ ($RELEASE)}"
+                 case "$WENT_BACK" in
+                   success) echo; echo "The version before is live." ;;
+                   failure) echo; echo "Going back failed too. Run \`npx wrangler rollback $BEFORE --name $WORKER\`." ;;
+                   *) [ -z "$VERSION" ] || { echo; echo "Version \`$VERSION\` is live, and nobody checked it."; } ;;
+                 esac ;;
+            esac
+            echo
+            echo "- $URL"
+            [ -z "$VERSION" ] || echo "- Version \`$VERSION\`"
+            [ -z "$BEFORE" ] || echo "- Version before: \`$BEFORE\`"
+            [ -z "$FROM_RUN" ] || echo "- The bundle already tested and deployed for this release, unchanged"
+            if [ -n "$BOOKMARK" ]; then
+              echo "- To put the database back as it was before this deploy, losing everything written since: \`npx wrangler d1 time-travel restore $DATABASE --bookmark=$BOOKMARK\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

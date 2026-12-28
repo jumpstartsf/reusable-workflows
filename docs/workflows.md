@@ -31,6 +31,7 @@ jobs:
   [terraform-module-test](#terraform-module-testyml)
 - **Services:** [service-check](#service-checkyml) ·
   [container-build](#container-buildyml) · [ecs-deploy](#ecs-deployyml) ·
+  [worker-build](#worker-buildyml) · [worker-deploy](#worker-deployyml) ·
   [image-rescan](#image-rescanyml)
 - **Releases:** [release-tag](#release-tagyml) ·
   [release-hotfix](#release-hotfixyml) ·
@@ -71,7 +72,7 @@ leave out runs on the workflow's `runner` input.
 | `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
 | `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, `terraform-plan`'s plans outside a pull request, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans on a pull request, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
-| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build` and `image-rescan`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
+| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build` and `image-rescan`, `ecs-deploy`, `worker-build` and `worker-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
 
 `check` and `plan` change nothing, so they suit a machine that isn't always
@@ -273,6 +274,67 @@ Outputs: `image` (by digest), `task_definition`.
 
 Permissions: `contents: read`, `id-token: write`.
 
+### worker-build.yml
+
+Tests a Cloudflare Workers app, scans its packages, and bundles it once. The
+bundle, with its static files and migrations, stays as a workflow artifact. No
+Cloudflare key.
+
+The app is a folder with `package.json`, `package-lock.json` and
+`wrangler.jsonc`. The workflow runs `npm ci`, then its `check` script if there
+is one, `npm test`, its `build` script if there is one, and the app's own
+`wrangler` to bundle it.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `service` | required | Name under `services` in `jumpstart.yaml` |
+| `path` | `services/<service>` | The app's folder |
+| `node_version` | `26` | What installs, tests and bundles it. The app runs on Cloudflare's runtime, not on Node |
+| `scan_fail_on` | `HIGH` | Fail at this severity or above, when a fix is available. The rest are warnings, and so are ones a pull request didn't add |
+| `scan_only_added` | `false` | Fail only on vulnerabilities `main` doesn't have, as on a pull request. For a hotfix |
+| `retention_days` | `90` | How long the bundle stays. A release deploys the bundle `main` made, so an older commit can't be released |
+
+The scan covers `dependencies`, not `devDependencies`, so list there what the
+app imports. In `wrangler.jsonc`:
+
+- What is under `env.dev` or `env.prod` goes over the rest in that environment,
+  key by key.
+- The database without a real `database_id` is the one Jumpstart makes.
+- `routes` and `containers` are refused. The address comes from `host` in
+  `jumpstart.yaml`.
+
+Output: `artifact`, for `worker-deploy`.
+
+Permissions: `contents: read`.
+
+### worker-deploy.yml
+
+Puts a bundle from `worker-build` on Cloudflare Workers in one environment. It
+applies the database's new migrations, deploys, and waits until the health
+check passes. When it doesn't pass, it puts the version before back and the run
+fails. The database keeps the new migrations, so write each one to work with
+the old code too.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `service` | required | |
+| `environment` | required | Environment name, in `jumpstart.yaml` and on GitHub |
+| `artifact` | `worker-<service>` | `worker-build`'s output |
+| `run_id` | `""` | `release-resolve`'s `run_id`, for a release: the bundle comes from that run. Empty uses this run's |
+| `release` | `""` | The release tag, shown in the job summary |
+| `account_id` | `""` | Empty reads the GitHub environment's `CLOUDFLARE_ACCOUNT_ID` |
+| `health_check` | `/healthz` | Must answer 200. Keep it the same as in `jumpstart.yaml` |
+| `worker` | `cf-<env>-<service>-worker` | To deploy to one with another name |
+| `database` | `cf-<env>-<service>-d1` | The same for the D1 database |
+
+| Secret | Notes |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Workers Scripts Edit and D1 Edit on the account. Keep it in the `dev` and `prod` environments. Cloudflare can't limit it to one Worker or database |
+
+Outputs: `url`, `version`.
+
+Permissions: `contents: read`, `actions: read` (to fetch the bundle).
+
 ### image-rescan.yml
 
 Checks the images `main` last built for vulnerabilities published since. When
@@ -370,14 +432,15 @@ service, and whether to build it.
 | `paths` | `""` | The files and folders the calling workflow deploys, such as `services/api`, space or newline separated. Needed for hotfixes |
 
 Outputs: `release`, `commit` (the tagged commit), `build_commit` (the commit
-that built the image), `run_id`, and `tag_prefix` (pass it to `ecs-deploy`).
+that built the image), `run_id` (pass it to `worker-deploy`), and `tag_prefix`
+(pass it to `ecs-deploy`).
 For hotfixes:
 
 | Output | Meaning |
 | --- | --- |
 | `hotfix` | `true` on a hotfix's tag |
 | `changed` | `false` when the hotfix didn't change `paths`: skip the deploy |
-| `build` | `true` when this run has to build the image with `container-build`. `tag_prefix` is then empty. Later runs on the tag reuse that image |
+| `build` | `true` when this run has to build the image with `container-build` or `worker-build`. `run_id` and `tag_prefix` are then empty. Later runs on the tag reuse that image |
 
 Refuses when the run on `main` failed, was cancelled or is still going.
 

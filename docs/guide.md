@@ -53,6 +53,8 @@ hotfix tag:     build ─> test and scan ─> deploy to prod
   that same image in its own registry.
 - `main` always stays deployable. Production runs only release tags
   (`vX.Y.Z`), created after a reviewed pull request.
+- An app on Cloudflare Workers goes the same way with `worker-build` and
+  `worker-deploy`. What moves from dev to prod is its bundle.
 - A release never builds. It uses what already ran in dev, and stops if that
   run failed.
 - A hotfix is the exception, for emergencies. It is the latest release plus one
@@ -72,9 +74,10 @@ Cutting releases, hotfixes and rollbacks:
 | `terraform-plan` | Your Terraform, and secrets in `infra/` and `.github/` | Critical |
 | `terraform-module-test` | Every module, and secrets in the repo | Critical |
 | `container-build` | Vulnerabilities and secrets in the image, and the Dockerfile (advice only) | High and Critical with a fix available, and any secret |
+| `worker-build` | Vulnerabilities in the packages the app ships | High and Critical with a fix available |
 | `secret-scan` | Every commit in a pull request | Any secret |
 
-- **A pull request fails only on image vulnerabilities it adds.** Ones already
+- **A pull request fails only on vulnerabilities it adds.** Ones already
   on `main` show as warnings. So does a hotfix. `main` itself fails on all of them.
 - **Vulnerabilities with no fix yet aren't reported.**
 - **`image-rescan` watches between builds.** It rebuilds an image when an
@@ -91,7 +94,9 @@ You can cancel any run, at any time:
 - **Applies** stop cleanly: Terraform finishes the change in hand, saves its
   state and releases its lock. The summary says which stacks it didn't reach.
   Run the apply again to finish.
-- **Deploys** carry on in ECS. Cancelling only stops the watching.
+- **Deploys** carry on in ECS. Cancelling only stops the watching. On
+  Cloudflare, the summary says which version is live. Run the deploy again to
+  finish.
 - **Releases** finish when you re-run them.
 
 To save minutes, let a new push to a pull request cancel the run of the old one:

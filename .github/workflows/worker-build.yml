@@ -1,0 +1,269 @@
+# Tests a Cloudflare Workers app, scans what it ships, and bundles it once. The
+# bundle is kept as a workflow artifact, ready for worker-deploy to put in any
+# environment.
+#
+# The app is a folder with package.json, package-lock.json and wrangler.jsonc,
+# such as the starter's samples/cloudflare. Holds no cloud credentials.
+# Inputs and outputs: docs/workflows.md
+name: worker-build
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Service name, as under services in jumpstart.yaml.
+        type: string
+        required: true
+      path:
+        description: The app's folder. Empty uses services/<service>.
+        type: string
+        default: ""
+      node_version:
+        description: Node.js version that installs, tests and bundles the app. The app itself runs on Cloudflare's runtime, not on Node.
+        type: string
+        default: "26"
+      scan_fail_on:
+        description: Fail on fixable vulnerabilities at this severity or above (CRITICAL, HIGH or MEDIUM); fixable ones below it are warnings. A pull request fails only on ones it adds; ones main already has are warnings there. Vulnerabilities with no fix yet are never reported. Empty reports without failing.
+        type: string
+        default: HIGH
+      scan_only_added:
+        description: Fail only on vulnerabilities main doesn't have already, as on a pull request. For a hotfix.
+        type: boolean
+        default: false
+      retention_days:
+        description: Days to keep the bundle. A release deploys the bundle main made, so this is also how old a commit can be when you release it, or go back to it.
+        type: number
+        default: 90
+      runner:
+        description: Runner label (x64 Linux with Docker). The JUMPSTART_RUNNERS docker class overrides it (docs/workflows.md, "Runner classes").
+        type: string
+        default: ubuntu-24.04
+    outputs:
+      artifact:
+        description: Name of the workflow artifact that holds the bundle.
+        value: ${{ jobs.build.outputs.artifact }}
+
+permissions:
+  contents: read
+
+env:
+  # Pinned by digest.
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+
+jobs:
+  build:
+    name: Build ${{ inputs.service }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.names.outputs.artifact }}
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Names
+        id: names
+        env:
+          SERVICE: ${{ inputs.service }}
+          APP_PATH: ${{ inputs.path }}
+        run: |
+          set -euo pipefail
+          [[ "$SERVICE" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::Unexpected service name."; exit 1; }
+          path="${APP_PATH:-services/$SERVICE}"
+          [[ "$path" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && "$path" != *..* ]] || { echo "::error::path must be a folder in this repo."; exit 1; }
+          for file in package.json package-lock.json wrangler.jsonc; do
+            [ -f "$path/$file" ] || { echo "::error::$path/$file is missing. Copy the starter's samples/cloudflare to begin."; exit 1; }
+          done
+          { echo "path=$path"; echo "artifact=worker-$SERVICE"; echo "day=$(date -u +%Y-%m-%d)"; } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trivy-cache
+          key: trivy-${{ runner.os }}-${{ steps.names.outputs.day }}
+          restore-keys: trivy-${{ runner.os }}-
+
+      # Before any of the app's own code runs.
+      - name: Trivy
+        env:
+          SERVICE: ${{ inputs.service }}
+          APP: ${{ steps.names.outputs.path }}
+          FAIL_ON: ${{ inputs.scan_fail_on }}
+          CACHE: ${{ runner.temp }}/trivy-cache
+          # What to compare with: the pull request's base, or main for a hotfix.
+          BASE: ${{ github.event.pull_request.base.sha || (inputs.scan_only_added && github.event.repository.default_branch) || '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/trivy-out"
+          rm -rf "$out"
+          mkdir -p "$out/new" "$out/base" "$CACHE"
+          # Vulnerabilities with a fix available, in the packages the app ships:
+          # its dependencies, not its devDependencies.
+          scan() {
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$out:/out" -v "$CACHE:/cache" -w /src \
+              "$TRIVY_IMAGE" fs --scanners vuln --ignore-unfixed "${ignore[@]}" \
+              --format json --output "/out/$1.json" --cache-dir /cache --quiet "/out/$1"
+          }
+          ignore=()
+          [ -f .trivyignore.yaml ] && ignore=(--ignorefile .trivyignore.yaml)
+          cp "$APP/package.json" "$APP/package-lock.json" "$out/new/"
+          scan new
+          # With nothing to compare with, everything counts as added.
+          echo '[]' > "$out/known.json"
+          if [ -n "$BASE" ] && curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+            -o "$out/base/package-lock.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$APP/package-lock.json?ref=$BASE"; then
+            scan base
+            jq '[.Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] | unique' "$out/base.json" > "$out/known.json"
+          fi
+          jq -c --slurpfile known "$out/known.json" '.Results[]? | (.Vulnerabilities // [])[] |
+            "\(.VulnerabilityID) \(.PkgName)" as $key |
+            {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)",
+             known: ($known[0] | index($key) != null)}' "$out/new.json" > "$out/findings.json"
+          rank='{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1}'
+          {
+            echo "## Trivy: $SERVICE's packages"
+            echo
+            if [ -s "$out/findings.json" ]; then
+              echo "| Severity | ID | Finding |"
+              echo "| --- | --- | --- |"
+              jq -rs --argjson r "$rank" 'unique | sort_by(.known, -($r[.sev] // 0)) | .[:200][] | "| \(.sev) | \(.id) | \(.title)\(if .known then " (already on main)" else "" end) |"' "$out/findings.json"
+              echo
+              echo "Each has a fix: update the package."
+            else
+              echo "No findings."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$FAIL_ON" ] || exit 0
+          read -r known under over < <(jq -rs --argjson r "$rank" --arg f "$FAIL_ON" 'unique
+            | map(.over = ($r[.sev] // 0) >= $r[$f])
+            | "\(map(select(.over and .known)) | length) \(map(select(.over | not)) | length) \(map(select(.over and (.known | not))) | length)"' "$out/findings.json")
+          if [ "$known" -gt 0 ]; then
+            echo "::warning title=Trivy::$known fixable finding(s) at $FAIL_ON or above are already on main. They don't fail this run, but main can't deploy until they are fixed."
+          fi
+          if [ "$under" -gt 0 ]; then
+            echo "::warning title=Trivy::$under fixable finding(s) below $FAIL_ON. See the job summary."
+          fi
+          if [ "$over" -gt 0 ]; then
+            echo "::error title=Trivy::$over vulnerability finding(s) at $FAIL_ON or above. See the job summary."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+          cache-dependency-path: ${{ steps.names.outputs.path }}/package-lock.json
+
+      - name: Install
+        working-directory: ${{ steps.names.outputs.path }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Check and test
+        working-directory: ${{ steps.names.outputs.path }}
+        run: |
+          set -euo pipefail
+          npm run --if-present check
+          npm test
+
+      # The bundle, the static files, the migrations, and wrangler.jsonc as
+      # plain JSON with only what a deploy uses.
+      - name: Bundle once
+        env:
+          SERVICE: ${{ inputs.service }}
+          APP: ${{ steps.names.outputs.path }}
+          OUT: ${{ runner.temp }}/worker
+        run: |
+          set -euo pipefail
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          cat > "$RUNNER_TEMP/collect.mjs" <<'JS'
+          import { cpSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+          import { relative, resolve } from "node:path";
+
+          const app = resolve(process.env.APP), out = process.env.OUT;
+          const fail = (text) => { console.log(`::error file=${process.env.APP}/wrangler.jsonc::${text}`); process.exit(1); };
+
+          // JSON with comments and trailing commas.
+          const string = /"(?:\\.|[^"\\])*"/.source;
+          const read = (text) => JSON.parse(text
+            .replace(new RegExp(`${string}|//[^\\n]*|/\\*[^]*?\\*/`, "g"), (m) => (m[0] === '"' ? m : " "))
+            .replace(new RegExp(`${string}|,(?=\\s*[}\\]])`, "g"), (m) => (m === "," ? "" : m)));
+          let config;
+          try { config = read(readFileSync(`${app}/wrangler.jsonc`, "utf8")); } catch (e) { fail(`Not valid JSON: ${e.message}`); }
+
+          // What a deploy passes on.
+          const kept = ["ai", "analytics_engine_datasets", "assets", "browser", "compatibility_date", "compatibility_flags",
+            "d1_databases", "durable_objects", "hyperdrive", "images", "keep_vars", "kv_namespaces", "limits", "logpush",
+            "migrations", "observability", "placement", "queues", "r2_buckets", "ratelimits", "secrets",
+            "secrets_store_secrets", "send_email", "services", "tail_consumers", "triggers", "vars", "vectorize",
+            "version_metadata", "workflows"];
+          // What only matters before it: the bundle is made by now, and
+          // worker-deploy sets the names.
+          const done = ["$schema", "account_id", "alias", "base_dir", "build", "define", "dev", "env",
+            "find_additional_modules", "jsx_factory", "jsx_fragment", "keep_names", "main", "minify", "name",
+            "no_bundle", "preserve_file_names", "preview_urls", "rules", "send_metrics", "tsconfig",
+            "upload_source_maps", "workers_dev"];
+          const pick = (from, where) => {
+            const other = Object.keys(from).filter((k) => !kept.includes(k) && !done.includes(k));
+            if (other.length) fail(`worker-deploy doesn't support ${other.join(", ")}${where}. The app's address comes from host in jumpstart.yaml.`);
+            return Object.fromEntries(Object.entries(from).filter(([k]) => kept.includes(k)));
+          };
+          const result = { ...pick(config, ""), env: {} };
+          for (const [name, over] of Object.entries(config.env ?? {})) {
+            result.env[name] = pick(over, ` in env.${name}`);
+            if (over.assets) fail(`Set assets once, at the top, not in env.${name}.`);
+          }
+          if (!result.compatibility_date) fail("compatibility_date is missing.");
+
+          const inside = (folder, what) => {
+            const from = resolve(app, folder), path = relative(app, from);
+            if (path === "" || path.startsWith("..")) fail(`${what} must be a folder inside the app.`);
+            if (!existsSync(from) || !statSync(from).isDirectory()) fail(`${what} is ${folder}, which doesn't exist.`);
+            return from;
+          };
+          if (result.assets?.directory) {
+            cpSync(inside(result.assets.directory, "assets.directory"), `${out}/assets`, { recursive: true });
+            result.assets.directory = "assets";
+          }
+          // The database Jumpstart makes is the one with no real ID.
+          const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+          for (const [where, part] of [["", result], ...Object.entries(result.env)]) {
+            const ours = (part.d1_databases ?? []).filter((d) => !uuid.test(d.database_id ?? ""));
+            if (ours.length > 1) fail("An app gets one database. Give any other one its real database_id.");
+            if (ours.length && where) fail(`Set d1_databases once, at the top, not in env.${where}.`);
+            for (const d of ours) {
+              const folder = d.migrations_dir ?? "migrations";
+              if (d.migrations_dir || existsSync(`${app}/${folder}`)) {
+                cpSync(inside(folder, "migrations_dir"), `${out}/migrations`, { recursive: true });
+              }
+              for (const k of Object.keys(d)) if (k !== "binding") delete d[k];
+            }
+          }
+          writeFileSync(`${out}/config.json`, JSON.stringify(result, null, 2));
+          JS
+          cd "$APP"
+          npm run --if-present build
+          # The app's own wrangler bundles it. Nothing is sent anywhere.
+          npx --no-install wrangler deploy --dry-run --env="" --outdir "$OUT/bundle"
+          cd "$GITHUB_WORKSPACE"
+          node "$RUNNER_TEMP/collect.mjs"
+          # One archive, so files that start with a dot come along.
+          tar -czf "$RUNNER_TEMP/worker.tar.gz" -C "$OUT" .
+          {
+            echo "### 📦 Built once: $SERVICE"
+            echo
+            echo "Every environment gets exactly this bundle (\`$(sha256sum < "$RUNNER_TEMP/worker.tar.gz" | cut -c1-12)\`, $(du -h "$RUNNER_TEMP/worker.tar.gz" | cut -f1))."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.names.outputs.artifact }}
+          path: ${{ runner.temp }}/worker.tar.gz
+          retention-days: ${{ inputs.retention_days }}
+          compression-level: 0   # already compressed
+          if-no-files-found: error
+          overwrite: true
