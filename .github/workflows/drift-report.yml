@@ -742,10 +742,11 @@ jobs:
               def known(kind):
                   return state.values(kind, "id") | state.values(kind, "name") | state.values(kind, "script_name")
 
-              def listing(what, kind, rows, ident="id", name="name", skip=None):
+              def listing(what, kind, rows, ident="id", name="name", skip=None, also=None):
                   def read():
+                      ours = known(kind) | (known(also) if also else set())
                       for x in rows():
-                          if not (skip and skip(x)) and str(x.get(ident)).lower() not in known(kind):
+                          if not (skip and skip(x)) and str(x.get(ident)).lower() not in ours:
                               found.append(Finding("cloudflare", kind, name(x) if callable(name) else x.get(name) or x.get(ident)))
                   part(unread, where, what, read)
 
@@ -770,7 +771,7 @@ jobs:
                       skip=lambda a: a.get("type") in ("app_launcher", "warp", "biso"))
               listing("Access groups", "cloudflare_zero_trust_access_group", lambda: pages(f"accounts/{account}/access/groups"))
               listing("Access policies", "cloudflare_zero_trust_access_policy", lambda: pages(f"accounts/{account}/access/policies"))
-              listing("Workers", "cloudflare_workers_script", own("workers/scripts"), name="id")
+              listing("Workers", "cloudflare_workers_script", own("workers/scripts"), name="id", also="cloudflare_worker")
               listing("KV namespaces", "cloudflare_workers_kv_namespace", lambda: pages(f"accounts/{account}/storage/kv/namespaces"), name="title")
               listing("D1 databases", "cloudflare_d1_database", lambda: pages(f"accounts/{account}/d1/database"), ident="uuid")
               listing("R2 buckets", "cloudflare_r2_bucket", lambda: (fetch(f"{base}/accounts/{account}/r2/buckets?per_page=1000", token).get("result") or {}).get("buckets") or [], ident="name")
