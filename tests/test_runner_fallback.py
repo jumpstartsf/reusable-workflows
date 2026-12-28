@@ -71,14 +71,26 @@ class RunnerFallback(unittest.TestCase):
         self.assertEqual(self.did([job("queued", OWN)], run_id="5/../6"), ([], 1))
 
 
-class PlanClass(unittest.TestCase):
-    def test_only_a_pull_request_plans_on_the_plan_class(self):
+class OwnMachines(unittest.TestCase):
+    """The plan and check classes can be someone's own machine."""
+
+    def test_a_job_that_can_sign_in_runs_there_only_for_a_pull_request(self):
         # A run on main can sign in to Google, which has no read-only sign-in.
-        root = pathlib.Path(__file__).parent.parent
-        flow = yaml.safe_load((root / ".github/workflows/terraform-plan.yml").read_text())
-        runs_on = flow["jobs"]["plan"]["runs-on"]
-        self.assertEqual(runs_on.count(").plan"), 1)
-        self.assertRegex(runs_on, r"^\$\{\{ format\(github\.event_name == 'pull_request' && fromJSON\([^{}]*'\{\}'\)\.plan \|\| ")
+        guarded = r"^\$\{\{ format\(github\.event_name == 'pull_request' && fromJSON\([^{}]*'\{\}'\)\.plan \|\| "
+        found = []
+        for path in sorted((pathlib.Path(__file__).parent.parent / ".github/workflows").glob("*.yml")):
+            flow = yaml.safe_load(path.read_text())
+            for name, job in flow["jobs"].items():
+                runs_on = str(job.get("runs-on", ""))
+                own = runs_on.count(").plan") + runs_on.count(").check")
+                permissions = job.get("permissions", flow.get("permissions"))
+                if not own or (isinstance(permissions, dict) and permissions.get("id-token") != "write"):
+                    continue
+                with self.subTest(f"{path.name}: {name}"):
+                    found.append(path.name)
+                    self.assertEqual(own, 1)
+                    self.assertRegex(runs_on, guarded)
+        self.assertEqual(found, ["terraform-plan.yml"])
 
 
 if __name__ == "__main__":
