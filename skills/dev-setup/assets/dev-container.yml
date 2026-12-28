@@ -1,0 +1,36 @@
+# Checks that the dev container still takes someone from a fresh clone to a
+# running app, when a pull request changes what it is made from.
+name: dev container
+
+on:
+  pull_request:
+    paths:   # TODO: the lock files and version files this app has
+      - .devcontainer/**
+      - .github/workflows/dev-container.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-container-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 2 means the container works and only the app's own checks or tests
+      # failed. Whether that blocks a merge is up to the app's own CI.
+      - run: |
+          status=0
+          .devcontainer/verify.sh || status=$?
+          if [ "$status" = 2 ]; then
+            echo "::warning::The dev container works, but the app's own checks or tests failed in it. See the summary."
+            exit 0
+          fi
+          exit "$status"

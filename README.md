@@ -117,8 +117,10 @@ Every input, secret and permission is in [docs/workflows.md](docs/workflows.md).
 | [`sandbox-cleanup`](docs/workflows.md#sandbox-cleanupyml) | Deletes old resources in people's AWS sandbox accounts, after a warning |
 | [`runner-fallback`](docs/workflows.md#runner-fallbackyml) | Moves waiting jobs to GitHub's runners when your own machines are busy or off |
 
-The [`skills/`](skills/) folder holds instructions for AI agents that some of
-these workflows run.
+The [`skills/`](skills/) folder holds instructions for AI agents. Some of these
+workflows run one, and you can run
+[`dev-setup`](skills/README.md#give-your-app-a-dev-container) yourself to give
+your app a dev container.
 
 ## Security
 
