@@ -77,8 +77,8 @@ leave out runs on the workflow's `runner` input.
 
 `check` and `plan` change nothing, so they suit a machine that isn't always
 on. Without a label of their own they use `light`'s and `terraform`'s. The
-nightly plans run on `main`, which can sign in to Google with write access, so
-they never use `plan`.
+nightly plans and `drift-report` run on `main`, which can sign in to Google
+with write access, so they never use `plan`.
 
 `{0}` and `{1}` in a label become the run ID and attempt, which CodeBuild
 runners need. `JUMPSTART_RUNNERS_FIRST_TRY` takes the same form and applies
