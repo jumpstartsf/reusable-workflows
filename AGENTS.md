@@ -64,6 +64,12 @@ merge on their next run. To use the workflows, start with the
   the starter's `release.yml`.
 - A pull request's image scan fails only on what it adds, compared with `main`'s
   parts list. With no list, everything counts as added.
+- `main` fails on what a change added. One published later fails after 2 days
+  (Critical) or 7 days (the rest) from when it was first seen (`since.json`; 0 means
+  a change added it). `container-build`, `worker-build` and `image-rescan` hold the
+  same numbers.
+- Patching must run on pull requests too. If only `main` were patched, a pull
+  request's unpatched image would seem to add what `main` had fixed.
 - No step runs `terraform destroy`, `import` or `state`.
 - `terraform-apply` never applies a plan after which its own role wouldn't
   trust the run.

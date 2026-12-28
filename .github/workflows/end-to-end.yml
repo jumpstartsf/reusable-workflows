@@ -42,6 +42,33 @@ jobs:
           skopeo copy --preserve-digests --multi-arch all "oci-archive:$RUNNER_TEMP/image/image.tar" "dir:$RUNNER_TEMP/copy"
           [ "sha256:$(sha256sum < "$RUNNER_TEMP/copy/manifest.json" | cut -d' ' -f1)" = "$DIGEST" ]
 
+  # Old base images with vulnerable system packages: one with a package manager
+  # and one without. Nothing is on main's list for them, so the scan passes only
+  # when the build patched every one.
+  patch:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: old-debian
+            base: public.ecr.aws/docker/library/debian:trixie-20251020-slim
+          - service: old-distroless
+            base: gcr.io/distroless/nodejs26-debian13@sha256:900e4f93d186fa73befd3ed7ce5954b1e49887c336b52e98bb3d8c8782e19ffc
+    uses: ./.github/workflows/container-build.yml
+    with:
+      service: ${{ matrix.service }}
+      context: tests/old-base
+      dockerfile: tests/old-base/Dockerfile
+      build_args: BASE=${{ matrix.base }}
+      # The image still starts, as the user its Dockerfile set.
+      test_command: >-
+        test "$(docker inspect --format '{{ .Config.User }}' "$IMAGE")" = 65532 &&
+        case "$IMAGE" in
+        *old-distroless*) docker run --rm "$IMAGE" -e 'require("tls").createSecureContext()' ;;
+        *) docker run --rm "$IMAGE" true ;;
+        esac
+      retention_days: 1
+
   worker:
     uses: ./.github/workflows/worker-build.yml
     with:

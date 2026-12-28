@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 import yaml
@@ -128,8 +129,9 @@ class Steps(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn(says, r.stdout)
 
-    def scan(self, new, base=None, fail_on="HIGH"):
-        """The Trivy step, with what Trivy finds in the new and the base lock file."""
+    def scan(self, new, base=None, fail_on="HIGH", main=None, since=None):
+        """The Trivy step, with what Trivy finds in the new lock file and in the
+        one before: a pull request's base, or what main scanned last."""
         app = self.dir / "web"
         app.mkdir(exist_ok=True)
         for f in ("package.json", "package-lock.json"):
@@ -137,12 +139,18 @@ class Steps(unittest.TestCase):
         report = lambda found: json.dumps({"Results": [{"Vulnerabilities": [
             {"VulnerabilityID": i, "PkgName": "p", "InstalledVersion": "1", "FixedVersion": "2", "Severity": s} for i, s in found]}]})
         (self.dir / "new.txt").write_text(report(new))
-        (self.dir / "base.txt").write_text(report(base or []))
+        (self.dir / "base.txt").write_text(report(base or main or []))
+        shutil.rmtree(self.dir / "worker-main", ignore_errors=True)
+        if main is not None:
+            (self.dir / "worker-main").mkdir()
+            (self.dir / "worker-main/package-lock.json").write_text("{}")
+            (self.dir / "worker-main/since.json").write_text(json.dumps(since or {}))
         self.fake("docker", 'echo "$@" >> "$HOME/docker"\nfor a; do case "$a" in /out/*.json) f="${a#/out/}"; cp "$HOME/${f%.json}.txt" "$RUNNER_TEMP/trivy-out/$f";; esac; done')
-        self.fake("curl", "exit 0" if base is not None else "exit 22")
+        self.fake("curl", 'while [ "$1" != -o ]; do shift; done; echo {} > "$2"' if base is not None else "exit 22")
         return self.run_step("worker-build.yml", "build", "Trivy", SERVICE="web", APP="web", FAIL_ON=fail_on, CACHE=self.dir / "cache",
                              BASE="base" if base is not None else "", GH_TOKEN="t", TRIVY_IMAGE="trivy", GITHUB_WORKSPACE=self.dir,
-                             GITHUB_API_URL="https://api.github.com")
+                             GITHUB_API_URL="https://api.github.com",
+                             MAIN=self.dir / "worker-main", ONLY_ADDED="true" if base is not None else "false")
 
     def test_scan_fails_only_on_what_is_added(self):
         high, critical, low = ("CVE-1", "HIGH"), ("CVE-2", "CRITICAL"), ("CVE-3", "MEDIUM")
@@ -156,6 +164,26 @@ class Steps(unittest.TestCase):
         self.assertIn("1 fixable finding(s) below HIGH", r.stdout)
         self.assertEqual(self.scan([high, critical], base=[high]).returncode, 1)
         self.assertEqual(self.scan([high], fail_on="").returncode, 0)
+
+    def test_main_gives_a_newly_published_one_time(self):
+        now, high, critical = int(time.time()), ("CVE-1", "HIGH"), ("CVE-2", "CRITICAL")
+        r = self.scan([high], main=[high])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("or main stops deploying", r.stdout)
+        self.assertIn("(fix by ", r.summary)
+        self.assertEqual(r.outputs, {"scanned": "true"})
+        for flaw, days, code in ((high, 6.9, 0), (high, 7.1, 1), (critical, 1.9, 0), (critical, 2.1, 1)):
+            with self.subTest(flaw=flaw, days=days):
+                since = {f"{flaw[0]} p": int(now - days * 86400)}
+                self.assertEqual(self.scan([flaw], main=[flaw], since=since).returncode, code)
+                self.assertEqual(json.loads((self.dir / "worker-main/since.json").read_text()), since)
+
+    def test_main_gives_one_a_change_added_no_time(self):
+        high = ("CVE-1", "HIGH")
+        self.assertEqual(self.scan([high], main=[]).returncode, 1)
+        since = json.loads((self.dir / "worker-main/since.json").read_text())
+        self.assertEqual(since, {"CVE-1 p": 0})
+        self.assertEqual(self.scan([high], main=[high], since=since).returncode, 1)
 
     # ---- worker-deploy ----
 
