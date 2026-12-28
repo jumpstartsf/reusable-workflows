@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 from test_cancel import script
 
 GH = r"""#!/usr/bin/env python3
@@ -67,6 +69,16 @@ class RunnerFallback(unittest.TestCase):
 
     def test_refuses_an_id_that_is_not_a_number(self):
         self.assertEqual(self.did([job("queued", OWN)], run_id="5/../6"), ([], 1))
+
+
+class PlanClass(unittest.TestCase):
+    def test_only_a_pull_request_plans_on_the_plan_class(self):
+        # A run on main can sign in to Google, which has no read-only sign-in.
+        root = pathlib.Path(__file__).parent.parent
+        flow = yaml.safe_load((root / ".github/workflows/terraform-plan.yml").read_text())
+        runs_on = flow["jobs"]["plan"]["runs-on"]
+        self.assertEqual(runs_on.count(").plan"), 1)
+        self.assertRegex(runs_on, r"^\$\{\{ format\(github\.event_name == 'pull_request' && fromJSON\([^{}]*'\{\}'\)\.plan \|\| ")
 
 
 if __name__ == "__main__":
