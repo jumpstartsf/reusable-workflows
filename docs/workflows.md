@@ -7,7 +7,7 @@ is for, see the [README](../README.md#the-workflows).
 # .github/workflows/infra-plan.yml in your repo
 on:
   pull_request:
-    paths: [infra/**, .github/workflows/infra-*.yml]
+    paths: [infra/**, "!infra/**/*.md", .github/workflows/infra-*.yml]
 permissions:
   contents: read
   id-token: write

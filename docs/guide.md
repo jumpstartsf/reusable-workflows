@@ -94,6 +94,17 @@ You can cancel any run, at any time:
 - **Deploys** carry on in ECS. Cancelling only stops the watching.
 - **Releases** finish when you re-run them.
 
+To save minutes, let a new push to a pull request cancel the run of the old one:
+
+```yaml
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+```
+
+Every run on `main` gets a group of its own, so none is cancelled. A release
+needs them.
+
 ### A stack stays locked
 
 If a runner died or a run was force-cancelled, the next apply of that stack
