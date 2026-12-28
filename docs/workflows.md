@@ -136,7 +136,7 @@ The full plan of each changed stack follows in a comment of its own.
 | `keep_changes` | `false` | Nightly drift check: keep what each plan would change for [drift-report](#drift-reportyml), as an artifact with names and no values |
 | `comment_on_pr` | `true` | The report, and each changed stack's full plan. Both are edited in place |
 | `scan_fail_on` | `CRITICAL` | `HIGH`, `MEDIUM`, or `""` to report only |
-| `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity` |
+| `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity`, for the nightly check on `main`. Leave them out on pull requests: the Google stack is then [planned without signing in](guide.md#security) |
 | `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-plan-role` |
 
 Secrets, all optional and **read-only**: `cloudflare_api_token`,

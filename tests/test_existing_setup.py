@@ -16,12 +16,13 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import unittest
 import unittest.mock
 
 from tests.test_cancel import QUICK, Job, State, script
-from tests.test_plan_report import READ, WORKFLOW, plan, report, script as python, write
+from tests.test_plan_report import READ, WORKFLOW, plan, read, report, script as python, step, write
 
 ON = "existing_setup: true\n"
 READ_GUARDRAILS = python("plan", "Check what guardrails would block")
@@ -99,6 +100,25 @@ class Report(unittest.TestCase):
         text = write([{"stack": "foundation/logs", "waiting": True}])
         self.assertIn("Planned after the first apply, because they build in AWS accounts it creates: `foundation/logs`.", text)
         self.assertNotIn("didn't plan", text)
+
+    def test_google_is_not_read(self):
+        """A pull request can't sign in to Google, so it can't tell who has an account."""
+        new, code = {}, {"googleworkspace_user.this": {"primary_email": "ana@acme.example"}}
+        self.assertIn("someone who already has a Google account may show as new here", write([{**read(new, code, config=ON), "offline": True}]))
+        self.assertIn("Google is compared with what the last apply saw", write([{**read(new, code), "offline": True}]))
+        self.assertNotIn("compared with what the last apply saw", write([{**read(code, code), "offline": True}]))
+
+
+class WithoutGoogle(unittest.TestCase):
+    def test_only_the_google_stack(self):
+        run = step("plan", "Plan without Google (identity stack on a pull request)")
+        for source, expected in (('source  = "macadmins/googleworkspace"', True), ('source = "hashicorp/google"', False), ('# "macadmins/googleworkspace"', False)):
+            with tempfile.TemporaryDirectory() as d:
+                (pathlib.Path(d) / "main.tf").write_text(f"    {source}\n")
+                env = pathlib.Path(d) / "env"
+                env.touch()
+                subprocess.run(["bash", "-c", run], check=True, env={**os.environ, "STACK_DIR": d, "GITHUB_ENV": str(env)})
+                self.assertEqual("TF_CLI_ARGS_plan=-refresh=false" in env.read_text(), expected, source)
 
 
 class Lost(unittest.TestCase):
