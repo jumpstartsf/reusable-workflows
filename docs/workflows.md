@@ -68,13 +68,15 @@ leave out runs on the workflow's `runner` input.
 | --- | --- | --- |
 | `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-hotfix`, `release-resolve`, `release-tag`, `semver-release`, `terraform-plan`'s report, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
 | `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
-| `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
-| `plan` | `terraform-plan`'s plans, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
+| `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, `terraform-plan`'s plans outside a pull request, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
+| `plan` | `terraform-plan`'s plans on a pull request, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build` and `image-rescan`, and `ecs-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
 
 `check` and `plan` change nothing, so they suit a machine that isn't always
-on. Without a label of their own they use `light`'s and `terraform`'s.
+on. Without a label of their own they use `light`'s and `terraform`'s. The
+nightly plans run on `main`, which can sign in to Google with write access, so
+they never use `plan`.
 
 `{0}` and `{1}` in a label become the run ID and attempt, which CodeBuild
 runners need. `JUMPSTART_RUNNERS_FIRST_TRY` takes the same form and applies

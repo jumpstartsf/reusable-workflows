@@ -236,7 +236,10 @@ jobs:
     name: Plan ${{ matrix.stack }}
     needs: stacks
     if: needs.stacks.outputs.list != '[]'
-    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    # Only a pull request's plans may run on the plan class, which can be
+    # someone's own machine: a run on main can also sign in to Google, which has
+    # no read-only sign-in.
+    runs-on: ${{ format(github.event_name == 'pull_request' && fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read
