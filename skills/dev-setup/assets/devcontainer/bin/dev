@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Everyday commands for this repo. `dev` lists them. This file is yours: add a
+# command for whatever your team does often.
+set -euo pipefail
+cd /workspace
+. .devcontainer/profile.sh
+
+case "${1:-}" in
+  setup)  # Runs when the container is created. Safe to run again.
+          TODO install the dependencies from the lock files
+          TODO generate files and prepare the database
+          echo "Ready. Next: dev up" ;;
+  up)     echo "http://localhost:$DEV_PORT"
+          exec TODO ;;
+  check)  # Runs them all, even when the first one finds something.
+          failed=0
+          TODO || failed=1
+          TODO || failed=1
+          exit "$failed" ;;
+  test)   shift
+          TODO "$@" ;;
+  url)    # Answers with a success when the app is up.
+          echo "http://localhost:$DEV_PORT/TODO" ;;
+  *)      cat <<HELP
+dev up       start the app from your code, and again on each change
+dev check    lint and type-check, as CI does
+dev test     run the tests, as CI does
+dev setup    install dependencies again and update the database
+HELP
+esac

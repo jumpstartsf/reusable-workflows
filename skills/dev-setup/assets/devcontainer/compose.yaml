@@ -1,0 +1,37 @@
+# The dev container and what runs beside it, all on your machine.
+name: TODO-dev
+
+services:
+  dev:
+    build: .
+    init: true
+    command: sleep infinity
+    security_opt: ["no-new-privileges:true"]   # nothing in here can become root
+    ports: ["127.0.0.1:${DEV_PORT:-3000}:3000"]   # this machine only
+    volumes:
+      - ..:/workspace
+      - home:/home/dev   # sign-ins, shell history and packages, kept across rebuilds
+    # Values for development only, so none of them is a secret. Your own go in
+    # .devcontainer/local.env, which Git ignores.
+    environment:
+      DEV_PORT: ${DEV_PORT:-3000}
+      DATABASE_URL: postgres://app:password@db:5432/app
+    depends_on:
+      db: { condition: service_healthy }
+
+  db:
+    image: public.ecr.aws/docker/library/postgres:TODO
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: password   # reachable only from this compose project
+    volumes:
+      - db:/var/lib/postgresql   # before Postgres 18: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "--username", "app", "--host", "127.0.0.1"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+volumes:
+  home:
+  db:

@@ -1,0 +1,2 @@
+# Windows checkouts would give these line endings that break them.
+* text eol=lf
