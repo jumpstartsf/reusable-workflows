@@ -395,9 +395,11 @@ class Saas(unittest.TestCase):
     def test_cloudflare(self):
         w = World()
         w.config["cloudflare_account"] = "cf"
-        w.state += [managed("cloudflare_zone", id="z1"), managed("cloudflare_dns_record", id="r1"), managed("cloudflare_pages_project", id="site", name="site"), managed("cloudflare_account_member", id="m1")]
+        w.state += [managed("cloudflare_zone", id="z1"), managed("cloudflare_dns_record", id="r1"), managed("cloudflare_pages_project", id="site", name="site"), managed("cloudflare_account_member", id="m1"),
+                    managed("cloudflare_worker", id="uuid", name="cf-dev-web-worker")]
         cf, ok = "https://api.cloudflare.com/client/v4", lambda *rows: {"result": list(rows), "result_info": {"total_pages": 1}}
-        w.web = {f"{cf}/accounts/cf/{r}": ok() for r in ("cfd_tunnel", "access/groups", "access/policies", "workers/scripts", "storage/kv/namespaces", "d1/database")} | {
+        w.web = {f"{cf}/accounts/cf/{r}": ok() for r in ("cfd_tunnel", "access/groups", "access/policies", "storage/kv/namespaces", "d1/database")} | {
+            f"{cf}/accounts/cf/workers/scripts": ok({"id": "cf-dev-web-worker"}, {"id": "by-hand"}),
             f"{cf}/zones": ok({"id": "z1", "name": "acme.example"}),
             f"{cf}/zones/z1/dns_records": ok({"id": "r1", "name": "acme.example", "type": "A"}, {"id": "r2", "name": "old.acme.example", "type": "CNAME"}, {"id": "r3", "name": "acme.example", "type": "TXT", "content": "\"site-verification=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""},
                                              {"id": "r3", "name": "acme.example", "type": "MX", "meta": {"email_routing": True}}),
@@ -405,7 +407,7 @@ class Saas(unittest.TestCase):
             f"{cf}/accounts/cf/access/apps": ok({"id": "a", "name": "App Launcher", "type": "app_launcher"}),
             f"{cf}/accounts/cf/members": ok({"id": "m1", "user": {"email": "kim@acme.example"}}, {"id": "m2", "user": {"email": "root@acme.example"}}, {"id": "m3", "user": {"email": "eve@acme.example"}})}
         report = w.night()
-        self.assertEqual([r["resource"] for r in report["resources"]], ["cloudflare_account_member/eve@acme.example", "cloudflare_dns_record/acme.example (TXT site-verification=aaaaaaaaaaaaaaaaaaaaaa…)", "cloudflare_dns_record/old.acme.example (CNAME)", "cloudflare_pages_project/test-site"])
+        self.assertEqual([r["resource"] for r in report["resources"]], ["cloudflare_account_member/eve@acme.example", "cloudflare_dns_record/acme.example (TXT site-verification=aaaaaaaaaaaaaaaaaaaaaa…)", "cloudflare_dns_record/old.acme.example (CNAME)", "cloudflare_pages_project/test-site", "cloudflare_workers_script/by-hand"])
         self.assertEqual([(u["what"], u["why"]) for u in report["unread"]], [("R2 buckets", "HTTP 403")])
 
 
