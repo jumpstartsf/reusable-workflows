@@ -117,8 +117,8 @@ modules' [existing setup guide](https://github.com/jumpstartsf/modules/blob/main
 
 - **Read and write are separate.** Pull requests get read-only credentials.
   [Write keys](#write-keys) are secrets of the `infra` and `infra-prod`
-  environments. The exception is Google Workspace, where plan and apply share a
-  service account.
+  environments. Google has no read-only sign-in for its stack, so pull requests get
+  none: they compare your config with what the last apply saw. Only `main` signs in.
 - **Production trusts only releases.** Its roles refuse anything that runs from
   `main` or a pull request.
 - **Access needs its approvers.** Every grant is checked on the pull request,

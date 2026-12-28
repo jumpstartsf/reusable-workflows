@@ -66,7 +66,7 @@ on:
         type: string
         default: CRITICAL
       gcp_workload_identity_provider:
-        description: Google Workload Identity provider for the identity stack. Empty skips Google sign-in.
+        description: Google Workload Identity provider for the identity stack. Leave it empty on pull requests. The stack is then planned from what the last apply saw, without signing in to Google.
         type: string
         default: ""
       gcp_service_account:
@@ -349,6 +349,21 @@ jobs:
           workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
           service_account: ${{ inputs.gcp_service_account }}
 
+      # Google has no read-only sign-in for this stack, so a pull request gets
+      # none. Its plan compares the code with the state of the last apply. The
+      # token only satisfies the providers, which never use it.
+      - name: Plan without Google (identity stack on a pull request)
+        if: inputs.gcp_workload_identity_provider == '' && github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          grep -qsE '^[^#]*"[^"]*/googleworkspace"' "$STACK_DIR"/*.tf || exit 0
+          {
+            echo "WITHOUT_GOOGLE=true"
+            echo "TF_CLI_ARGS_plan=-refresh=false"
+            echo "TF_VAR_read_google=false"
+            echo "GOOGLE_OAUTH_ACCESS_TOKEN=none"
+          } >> "$GITHUB_ENV"
+
       # The GitHub provider reads the key itself, not a path.
       - name: GitHub App key (github stack only)
         if: contains(matrix.stack, 'github')
@@ -481,6 +496,7 @@ jobs:
             echo "</details>"
             echo
             commit=$(git rev-parse --short=7 HEAD)
+            [ -z "${WITHOUT_GOOGLE:-}" ] || printf '%s\n\n' "Compared with what the last apply saw. Pull requests can't sign in to Google."
             echo "_Commit ${commit}, run [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})._"
           } > "$body"
           cat "$body" >> "$GITHUB_STEP_SUMMARY"
@@ -1622,6 +1638,9 @@ jobs:
             echo "::warning title=Report::The report can't read the plan for $STACK."
             jq -n --arg stack "$STACK" '{stack: $stack, unread: true}' > "$out"
           fi
+          if [ -n "${WITHOUT_GOOGLE:-}" ]; then
+            jq '. + {offline: true}' "$out" > "$out.new" && mv "$out.new" "$out"
+          fi
           if [ -s "$RUNNER_TEMP/guardrails.json" ]; then
             jq --slurpfile g "$RUNNER_TEMP/guardrails.json" '. + {guardrails: $g[0]}' "$out" > "$out.new" && mv "$out.new" "$out"
           fi
@@ -1889,6 +1908,11 @@ jobs:
               alone = [f"`{s['stack']}`" for s in done if not s["compared"] and any(s["here"].values())]
               if alone:
                   out += [f"Compared with what is live now, so {', '.join(alone)} may include changes that were merged earlier.", ""]
+              offline = [s for s in done if "offline" in s]
+              if any("existing" in s for s in offline):
+                  out += ["Pull requests can't sign in to Google, so someone who already has a Google account may show as new here. The apply takes the account over and keeps it.", ""]
+              elif any(any(s["here"].values()) for s in offline):
+                  out += ["Google is compared with what the last apply saw, because pull requests can't sign in to it.", ""]
               if later:
                   out += [f"Planned after the first apply, because they build in AWS accounts it creates: {', '.join(later)}.", ""]
               quiet = [f"`{s['stack']}`" for s in done if not any(s["here"].values())]
