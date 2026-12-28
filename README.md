@@ -16,7 +16,8 @@ The steps live here, so fixes and security updates reach you on your next run.
 - **Build once, deploy everywhere.** Build an image one time, test and scan
   it, and run that exact image in every environment.
 - **Reviewed production releases.** Production changes only through a version
-  tag that comes from an approved pull request.
+  tag that comes from an approved pull request. An emergency fix takes a
+  shorter path with the same approval.
 - **Time-boxed access.** Check that the right people approved each access
   grant, and clean up the expired ones.
 - **Security scanning.** Catch leaked secrets, vulnerable packages and unsafe
@@ -92,6 +93,7 @@ Every input, secret and permission is in [docs/workflows.md](docs/workflows.md).
 | Workflow | What it does |
 | --- | --- |
 | [`release-tag`](docs/workflows.md#release-tagyml) | Cuts a release when a reviewed pull request to `release.yaml` merges |
+| [`release-hotfix`](docs/workflows.md#release-hotfixyml) | Checks that an approved fix can go straight to production, on top of the latest release |
 | [`release-resolve`](docs/workflows.md#release-resolveyml) | Finds the already-tested image a release should deploy |
 | [`semver-release`](docs/workflows.md#semver-releaseyml) | Versions and releases a library repo on every merge |
 

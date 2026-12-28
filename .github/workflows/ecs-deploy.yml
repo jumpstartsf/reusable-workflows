@@ -3,8 +3,8 @@
 #
 # The image is either
 # - the one container-build made in this run (artifact, digest, tag), or
-# - for a release, the one the source environment already runs
-#   (source_tag_prefix, from release-resolve).
+# - for a release, the one the source environment already runs, or this
+#   environment ran before (source_tag_prefix, from release-resolve).
 # Its digest never changes on the way, so prod runs exactly what dev ran.
 #
 # The account and region come from the GitHub environment's variables unless
@@ -235,20 +235,25 @@ jobs:
             echo "AWS_DEFAULT_REGION=$REGION"
           } >> "$GITHUB_ENV"
 
-      # For a release: the image the source environment runs for that commit.
+      # For a release: the image the source environment runs for that commit. A
+      # hotfix's was built for this environment, so it is only here.
       - name: Find the released image
         id: source
         if: inputs.source_tag_prefix != ''
         run: |
           set -euo pipefail
-          src_repo="$SOURCE_ECR_REPO"
-          aws ecr describe-images --registry-id "$SOURCE_ACCOUNT" --repository-name "$src_repo" \
-            --filter tagStatus=TAGGED --query 'imageDetails[].{d: imageDigest, t: imageTags}' --output json > "$RUNNER_TEMP/source.json"
-          pick=$(jq -r --arg p "$SOURCE_PREFIX" '
-            [ .[] | .d as $d | .t[] | select(startswith($p)) | {d: $d, t: ., a: (.[($p | length):] | tonumber? // -1)} ]
-            | max_by(.a) // empty | "\(.t) \(.d)"' "$RUNNER_TEMP/source.json")
+          pick=""
+          for src in "$SOURCE_ACCOUNT $SOURCE_ECR_REPO" "$ACCOUNT $ECR_REPO"; do
+            read -r src_account src_repo <<< "$src"
+            aws ecr describe-images --registry-id "$src_account" --repository-name "$src_repo" \
+              --filter tagStatus=TAGGED --query 'imageDetails[].{d: imageDigest, t: imageTags}' --output json > "$RUNNER_TEMP/source.json"
+            pick=$(jq -r --arg p "$SOURCE_PREFIX" '
+              [ .[] | .d as $d | .t[] | select(startswith($p)) | {d: $d, t: ., a: (.[($p | length):] | tonumber? // -1)} ]
+              | max_by(.a) // empty | "\(.t) \(.d)"' "$RUNNER_TEMP/source.json")
+            [ -z "$pick" ] || break
+          done
           if [ -z "$pick" ]; then
-            echo "::error::$src_repo in $SOURCE_ACCOUNT holds no image tagged $SOURCE_PREFIX*. It may have expired (releases.keep_images); release a newer commit."
+            echo "::error::Neither $SOURCE_ECR_REPO in $SOURCE_ACCOUNT nor $ECR_REPO here holds an image tagged $SOURCE_PREFIX*. It may have expired (releases.keep_images); release a newer commit."
             exit 1
           fi
           read -r tag digest <<< "$pick"
@@ -256,7 +261,7 @@ jobs:
           {
             echo "tag=$tag"
             echo "digest=$digest"
-            echo "image=$SOURCE_ACCOUNT.dkr.ecr.$REGION.amazonaws.com/$src_repo@$digest"
+            echo "image=$src_account.dkr.ecr.$REGION.amazonaws.com/$src_repo@$digest"
           } >> "$GITHUB_OUTPUT"
           echo "Releasing $src_repo:$tag ($digest)."
 
@@ -354,7 +359,7 @@ jobs:
             echo "### ✅ $SERVICE deployed to $ENV_NAME${RELEASE:+ ($RELEASE)}"
             echo
             echo "- Image \`$DIGEST\` (tag \`$TAG\`)"
-            [ -z "$SOURCE_PREFIX" ] || echo "- The image $SOURCE_ENV ran for this release, copied from its registry"
+            [ -z "$SOURCE_PREFIX" ] || echo "- The image already tested and deployed for this release, unchanged"
             echo "- Task definition \`${ARN##*/}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 

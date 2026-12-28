@@ -1,0 +1,598 @@
+# Checks that a pull request can go straight to production as a hotfix: the
+# latest release plus one fix, without waiting for main or dev. Outputs the
+# version, the commit and the tag message; the caller's release job tags it, and
+# the tag starts the deploys.
+#
+# The pull request must
+# - be open against main, from a branch that starts at the latest release tag, so
+#   nothing else that is waiting on main goes out with it
+# - be approved on its latest commit as main requires, by an admin of the repo
+#   among others. Where main requires no approvals, an admin starts the run
+# - have no failed check, unless the person starting it says to ship anyway.
+#   Checks still running aren't waited for
+#
+# Merge the pull request afterwards: release-tag refuses the next release until
+# main has the fix. Changes nothing itself, so it is safe to cancel and re-run.
+# Inputs and outputs: docs/workflows.md
+name: release-hotfix
+
+on:
+  workflow_call:
+    inputs:
+      pull_request:
+        description: Number of the pull request with the fix.
+        type: string
+        required: true
+      reason:
+        description: Why it can't wait for a normal release. Kept in the tag.
+        type: string
+        required: true
+      ignore_failed_checks:
+        description: Ship although a check on the pull request failed. The failed checks are named in the tag.
+        type: boolean
+        default: false
+      runner:
+        description: Runner label for this workflow's job. The light class of JUMPSTART_RUNNERS overrides it. Never uses JUMPSTART_RUNNERS_FIRST_TRY, so a hotfix doesn't wait for a machine that is off.
+        type: string
+        default: ubuntu-24.04
+    outputs:
+      release:
+        description: The version to tag, the latest release's next patch.
+        value: ${{ jobs.check.outputs.release }}
+      commit:
+        description: The commit to tag, the pull request's latest.
+        value: ${{ jobs.check.outputs.commit }}
+      message:
+        description: The message of the annotated tag to create. release-resolve and release-tag read it, so pass it on unchanged.
+        value: ${{ jobs.check.outputs.message }}
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+jobs:
+  check:
+    name: Check the hotfix
+    runs-on: ${{ format(fromJSON(vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read   # the pull request and its reviews
+      checks: read          # what failed on it
+    outputs:
+      release: ${{ steps.hotfix.outputs.release }}
+      commit: ${{ steps.hotfix.outputs.commit }}
+      message: ${{ steps.hotfix.outputs.message }}
+    env:
+      PULL_REQUEST: ${{ inputs.pull_request }}
+      REASON: ${{ inputs.reason }}
+      IGNORE_FAILED_CHECKS: ${{ inputs.ignore_failed_checks }}
+      ACTOR: ${{ github.triggering_actor }}
+      GITHUB_TOKEN: ${{ github.token }}
+      MAIN_BRANCH: ${{ github.event.repository.default_branch }}
+      WORK: ${{ github.workspace }}/../release-hotfix
+    steps:
+      - name: Only from main
+        run: |
+          [ "$GITHUB_REF" = "refs/heads/$MAIN_BRANCH" ] || { echo "::error::Start a hotfix from $MAIN_BRANCH."; exit 1; }
+          [[ "$PULL_REQUEST" =~ ^[1-9][0-9]*$ ]] || { echo "::error::pull_request must be a number."; exit 1; }
+          mkdir -p "$WORK"
+
+      # Its commits, every branch and every tag. Nothing in it is run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ inputs.pull_request }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Release script
+        run: |
+          cat > "$WORK/release.py" <<'PY'
+          """Release checks for Jumpstart's release-resolve, release-tag and
+          release-hotfix workflows.
+
+            release.py resolve <tag> <workflow file> [<path>...]
+                The image a release environment deploys for <tag>: the newest run of
+                <workflow file> on main whose commit is the tagged commit or an
+                ancestor of it. That run must have succeeded (built, tested, scanned,
+                deployed to the source environment); its images are tagged
+                <commit>-<run id>-<attempt> in the source environment's registry.
+                A hotfix's tag isn't on main. When the hotfix changed one of the paths,
+                the image is the one this workflow built on that tag, or has yet to
+                build; otherwise it is the image of the release the hotfix is based on.
+            release.py read <release file>
+                Prints the version and commit a release file asks for.
+            release.py check <commit>
+                Resolves every release workflow (one that uses release-resolve.yml:
+                each service's deploy, and the infra apply) at <commit>; fails unless
+                all succeeded, and every hotfix since the last release is on main.
+            release.py hotfix <pull request> <reason>
+                Checks that a pull request is the latest release plus its fix, and
+                approved. Prints the version, the commit and the message to tag it with.
+                ACTOR is who started the run; IGNORE_FAILED_CHECKS=true ships despite
+                failed checks. Also needs pull-requests: read and checks: read.
+
+          Talks to the GitHub API with GITHUB_TOKEN (actions: read) and to git in the
+          current checkout, which needs full history and tags. Prints a Markdown
+          report to GITHUB_STEP_SUMMARY when set.
+          """
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          REPO = os.environ.get("GITHUB_REPOSITORY", "")
+          MAIN = os.environ.get("MAIN_BRANCH", "main")
+          SEMVER = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          SHA = re.compile(r"^[0-9a-f]{40}$")
+          # A hotfix's tag is annotated, and these two lines of its message are what
+          # makes it one.
+          HOTFIX_OF = re.compile(r"^Hotfix-Of: (v[0-9]+\.[0-9]+\.[0-9]+)$", re.M)
+          HOTFIX_PR = re.compile(r"^Pull-Request: #([0-9]+)$", re.M)
+
+
+          class Refusal(Exception):
+              status = None   # GitHub's answer, when that is what went wrong
+
+
+          def summary(lines):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a", encoding="utf-8") as f:
+                      f.write("\n".join(lines) + "\n")
+
+
+          def api(path):
+              req = urllib.request.Request(API + path, headers={
+                  "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code < 500 or attempt == 2:
+                          refusal = Refusal(f"GitHub API {path} answered {e.code}")
+                          refusal.status = e.code
+                          raise refusal from e
+                  except urllib.error.URLError as e:
+                      if attempt == 2:
+                          raise Refusal(f"GitHub API {path} unreachable: {e.reason}") from e
+                  time.sleep(2 * (attempt + 1))
+              raise Refusal(f"GitHub API {path} failed")
+
+
+          def git(*args, check=True):
+              r = subprocess.run(["git", *args], capture_output=True, text=True)
+              if check and r.returncode != 0:
+                  raise Refusal(f"git {' '.join(args)}: {r.stderr.strip()}")
+              return r
+
+
+          def is_ancestor(a, b):
+              return git("merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+
+
+          def commit_of(ref):
+              r = git("rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False)
+              if r.returncode != 0:
+                  raise Refusal(f"{ref} is not a commit in this repository")
+              return r.stdout.strip()
+
+
+          def api_list(path, key=None):
+              """Every page of a list."""
+              items = []
+              for page in range(1, 31):
+                  batch = api(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
+                  batch = batch[key] if key else batch
+                  items += batch
+                  if len(batch) < 100:
+                      return items
+              raise Refusal(f"GitHub API {path} has too many pages")
+
+
+          def number_of(version):
+              return tuple(int(x) for x in SEMVER.match(version).groups())
+
+
+          def latest_release():
+              tags = [t for t in git("tag", "--list", "v*").stdout.split() if SEMVER.match(t)]
+              return max(tags, key=number_of, default=None)
+
+
+          def hotfix_info(tag):
+              """The release a hotfix's tag is based on and its pull request, or None for
+              any other tag. Asks GitHub, because a checkout can drop a tag's message."""
+              obj = api(f"/repos/{REPO}/git/ref/tags/{tag}")["object"]
+              if obj["type"] != "tag":
+                  return None
+              message = api(f"/repos/{REPO}/git/tags/{obj['sha']}").get("message", "")
+              base, pr = HOTFIX_OF.search(message), HOTFIX_PR.search(message)
+              return {"base": base.group(1), "pr": int(pr.group(1))} if base and pr else None
+
+
+          def on_main(commit):
+              main = commit_of("refs/remotes/origin/" + MAIN)
+              if not is_ancestor(commit, main):
+                  raise Refusal(f"{commit[:12]} is not on {MAIN}; releases are cut from {MAIN} only")
+
+
+          def newest_run(workflow, commit):
+              """The newest run of workflow on main at commit or an ancestor of it."""
+              wf = urllib.parse.quote(workflow, safe="")
+              for page in range(1, 11):
+                  runs = api(f"/repos/{REPO}/actions/workflows/{wf}/runs?branch={MAIN}&per_page=100&page={page}")
+                  runs = runs.get("workflow_runs", [])
+                  for run in runs:
+                      if run.get("event") not in ("push", "workflow_dispatch"):
+                          continue
+                      if (run.get("head_repository") or {}).get("full_name") != REPO:
+                          continue
+                      # A run of only some stacks is named "... (partial)" and
+                      # doesn't count.
+                      if (run.get("display_title") or "").endswith("(partial)"):
+                          continue
+                      sha = run.get("head_sha", "")
+                      if SHA.match(sha) and is_ancestor(sha, commit):
+                          return run
+                  if len(runs) < 100:
+                      break
+              return None
+
+
+          def resolve(workflow, commit):
+              run = newest_run(workflow, commit)
+              if run is None:
+                  raise Refusal(f"{workflow} never ran on {MAIN} at or before {commit[:12]}, so nothing was built to release")
+              sha, rid = run["head_sha"], run["id"]
+              if run.get("status") != "completed":
+                  return {"state": "running", "build_commit": sha, "run_id": rid, "url": run.get("html_url", "")}
+              if run.get("conclusion") == "cancelled":
+                  raise Refusal(
+                      f"{workflow}'s run at {sha[:12]} was cancelled ({run.get('html_url', '')}), so that commit's image was never "
+                      f"deployed to the source environment. Release a later commit, or re-run it first")
+              if run.get("conclusion") != "success":
+                  raise Refusal(
+                      f"{workflow} at {sha[:12]} ended {run.get('conclusion')} ({run.get('html_url', '')}); "
+                      f"{MAIN} wasn't deployable there. Fix it on {MAIN} and release a later commit")
+              return {"state": "ok", "build_commit": sha, "run_id": rid, "tag_prefix": f"{sha}-{rid}-", "url": run.get("html_url", "")}
+
+
+          def hotfix_run(workflow, tag, commit):
+              """The run that built and deployed a hotfix's image: the first that
+              succeeded on its tag. Later ones deployed that image again."""
+              wf = urllib.parse.quote(workflow, safe="")
+              runs = api_list(f"/repos/{REPO}/actions/workflows/{wf}/runs?head_sha={commit}&status=success", "workflow_runs")
+              ids = [r["id"] for r in runs if r.get("head_branch") == tag and r.get("head_sha") == commit
+                     and r.get("event") in ("push", "workflow_dispatch")
+                     and (r.get("head_repository") or {}).get("full_name") == REPO]
+              return min(ids, default=None)
+
+
+          def changed_since(base, commit, paths):
+              r = git("--literal-pathspecs", "diff", "--quiet", base, commit, "--", *paths, check=False)
+              if r.returncode not in (0, 1):
+                  raise Refusal(f"git diff {base[:12]} {commit[:12]}: {r.stderr.strip()}")
+              return r.returncode == 1
+
+
+          def cmd_resolve(tag, workflow, paths):
+              commit = commit_of("refs/tags/" + tag)
+              # A hotfix that didn't change these paths runs what the release under it ran.
+              at, hotfix = tag, hotfix_info(tag)
+              is_hotfix = hotfix is not None
+              while hotfix:
+                  here, base = commit_of("refs/tags/" + at), commit_of("refs/tags/" + hotfix["base"])
+                  if base == here or not is_ancestor(base, here):
+                      raise Refusal(f"{at} isn't based on {hotfix['base']}, the release its tag names")
+                  if not paths:
+                      raise Refusal(f"{at} is a hotfix, and {workflow} doesn't pass paths to release-resolve. Copy the starter's version")
+                  if changed_since(base, here, paths):
+                      break
+                  at, hotfix = hotfix["base"], hotfix_info(hotfix["base"])
+              here = commit_of("refs/tags/" + at)
+              out = {"release": tag, "commit": commit, "build_commit": here, "hotfix": str(is_hotfix).lower(), "changed": str(at == tag).lower()}
+              lines = [f"### Release {tag}", "", f"- Tagged commit `{commit[:12]}`"]
+              if at != tag:
+                  lines.append(f"- This hotfix doesn't change what `{workflow}` deploys, so that stays as in {at}")
+
+              if hotfix:
+                  run = hotfix_run(workflow, at, here)
+                  if run is None and at != tag:
+                      raise Refusal(f"{workflow} never deployed {at}, which {tag} is based on. Run it on {at} first")
+                  lines.append(f"- Image from its run {run} on {at}" if run else f"- Hotfix: {hotfix['base']} plus #{hotfix['pr']}, built in this run")
+                  summary(lines)
+                  print(json.dumps({**out, "run_id": str(run or ""), "tag_prefix": f"{here}-{run}-" if run else "", "build": str(run is None).lower()}))
+                  return
+
+              on_main(here)
+              r = resolve(workflow, here)
+              if r["state"] != "ok":
+                  raise Refusal(f"{workflow} at {r['build_commit'][:12]} is still running ({r['url']}); re-run this deploy once it has finished")
+              out |= {"build_commit": r["build_commit"], "run_id": str(r["run_id"]), "tag_prefix": r["tag_prefix"], "build": "false"}
+              summary([
+                  *lines,
+                  f"- Image from the run of `{workflow}` at `{r['build_commit'][:12]}` on {MAIN}: {r['url']}",
+              ])
+              print(json.dumps(out))
+
+
+          def read_release(path):
+              text = open(path, encoding="utf-8").read()
+              values = {}
+              for line in text.splitlines():
+                  m = re.match(r"^(version|commit):\s*(.*?)\s*$", line.split("#", 1)[0])
+                  if m:
+                      values[m.group(1)] = m.group(2).strip().strip("'\"")
+              return values.get("version", ""), values.get("commit", "")
+
+
+          def deploy_workflows(commit):
+              names = git("ls-tree", "--name-only", f"{commit}:.github/workflows", check=False).stdout.split()
+              found = []
+              for n in sorted(names):
+                  if not n.endswith((".yml", ".yaml")):
+                      continue
+                  body = git("show", f"{commit}:.github/workflows/{n}", check=False).stdout
+                  if re.search(r"^\s*uses:\s*\S*/release-resolve\.yml@", body, re.M):
+                      found.append(n)
+              return found
+
+
+          def cmd_read(path):
+              version, commit = read_release(path)
+              print(json.dumps({"version": version, "commit": commit}))
+
+
+          def hotfixes_on_main(commit):
+              """Refuses a release that would take a hotfix back out of production."""
+              tag = latest_release()
+              while tag:
+                  hotfix = hotfix_info(tag)
+                  if not hotfix:
+                      return
+                  # Squashing makes a new commit, so look for the pull request's number,
+                  # which GitHub puts at the end of the title.
+                  base = git("merge-base", "refs/tags/" + tag, commit).stdout.strip()
+                  titles = git("log", "--format=%s", f"{base}..{commit}").stdout.splitlines()
+                  bodies = git("log", "--format=%b", f"{base}..{commit}").stdout.splitlines()
+                  if not (is_ancestor("refs/tags/" + tag, commit)
+                          or any(t.rstrip().endswith(f"(#{hotfix['pr']})") for t in titles)
+                          or any(b.strip() == f"Hotfix: {tag}" for b in bodies)):
+                      raise Refusal(
+                          f"The hotfix {tag} is in production but not in {commit[:12]}, so this release would undo it. Merge "
+                          f"#{hotfix['pr']} and release a commit after it. If {MAIN} has the fix some other way, say so with the line "
+                          f"'Hotfix: {tag}' in the description of a pull request you merge first")
+                  tag = hotfix["base"]
+
+
+          def cmd_check(commit, wait_minutes):
+              commit = commit_of(commit)
+              on_main(commit)
+              hotfixes_on_main(commit)
+              workflows = deploy_workflows(commit)
+              deadline = time.time() + 60 * wait_minutes
+              rows = []
+              for wf in workflows:
+                  while True:
+                      r = resolve(wf, commit)
+                      if r["state"] == "ok" or time.time() > deadline:
+                          break
+                      print(f"{wf}: waiting for the run at {r['build_commit'][:12]} to finish", file=sys.stderr)
+                      time.sleep(30)
+                  if r["state"] != "ok":
+                      raise Refusal(f"{wf} at {r['build_commit'][:12]} was still running after {wait_minutes} minutes ({r['url']})")
+                  rows.append(f"| `{wf}` | `{r['build_commit'][:12]}` | {r['url']} |")
+              lines = [f"Every service deploy and infra apply at `{commit[:12]}` passed on {MAIN}:", "", "| Workflow | Last ran at | Run |", "| --- | --- | --- |", *rows]
+              if not workflows:
+                  lines = [f"No workflow uses release-resolve.yml at `{commit[:12]}`; the tag deploys nothing yet."]
+              summary(lines)
+              print(json.dumps({"commit": commit, "workflows": workflows}))
+
+
+          def permission(login):
+              try:
+                  return api(f"/repos/{REPO}/collaborators/{urllib.parse.quote(login, safe='')}/permission").get("permission", "none")
+              except Refusal as e:
+                  if e.status == 404:
+                      return "none"
+                  raise
+
+
+          def approvals_needed():
+              try:
+                  rules = api_list(f"/repos/{REPO}/rules/branches/{urllib.parse.quote(MAIN, safe='')}")
+              except Refusal as e:
+                  if e.status in (403, 404):
+                      return 1   # GitHub Free has no rules on private repos
+                  raise
+              return max([(r.get("parameters") or {}).get("required_approving_review_count", 0)
+                          for r in rules if r.get("type") == "pull_request"], default=0)
+
+
+          def approved_by(number, head, author):
+              """Who vouches for a hotfix, as strictly as for a release: as many
+              approvals as main needs, on this exact commit, one of them an admin's."""
+              actor, needed = os.environ["ACTOR"], approvals_needed()
+              if needed == 0:
+                  # A repo with one maintainer: nobody else can approve.
+                  if permission(actor) != "admin":
+                      raise Refusal(f"{MAIN} needs no approvals, so only an admin of this repo can start a hotfix, and {actor} isn't one")
+                  return [actor]
+              latest = {}
+              for r in api_list(f"/repos/{REPO}/pulls/{number}/reviews"):
+                  if r.get("user") and r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                      latest[r["user"]["login"]] = r
+              against = sorted(u for u, r in latest.items() if r["state"] == "CHANGES_REQUESTED")
+              if against:
+                  raise Refusal(f"{', '.join(against)} requested changes on #{number}")
+              # Nobody approves their own code.
+              own = {author}
+              for c in api_list(f"/repos/{REPO}/pulls/{number}/commits"):
+                  own |= {(c.get(k) or {}).get("login") for k in ("author", "committer")}
+              rights = {u: permission(u) for u, r in latest.items()
+                        if r["state"] == "APPROVED" and r.get("commit_id") == head and u not in own}
+              approvers = sorted(u for u, p in rights.items() if p in ("write", "admin"))
+              if len(approvers) < needed or "admin" not in rights.values():
+                  raise Refusal(
+                      f"#{number} needs {needed} approval{'s' if needed > 1 else ''} on its latest commit {head[:12]}, one from an admin of this repo "
+                      f"who didn't write it. It has: {', '.join(approvers) or 'none'}")
+              return approvers
+
+
+          def failed_checks(head):
+              runs = api_list(f"/repos/{REPO}/commits/{head}/check-runs", "check_runs")
+              return sorted({r["name"] for r in runs if r.get("conclusion") in ("failure", "timed_out", "action_required")})
+
+
+          def code(text):
+              return "`" + text.replace("`", "'") + "`"
+
+
+          def cmd_hotfix(number, reason):
+              reason = " ".join(reason.split())
+              if not reason:
+                  raise Refusal("Say why this can't wait for a normal release")
+              pr = api(f"/repos/{REPO}/pulls/{number}")
+              head, branch = pr["head"]["sha"], pr["head"]["ref"]
+              if (pr["head"].get("repo") or {}).get("full_name") != REPO:
+                  raise Refusal(f"#{number} comes from a fork; push its branch to this repository")
+              if pr["base"]["ref"] != MAIN:
+                  raise Refusal(f"#{number} must be a pull request to {MAIN}, so {MAIN} gets the fix too")
+              if pr["state"] != "open" and not pr.get("merged"):
+                  raise Refusal(f"#{number} is closed. Reopen it, so {MAIN} gets the fix too")
+              if pr.get("draft"):
+                  raise Refusal(f"#{number} is a draft")
+              commit_of(head)   # a push since the checkout fails here
+
+              latest = latest_release()
+              if latest is None:
+                  raise Refusal("Nothing is released yet, so there is nothing to fix in production. Cut a normal release")
+              again = commit_of("refs/tags/" + latest) == head
+              if again:
+                  # Already tagged. Finish it if the run was cut off before the release.
+                  done = hotfix_info(latest)
+                  try:
+                      api(f"/repos/{REPO}/releases/tags/{latest}")
+                      done = None
+                  except Refusal as e:
+                      if e.status != 404:
+                          raise
+                  if not done or done["pr"] != int(number):
+                      raise Refusal(f"#{number} is already released, as {latest}. To deploy it again, run the deploy workflow on that tag")
+                  version, base = latest, done["base"]
+              else:
+                  base = latest
+                  ma, mi, pa = number_of(latest)
+                  version = f"v{ma}.{mi}.{pa + 1}"
+
+              # Exactly the release and the fix: nothing else that is waiting on main.
+              base_commit, main = commit_of("refs/tags/" + base), "refs/remotes/origin/" + MAIN
+              fork = lambda c: git("merge-base", c, main, check=False).stdout.strip()
+              if not is_ancestor(base_commit, head) or fork(head) != fork(base_commit):
+                  raise Refusal(
+                      f"#{number} must be {base}, the latest release, plus the fix, and nothing else from {MAIN}. Move its commits there, then get it "
+                      f"approved again: git fetch origin --tags && git rebase --onto {base} origin/{MAIN} {branch} && "
+                      f"git push --force-with-lease origin {branch}")
+              if not changed_since(base_commit, head, ["."]):
+                  raise Refusal(f"#{number} changes nothing in {base}")
+              old = [wf for wf in deploy_workflows(head) if "outputs.changed" not in git("show", f"{head}:.github/workflows/{wf}").stdout]
+              if old:
+                  raise Refusal(f"{', '.join(old)} in {base} can't deploy a hotfix yet. Copy the starter's version, in this pull request or in the next release")
+              approvers = approved_by(number, head, pr["user"]["login"])
+              failed = failed_checks(head)
+              if failed and os.environ.get("IGNORE_FAILED_CHECKS") != "true":
+                  raise Refusal(f"Failed on #{number}: {', '.join(failed)}. Fix it, or run this again with 'ship despite failed checks' ticked")
+
+              message = "\n".join([
+                  f"Hotfix {version}", "",
+                  f"Hotfix-Of: {base}",
+                  f"Pull-Request: #{number}",
+                  f"Reason: {reason}",
+                  f"Approved-By: {', '.join(approvers)}",
+                  f"Started-By: {os.environ['ACTOR']}",
+                  *([f"Failed-Checks: {', '.join(' '.join(f.split()) for f in failed)}"] if failed else []),
+              ])
+              files = git("diff", "--name-only", base_commit, head).stdout.splitlines()
+              summary([
+                  f"### Hotfix {version}", "",
+                  f"- {base} plus #{number}, at `{head[:12]}`",
+                  f"- Reason: {code(reason)}",
+                  f"- Approved by {', '.join(approvers)}, started by {os.environ['ACTOR']}",
+                  *([f"- ⚠️ Shipped despite failed checks: {', '.join(code(f) for f in failed)}"] if failed else []),
+                  "", "Files it changes:", "", *[f"- {code(f)}" for f in files[:50]],
+                  *([f"- and {len(files) - 50} more"] if len(files) > 50 else []),
+                  *(["", f"**Merge #{number} next.** The next release waits until {MAIN} has this fix."] if not pr.get("merged") else []),
+              ])
+              print(json.dumps({"release": version, "commit": head, "message": message}))
+
+
+          def newer_than_all(version, tags):
+              v = number_of(version)
+              for t in tags:
+                  if SEMVER.match(t) and number_of(t) >= v:
+                      return t
+              return None
+
+
+          def cmd_validate(version):
+              if not SEMVER.match(version):
+                  raise Refusal(f"version {version!r} must look like v1.4.0")
+              tags = git("tag", "--list", "v*").stdout.split()
+              if version in tags:
+                  raise Refusal(f"{version} already exists; release tags are never moved")
+              higher = newer_than_all(version, tags)
+              if higher:
+                  raise Refusal(f"{version} isn't newer than {higher}")
+              print(json.dumps({"version": version}))
+
+
+          def main(argv):
+              try:
+                  if argv[:1] == ["resolve"] and len(argv) >= 3:
+                      cmd_resolve(argv[1], argv[2], argv[3:])
+                  elif argv[:1] == ["read"] and len(argv) == 2:
+                      cmd_read(argv[1])
+                  elif argv[:1] == ["check"] and len(argv) in (2, 3):
+                      cmd_check(argv[1], int(argv[2]) if len(argv) == 3 else 0)
+                  elif argv[:1] == ["validate"] and len(argv) == 2:
+                      cmd_validate(argv[1])
+                  elif argv[:1] == ["hotfix"] and len(argv) == 3:
+                      cmd_hotfix(argv[1], argv[2])
+                  else:
+                      print(__doc__, file=sys.stderr)
+                      return 2
+              except Refusal as e:
+                  print(f"::error::{e}", file=sys.stderr)   # callers keep stdout for the answer
+                  summary([f"### ❌ {e}"])
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main(sys.argv[1:]))
+          PY
+
+      - name: Check
+        id: hotfix
+        run: |
+          set -euo pipefail
+          out=$(python3 -I "$WORK/release.py" hotfix "$PULL_REQUEST" "$REASON")
+          end="end-$(openssl rand -hex 16)"
+          {
+            echo "release=$(jq -r .release <<< "$out")"
+            echo "commit=$(jq -r .commit <<< "$out")"
+            echo "message<<$end"
+            jq -r .message <<< "$out"
+            echo "$end"
+          } >> "$GITHUB_OUTPUT"

@@ -32,6 +32,7 @@ jobs:
   [container-build](#container-buildyml) · [ecs-deploy](#ecs-deployyml) ·
   [image-rescan](#image-rescanyml)
 - **Releases:** [release-tag](#release-tagyml) ·
+  [release-hotfix](#release-hotfixyml) ·
   [release-resolve](#release-resolveyml) · [semver-release](#semver-releaseyml)
 - **Access and security:** [access-approval](#access-approvalyml) ·
   [access-cleanup](#access-cleanupyml) · [access-review](#access-reviewyml) ·
@@ -65,7 +66,7 @@ leave out runs on the workflow's `runner` input.
 
 | Class | Jobs | Needs |
 | --- | --- | --- |
-| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-resolve`, `release-tag`, `semver-release`, `terraform-plan`'s report, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
+| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-hotfix`, `release-resolve`, `release-tag`, `semver-release`, `terraform-plan`'s report, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
 | `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
 | `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
@@ -78,7 +79,7 @@ on. Without a label of their own they use `light`'s and `terraform`'s.
 `{0}` and `{1}` in a label become the run ID and attempt, which CodeBuild
 runners need. `JUMPSTART_RUNNERS_FIRST_TRY` takes the same form and applies
 only to a run's first attempt, so a re-run never waits for a machine that is
-off. To pick a runner the same way in a workflow of your own:
+off. `release-hotfix` ignores it for the same reason. To pick a runner the same way in a workflow of your own:
 
 ```yaml
 runs-on: ${{ fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').check || 'ubuntu-24.04' }}
@@ -222,6 +223,7 @@ artifact, with a CycloneDX SBOM. Works in any repo, with no cloud credentials.
 | `runner`, `platform` | `ubuntu-24.04-arm`, `linux/arm64` | Builds arm64 (AWS Graviton) images |
 | `test_command` | `""` | Runs against the built image; `$IMAGE` is its local name. Empty skips the test job |
 | `scan_fail_on` | `HIGH` | Fail at this severity or above, when a fix is available. The rest are warnings, and so are ones a pull request didn't add |
+| `scan_only_added` | `false` | Fail only on vulnerabilities `main`'s image doesn't have, as on a pull request. For a hotfix |
 | `fresh` | `false` | Build without the layer cache, so packages get their latest patches |
 | `retention_days` | `14` | How long the image archive stays, for re-running a deploy |
 
@@ -242,13 +244,14 @@ Fails if ECS rolls it back.
 | `aws_region` | `""` | Empty reads the environment's `AWS_REGION`, else `us-west-2` |
 | `artifact`, `digest`, `tag` | `""` | From `container-build`'s outputs. For environments that deploy from `main` |
 | `source_environment`, `source_account_id` | `""` | For a release environment: the environment its images come from (`releases.source_env`, dev by default) and that env's workload account. Empty reads the environment's `SOURCE_ENVIRONMENT` and `SOURCE_AWS_ACCOUNT_ID` |
-| `source_tag_prefix` | `""` | `release-resolve`'s `tag_prefix`. The highest attempt with this prefix is the image the source environment ran |
+| `source_tag_prefix` | `""` | `release-resolve`'s `tag_prefix`. The highest attempt with this prefix is the image the source environment ran. When that registry has none, the environment's own is searched, which is where a hotfix's image is |
 | `release` | `""` | The release tag, shown in the job summary |
 | `timeout_minutes` | `30` | Rollout wait, blue-green bake included. Capped at 45 |
 | `url` | `""` | Shown on the GitHub deployment |
 
 Pass either `container-build`'s three outputs or `source_tag_prefix`, never
-both. `source_tag_prefix` makes it a release deploy.
+both. `source_tag_prefix` makes it a release deploy. A hotfix's first deploy
+uses the three outputs, because the image is built in that run.
 
 AWS names follow Jumpstart's naming by default. To deploy to infrastructure
 with other names, set any of these:
@@ -300,8 +303,11 @@ know the release can go.
 | `wait_minutes` | `30` | How long to wait for deploy and infra apply runs still going on `main` |
 
 It refuses a version that isn't semver, already exists or isn't higher than
-every release so far; a commit that isn't on `main`; and a commit where a
-deploy or the infra apply didn't succeed.
+every release so far; a commit that isn't on `main`; a commit where a deploy
+or the infra apply didn't succeed; and a commit without a
+[hotfix](#release-hotfixyml) that production already runs. It finds the hotfix
+by its pull request's number at the end of a commit title, or by a line
+`Hotfix: vX.Y.Z` in a commit message when `main` got the fix some other way.
 
 You need a GitHub App with Contents write on the repo, and its key as the
 secret `RELEASE_APP_PRIVATE_KEY` of the `release` environment. If your repo
@@ -315,19 +321,61 @@ Outputs: `release` (empty when the file asks for none), `commit`, and
 
 Permissions: `contents: read`, `actions: read`.
 
+### release-hotfix.yml
+
+Checks that a pull request can go straight to production, for an emergency that
+can't wait for `main` and dev. Changes nothing itself: the caller tags the
+commit, as the
+[starter's `release.yml`](https://github.com/jumpstartsf/modules/blob/main/starter/.github/workflows/release.yml)
+does, and the tag starts the deploys.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `pull_request` | required | Number of the pull request with the fix |
+| `reason` | required | Why it can't wait. Kept in the tag |
+| `ignore_failed_checks` | `false` | Ship although a check failed. The tag names the failed checks |
+
+Start it on `main`. It refuses the pull request unless:
+
+- it goes to `main`, from a branch of this repo that holds the latest release and
+  the fix, and nothing else from `main`
+- its latest commit has as many approvals as `main` requires, one of them from an
+  admin of the repo who didn't write it. Where `main` requires none, an admin
+  must start the run
+- no check on it has failed. Checks still running aren't waited for
+- the release's own deploy workflows can deploy a hotfix, which means they pass
+  `paths` to `release-resolve`
+
+Outputs: `release` (the latest release's next patch version), `commit`, and
+`message`. Create an **annotated** tag with exactly that message: it is how
+`release-resolve` and `release-tag` know a hotfix. Create it with a GitHub App's
+token, as for any release.
+
+Permissions: `contents: read`, `pull-requests: read`, `checks: read`.
+
 ### release-resolve.yml
 
 Finds the image a release tag should deploy: the one `main` built, tested and
 ran at that commit. A service the release didn't change gets the image it
-already runs.
+already runs. On a hotfix's tag, it says whether the hotfix changed this
+service, and whether to build it.
 
 | Input | Default | Notes |
 | --- | --- | --- |
 | `tag` | `""` | Empty uses the tag the workflow runs on |
 | `workflow` | `""` | The deploy workflow whose runs built the image. Empty uses the calling workflow |
+| `paths` | `""` | The files and folders the calling workflow deploys, such as `services/api`, space or newline separated. Needed for hotfixes |
 
 Outputs: `release`, `commit` (the tagged commit), `build_commit` (the commit
 that built the image), `run_id`, and `tag_prefix` (pass it to `ecs-deploy`).
+For hotfixes:
+
+| Output | Meaning |
+| --- | --- |
+| `hotfix` | `true` on a hotfix's tag |
+| `changed` | `false` when the hotfix didn't change `paths`: skip the deploy |
+| `build` | `true` when this run has to build the image with `container-build`. `tag_prefix` is then empty. Later runs on the tag reuse that image |
+
 Refuses when the run on `main` failed, was cancelled or is still going.
 
 Permissions: `contents: read`, `actions: read`.

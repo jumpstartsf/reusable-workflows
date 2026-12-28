@@ -48,12 +48,16 @@ merge on their next run. To use the workflows, start with the
   that makes several changes can be re-run after any of them. Where every
   waiting run matters, set `queue: max`. Add a test to `tests/` for a new step
   that changes something.
-- `access-approval`, `secret-scan`, `release-resolve` and `release-tag` fail
-  closed: on an error, or anything they can't read, they fail. They take their
+- `access-approval`, `secret-scan`, `release-resolve`, `release-tag` and
+  `release-hotfix` fail closed: on an error, or anything they can't read, they fail. They take their
   rules from the base branch, never from the pull request.
 - A person's own approval never counts toward their own grant.
 - Images are built only in `container-build` and deployed by digest. A release
-  never builds.
+  never builds, except what a hotfix changed.
+- A hotfix skips waiting, never approval. It ships the latest release plus the
+  pull request's commits and nothing else, and no release goes out until `main`
+  has it. Its tag's message (`Hotfix-Of:`, `Pull-Request:`) is a contract with
+  the starter's `release.yml`.
 - A pull request's image scan fails only on what it adds, compared with `main`'s
   parts list. With no list, everything counts as added.
 - No step runs `terraform destroy`, `import` or `state`.
@@ -63,8 +67,8 @@ merge on their next run. To use the workflows, start with the
   Never a user, account, repo, zone or anything that holds data.
 - `skip_envs` and `only_envs` work the same in `terraform-plan` and
   `terraform-apply`. In `terraform-apply`, `only_envs` runs only on a tag.
-- `release-resolve` and `release-tag` embed the same release script. Keep the
-  copies identical.
+- `release-resolve`, `release-tag` and `release-hotfix` embed the same release
+  script. Keep the copies identical; a test checks it.
 - Bump a pinned tool's version and checksum together.
 
 ## Comments and docs

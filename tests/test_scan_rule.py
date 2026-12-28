@@ -77,7 +77,7 @@ class ContainerBuild(Step):
         done, summary, _ = self.run_step(
             script("container-build.yml", "scan", "Trivy"), "trivy-out", files,
             {"DOCKERFILE": "Dockerfile", "FAIL_ON": fail_on, "CACHE": "/tmp/trivy-cache",
-             "PULL_REQUEST": str(pull_request).lower()}, baseline)
+             "ONLY_ADDED": str(pull_request).lower()}, baseline)
         self.assertIn(done.returncode, (0, 1), done.stderr)
         self.assertNotIn("jq: error", done.stderr)
         return done, summary
