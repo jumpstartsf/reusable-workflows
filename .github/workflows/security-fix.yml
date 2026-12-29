@@ -280,5 +280,4 @@ jobs:
           path: ${{ runner.temp }}/security-fix/fixes.json
           retention-days: 7
           if-no-files-found: error
-          overwrite: true   # two builds in one run
           overwrite: true
