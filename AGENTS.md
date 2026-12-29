@@ -113,7 +113,8 @@ merge on their next run. To use the workflows, start with the
    next to these, point `uses:` at `./.github/workflows/<file>.yml`, and run
    `actionlint` on the copy.
 5. `end-to-end.yml` runs `container-build`, `worker-build` and `service-check`
-   for real. Try
+   for real. A pull request runs only the parts whose files it changes (`areas`
+   there), and `build`. Add a file there when one of them starts to use it. Try
    any other changed workflow from your branch's commit SHA before merging.
 6. Title it so the version is right: `feat:` minor, `feat!:` major, anything
    else patch. Merging releases it; never tag by hand.
