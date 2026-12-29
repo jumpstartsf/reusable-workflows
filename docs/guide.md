@@ -159,5 +159,7 @@ modules' [existing setup guide](https://github.com/jumpstartsf/modules/blob/main
 - **Rules come from the base branch.** A pull request can't loosen the secret
   scan or the approval policy that checks it.
 - **Forks are skipped.** They never get credentials.
+- **A plan runs only known code.** [Modules and providers](workflows.md#terraform-planyml)
+  come from a short list, and Terraform code that an app changed waits for a person.
 - **Plans hide sensitive values.** Comments and summaries show Terraform's
   redacted output. The plan file itself is never uploaded.

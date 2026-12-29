@@ -73,6 +73,14 @@ on:
         description: Google service account the identity stack impersonates.
         type: string
         default: ""
+      extra_providers:
+        description: Terraform providers that stacks may use beside the usual ones, space-separated, like datadog/datadog.
+        type: string
+        default: ""
+      extra_module_sources:
+        description: Where modules may come from beside this repo, your GitHub organization and Jumpstart, space-separated, like registry.terraform.io/terraform-aws-modules.
+        type: string
+        default: ""
       role_name:
         description: Management account role to sign in as. Empty uses aws-mgmt-terraform-plan-role.
         type: string
@@ -122,6 +130,37 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.ref }}
+          fetch-depth: 2   # a pull request's merge commit and its base
+      # Planning runs a pull request's Terraform before anyone has approved it,
+      # and its output can show what it read. A person who can push here is
+      # trusted with that. An app isn't, since its key can leak: it may change
+      # settings, and a person starts the plan of anything else.
+      - name: Terraform changed by an app
+        # runner-fallback re-runs a person's jobs as github-actions[bot].
+        if: >-
+          github.event_name == 'pull_request' && inputs.ref == '' && endsWith(github.triggering_actor, '[bot]') &&
+          (github.triggering_actor != 'github-actions[bot]' || endsWith(github.actor, '[bot]'))
+        env:
+          INFRA_DIR: ${{ inputs.infra_dir }}
+          APP: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          code=$(git diff --raw --no-renames HEAD^1 HEAD | awk -F'\t' -v dir="$INFRA_DIR/" '
+            { split($1, mode, " ") }
+            # A plain file, not a link to one.
+            $2 == dir "jumpstart.yaml" && mode[2] == "100644" { next }
+            # A name in quotes has odd characters.
+            /\t"/ || index($2, dir) == 1 && $2 !~ /\.md$/ || $2 ~ /\.(tf|tf\.json|tfvars|tfvars\.json|hcl)$/ { print "- " $2 }')
+          [ -n "$code" ] || exit 0
+          {
+            echo "## Not planned yet"
+            echo
+            echo "The app \`$APP\` changed Terraform code, and a plan would run it with read access to your accounts. Read the change. If it's fine, press **Re-run jobs** here to plan it:"
+            echo
+            echo "$code"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Not planned yet::$APP changed Terraform code. Read the change, then press Re-run jobs to plan it."
+          exit 1
       - id: find
         env:
           INFRA_DIR: ${{ inputs.infra_dir }}
@@ -297,6 +336,94 @@ jobs:
           key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
           restore-keys: terraform-${{ runner.os }}-${{ runner.arch }}-
 
+      # Only for module sources that use git::ssh.
+      - name: Jumpstart modules key
+        env:
+          KEY: ${{ secrets.modules_ssh_key }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY" ] || { echo "No modules key passed."; exit 0; }
+          # RUNNER_TEMP is emptied when the job ends.
+          dir="$RUNNER_TEMP/jumpstart-ssh"
+          install -d -m 700 "$dir"
+          (umask 077 && printf '%s\n' "$KEY" > "$dir/key")
+          ssh-keygen -y -f "$dir/key" > /dev/null 2>&1 ||
+            { echo "::error::modules_ssh_key isn't a valid unencrypted SSH private key."; exit 1; }
+          # GitHub's published host keys.
+          curl -fsSL --retry 3 https://api.github.com/meta |
+            jq -re '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts" ||
+            { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
+          echo "GIT_SSH_COMMAND=ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+
+      # Before anything signs in. A plan runs its providers, and reads whatever
+      # its modules tell it to, so both come only from known places.
+      - name: Where modules and providers come from
+        env:
+          MODULES: ${{ inputs.extra_module_sources }}
+          PROVIDERS: ${{ inputs.extra_providers }}
+          OWNER: ${{ github.repository_owner }}
+          CLOUDFLARE_API_TOKEN: ""
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/sources.py" <<'PY'
+          import json, os, pathlib, re, subprocess, sys
+
+          stack, root = pathlib.Path(os.environ["STACK_DIR"]), pathlib.Path.cwd().resolve()
+          bad = []
+
+          def listed(*command):
+              r = subprocess.run(command, capture_output=True, text=True)
+              if r.returncode > 1:
+                  sys.exit(f"::error::{command[0]} failed: {r.stderr[-500:]}")
+              return [x for x in r.stdout.split("\0") if x]
+
+          # Terraform would run a provider from these folders instead of the registry's.
+          for path in listed("git", "ls-files", "-z"):
+              if {".terraform", "terraform.d"} & set(pathlib.PurePosixPath(path).parts):
+                  bad.append(f"{path}: Terraform's own files can't be in the repo")
+          # An AWS config file with this runs any command to sign in.
+          for path in listed("git", "grep", "-lz", "--text", "-e", "credential_process", "--", ":!*.md"):
+              bad.append(f"{path}: credential_process can run any command")
+
+          providers = """hashicorp/archive hashicorp/aws hashicorp/awscc hashicorp/cloudinit hashicorp/google hashicorp/google-beta hashicorp/local
+              hashicorp/null hashicorp/random hashicorp/time hashicorp/tls cloudflare/cloudflare integrations/github macadmins/googleworkspace""".split()
+          for name in os.environ["PROVIDERS"].split():
+              if not re.fullmatch(r"([a-z0-9.-]+\.[a-z]+/)?[A-Za-z0-9_-]+/[A-Za-z0-9_-]+", name):
+                  sys.exit(f"::error::extra_providers: '{name}' isn't a provider, like datadog/datadog.")
+              providers.append(name)
+          # Terraform itself refuses every other one, and looks nowhere else.
+          full = json.dumps([p if p.count("/") == 2 else f"registry.terraform.io/{p}" for p in providers])
+          pathlib.Path(os.environ["RUNNER_TEMP"], "terraform.rc").write_text(f"provider_installation {{\n  direct {{\n    include = {full}\n  }}\n}}\n")
+
+          # Downloads the modules and runs nothing.
+          if not bad and subprocess.run(["terraform", f"-chdir={stack}", "get", "-no-color"]).returncode:
+              sys.exit("::error::The modules can't be downloaded.")
+          github = r"git::(https://|ssh://git@)github\.com/"
+          known = [github + r"jumpstartsf/modules(-pro)?(\.git)?(//[^?]*)?\?ref=v\d+(\.\d+\.\d+)?",
+                   github + re.escape(os.environ["OWNER"]) + r"/[\w-][\w.-]*(//.*|\?.*)?",
+                   *(re.escape(x) + r"([/?].*)?" for x in os.environ["MODULES"].split())]
+          trusted = lambda source: any(re.fullmatch(k, source, re.I) for k in known)
+          listing = stack / ".terraform/modules/modules.json"
+          modules = {m["Key"]: m for m in json.loads(listing.read_text())["Modules"]} if listing.exists() else {}
+          for key, m in modules.items():
+              parts = key.split(".")
+              # What a known module calls is its maker's choice.
+              if not key or any(trusted(modules[".".join(parts[:n])]["Source"]) for n in range(1, len(parts))):
+                  continue
+              if m["Source"].startswith(("./", "../")):
+                  if not (stack / m["Dir"]).resolve().is_relative_to(root):
+                      bad.append(f'module {key}: {m["Source"]} is outside the repo')
+              elif not trusted(m["Source"]):
+                  bad.append(f'module {key}: {m["Source"]} isn\'t a known source')
+
+          for line in bad:
+              print(f"::error title=Not planned::{line}")
+          if bad:
+              sys.exit("Nothing was signed in to. To allow a module or provider: docs/workflows.md, terraform-plan.")
+          PY
+          python3 -I "$RUNNER_TEMP/sources.py"
+          echo "TF_CLI_CONFIG_FILE=$RUNNER_TEMP/terraform.rc" >> "$GITHUB_ENV"
+
       # A token file, renewed in the background, that every AWS provider signs
       # in with.
       - name: AWS sign-in (GitHub OIDC)
@@ -382,30 +509,17 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      # Only for module sources that use git::ssh.
-      - name: Jumpstart modules key
-        env:
-          KEY: ${{ secrets.modules_ssh_key }}
-        run: |
-          set -euo pipefail
-          [ -n "$KEY" ] || { echo "No modules key passed."; exit 0; }
-          # RUNNER_TEMP is emptied when the job ends.
-          dir="$RUNNER_TEMP/jumpstart-ssh"
-          install -d -m 700 "$dir"
-          (umask 077 && printf '%s\n' "$KEY" > "$dir/key")
-          ssh-keygen -y -f "$dir/key" > /dev/null 2>&1 ||
-            { echo "::error::modules_ssh_key isn't a valid unencrypted SSH private key."; exit 1; }
-          # GitHub's published host keys.
-          curl -fsSL --retry 3 https://api.github.com/meta |
-            jq -re '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts" ||
-            { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
-          echo "GIT_SSH_COMMAND=ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
-
       - name: Format
         run: terraform -chdir="$STACK_DIR" fmt -check -diff
 
       - name: Init
-        run: terraform -chdir="$STACK_DIR" init -backend-config=backend.hcl -lock-timeout=5m
+        run: |
+          set -euo pipefail
+          terraform -chdir="$STACK_DIR" init -no-color -backend-config=backend.hcl -lock-timeout=5m 2>&1 | tee "$RUNNER_TEMP/init.log" && exit 0
+          if grep -q 'found in any of the search locations' "$RUNNER_TEMP/init.log"; then
+            echo "::error title=Not planned::$STACK uses a provider that isn't on the list. To allow one, add it to extra_providers in the workflow that calls terraform-plan."
+          fi
+          exit 1
 
       - name: Validate
         run: terraform -chdir="$STACK_DIR" validate -no-color

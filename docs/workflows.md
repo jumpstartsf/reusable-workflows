@@ -128,6 +128,23 @@ and Cost Explorer (one request, $0.01 a run).
 
 The full plan of each changed stack follows in a comment of its own.
 
+**What a plan may run.** A plan runs a pull request's code before anyone has approved
+it, with read access to your accounts. So before it signs in to anything:
+
+- Terraform code changed by an app isn't planned until a person has read it and pressed
+  **Re-run jobs**. An app's key can leak. Apps may change `infra/jumpstart.yaml` freely.
+- Modules come only from the repo itself, your GitHub organization, or a release of
+  Jumpstart's modules. `extra_module_sources` allows more.
+- Providers come only from Terraform's registry and a list of usual ones: AWS, Google,
+  Google Workspace, Cloudflare, GitHub, and HashiCorp's `archive`, `cloudinit`, `local`,
+  `null`, `random`, `time` and `tls`. `external` and `http` aren't on it, because they run
+  commands and call any address. `extra_providers` allows more.
+- A repo that holds Terraform's own folders (`.terraform`, `terraform.d`) or an AWS
+  config file with `credential_process` isn't planned.
+
+This doesn't stop a person who can push to the repo from reading what the plan's roles
+can read. Give write access only to people you trust with that.
+
 | Input | Default | Notes |
 | --- | --- | --- |
 | `aws_account_id` | `""` | Management account ID. Empty reads the repository's `AWS_MGMT_ACCOUNT_ID` variable |
@@ -144,6 +161,8 @@ The full plan of each changed stack follows in a comment of its own.
 | `scan_fail_on` | `CRITICAL` | `HIGH`, `MEDIUM`, or `""` to report only |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity`, for the nightly check on `main`. Leave them out on pull requests: the Google stack is then [planned without signing in](guide.md#security) |
 | `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-plan-role` |
+| `extra_providers` | `""` | More [providers a plan may run](#terraform-planyml), space-separated: `datadog/datadog` |
+| `extra_module_sources` | `""` | More places modules may come from, space-separated, by how the source starts: `registry.terraform.io/terraform-aws-modules` |
 
 Secrets, all optional and **read-only**: `cloudflare_api_token`,
 `github_app_id`, `github_app_installation_id`, `github_app_private_key`, and
