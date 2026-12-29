@@ -11,7 +11,8 @@
 # ci-scope) or this one. When the branch has moved on, nothing is uploaded: the
 # newer commit's own run does that.
 #
-# Holds a Cloudflare key, so nothing of the repo's own code runs here.
+# Holds a Cloudflare key, or with gate a pass to a service that keeps the key, so
+# nothing of the repo's own code runs here.
 # Inputs and outputs: docs/workflows.md
 name: pages-deploy
 
@@ -27,7 +28,7 @@ on:
         type: string
         required: true
       environment:
-        description: GitHub environment that holds CLOUDFLARE_PAGES_TOKEN. Let only the default branch use it.
+        description: GitHub environment that holds CLOUDFLARE_PAGES_TOKEN, or that the gate checks. Let only the default branch use it.
         type: string
         default: dev
       run_id:
@@ -38,6 +39,10 @@ on:
         description: The bundle's artifact name.
         type: string
         default: site
+      gate:
+        description: Address of a service that keeps the Cloudflare key and takes this job's GitHub sign-in instead (docs/workflows.md). Needs id-token write. Empty uses CLOUDFLARE_PAGES_TOKEN.
+        type: string
+        default: ""
       health_check:
         description: Path that must answer 200 on the new upload.
         type: string
@@ -48,16 +53,15 @@ on:
         default: ubuntu-24.04
     secrets:
       CLOUDFLARE_PAGES_TOKEN:
-        description: Cloudflare token with only Cloudflare Pages Edit. Keep it in the GitHub environment.
+        description: Cloudflare token with only Cloudflare Pages Edit. Keep it in the GitHub environment. Not used with gate.
         required: false
     outputs:
       url:
         description: The address of this upload. Empty when a newer commit goes up instead.
         value: ${{ jobs.deploy.outputs.url }}
 
-permissions:
-  contents: read
-  actions: read
+# No permissions here: the caller's job sets them. It needs contents and actions read,
+# and id-token write with gate. Asking for that here would stop every caller without it.
 
 jobs:
   deploy:
@@ -74,6 +78,7 @@ jobs:
     env:
       PROJECT: ${{ inputs.project }}
       CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account_id }}
+      GATE: ${{ inputs.gate }}
       HEALTH_CHECK: ${{ inputs.health_check }}
       WORK: ${{ github.workspace }}/../pages-deploy
       WRANGLER_SEND_METRICS: "false"
@@ -91,8 +96,12 @@ jobs:
           [[ "$PROJECT" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::Unexpected project $PROJECT."; exit 1; }
           [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::account_id isn't a Cloudflare account ID."; exit 1; }
           [[ "$HEALTH_CHECK" =~ ^/[A-Za-z0-9._/-]*$ ]] || { echo "::error::health_check must be a path, such as /healthz."; exit 1; }
-          [ "$HAS_TOKEN" = true ] || {
-            echo "::error::No CLOUDFLARE_PAGES_TOKEN. Add it to the $ENV_NAME environment: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/settings/environments"; exit 1; }
+          if [ -n "$GATE" ]; then
+            [[ "$GATE" =~ ^https://[a-z0-9.-]+$ ]] || { echo "::error::gate must be an address without a path, such as https://gate.acme.workers.dev."; exit 1; }
+            [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || { echo "::error::The gate needs GitHub's sign-in. Give the job that calls this workflow the permission id-token: write."; exit 1; }
+          elif [ "$HAS_TOKEN" != true ]; then
+            echo "::error::No CLOUDFLARE_PAGES_TOKEN. Add it to the $ENV_NAME environment: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/settings/environments"; exit 1
+          fi
           rm -rf "$WORK"
           mkdir -p "$WORK/site"
           head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)
@@ -160,9 +169,18 @@ jobs:
         id: upload
         if: steps.check.outputs.newest == 'true'
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ !inputs.gate && secrets.CLOUDFLARE_PAGES_TOKEN || '' }}
         run: |
           set -euo pipefail
+          # GitHub signs this for the gate alone, so it opens nothing else.
+          if [ -n "$GATE" ]; then
+            CLOUDFLARE_API_TOKEN=$(curl -fsS --retry 3 --max-time 30 -H @<(echo "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$GATE" | jq -er .value)
+            echo "::add-mask::$CLOUDFLARE_API_TOKEN"
+            CLOUDFLARE_API_BASE_URL="$GATE/client/v4"
+            export CLOUDFLARE_API_TOKEN CLOUDFLARE_API_BASE_URL
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL   # wrangler gets no other
+          fi
           api="${CLOUDFLARE_API_BASE_URL:-https://api.cloudflare.com/client/v4}/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT"
           curl -sS --retry 3 --max-time 30 -H @<(echo "Authorization: Bearer $CLOUDFLARE_API_TOKEN") "$api" -o "$WORK/project.json"
           jq -e '.success == true' "$WORK/project.json" > /dev/null || {

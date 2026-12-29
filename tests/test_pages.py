@@ -39,7 +39,7 @@ class Steps(unittest.TestCase):
         base = {"PATH": f"{self.dir}/bin:{os.environ['PATH']}", "RUNNER_TEMP": str(self.dir), "WORK": str(self.work),
                 "GITHUB_OUTPUT": str(self.dir / "output"), "GITHUB_STEP_SUMMARY": str(self.dir / "summary"),
                 "GITHUB_REPOSITORY": "acme/web", "GITHUB_REF_NAME": "main", "GITHUB_SHA": SHA, "GITHUB_SERVER_URL": "https://github.com",
-                "PROJECT": "acme-web-dev", "CLOUDFLARE_ACCOUNT_ID": "a" * 32, "HEALTH_CHECK": "/healthz", "HAS_TOKEN": "true", "ENV_NAME": "dev"}
+                "PROJECT": "acme-web-dev", "CLOUDFLARE_ACCOUNT_ID": "a" * 32, "HEALTH_CHECK": "/healthz", "HAS_TOKEN": "true", "ENV_NAME": "dev", "GATE": ""}
         run = next(s["run"] for s in STEPS if s.get("name") == name)
         r = subprocess.run(["bash", "-e", "-c", run], env=base | env, cwd=self.dir, capture_output=True, text=True)
         r.outputs = dict(line.split("=", 1) for line in (self.dir / "output").read_text().splitlines())
@@ -77,6 +77,14 @@ class Steps(unittest.TestCase):
             with self.subTest(env):
                 self.assertEqual(self.run_step("Check the inputs", **env).returncode, 1)
 
+    def test_a_gate_replaces_the_key_and_needs_githubs_sign_in(self):
+        self.fake("gh", f"echo {SHA}")
+        gate, signed = {"HAS_TOKEN": "false", "GATE": "https://gate.acme.workers.dev"}, {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github/token?v=1"}
+        self.assertEqual(self.run_step("Check the inputs", **gate, **signed).returncode, 0)
+        for env in (gate, gate | signed | {"GATE": "http://gate.acme.dev"}, gate | signed | {"GATE": "https://gate.acme.dev/x"}, gate | signed | {"GATE": "https://a&b"}):
+            with self.subTest(env):
+                self.assertEqual(self.run_step("Check the inputs", **env).returncode, 1)
+
     def test_unpacks_the_site(self):
         r = self.unpack()
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -94,20 +102,31 @@ class Steps(unittest.TestCase):
                 self.assertIn("::error::", r.stderr)
                 self.assertFalse(any(p.is_file() for p in (self.work / "site").rglob("*")))
 
-    def upload(self, date="2025-09-01", success=True):
+    def upload(self, date="2025-09-01", success=True, **env):
         (self.work / "built").write_text(json.dumps([date, FLAGS]))
         answer = {"success": success, "errors": [{"message": "no"}], "result": {"production_branch": "live", "deployment_configs": {
             "production": {"compatibility_date": "2025-09-01", "compatibility_flags": FLAGS}}}}
         (self.dir / "answer").write_text(json.dumps(answer))
-        self.fake("curl", f'cp "{self.dir}/answer" "${{@: -1}}"')
-        self.fake("wrangler", f'echo "$@" > "{self.dir}/wrangler"; echo \'{{"type":"pages-deploy","url":"https://1.acme.pages.dev"}}\' > "$WRANGLER_OUTPUT_FILE_PATH"')
-        return self.run_step("Upload", CLOUDFLARE_API_TOKEN="k")
+        self.fake("curl", f'echo "$@" >> "{self.dir}/curl"; case "$*" in *audience=*) echo \'{{"value":"signed"}}\' ;; *) cp "{self.dir}/answer" "${{@: -1}}" ;; esac')
+        self.fake("wrangler", f'echo "$@" > "{self.dir}/wrangler"; echo "$CLOUDFLARE_API_TOKEN $CLOUDFLARE_API_BASE_URL $ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "{self.dir}/key"; echo \'{{"type":"pages-deploy","url":"https://1.acme.pages.dev"}}\' > "$WRANGLER_OUTPUT_FILE_PATH"')
+        return self.run_step("Upload", **{"CLOUDFLARE_API_TOKEN": "k"} | env)
 
     def test_uploads_to_the_projects_own_branch(self):
         r = self.upload()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.outputs, {"url": "https://1.acme.pages.dev"})
         self.assertIn(f"pages deploy site --project-name acme-web-dev --branch live --commit-hash {SHA}", (self.dir / "wrangler").read_text())
+
+        self.assertEqual((self.dir / "key").read_text().split(), ["k"])
+
+    def test_uploads_through_the_gate_with_a_sign_in_made_for_it(self):
+        r = self.upload(CLOUDFLARE_API_TOKEN="", GATE="https://gate.acme.workers.dev", ACTIONS_ID_TOKEN_REQUEST_URL="https://github/token?v=1", ACTIONS_ID_TOKEN_REQUEST_TOKEN="t")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.dir / "key").read_text().split(), ["signed", "https://gate.acme.workers.dev/client/v4"])
+        ask, read = (self.dir / "curl").read_text().splitlines()
+        self.assertIn("https://github/token?v=1&audience=https://gate.acme.workers.dev", ask)
+        self.assertIn(f"https://gate.acme.workers.dev/client/v4/accounts/{'a' * 32}/pages/projects/acme-web-dev ", read)
+        self.assertIn("::add-mask::signed", r.stdout)
 
     def test_uploads_nothing_built_for_other_settings_or_without_access(self):
         for kw in ({"date": "2024-01-01"}, {"success": False}):
