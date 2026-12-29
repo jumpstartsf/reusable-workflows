@@ -81,6 +81,12 @@ on. Without a label of their own they use `light`'s and `terraform`'s. The
 nightly plans and `drift-report` run on `main`, which can sign in to Google
 with write access, so they never use `plan`.
 
+A runner that keeps Terraform's providers on its machine names their folder in
+`JUMPSTART_PROVIDERS`, laid out as Terraform's
+[`filesystem_mirror`](https://developer.hashicorp.com/terraform/cli/config/config-file#filesystem_mirror).
+Jumpstart's own runners do. Plans on pull requests and module tests take
+providers from there, and only what is missing from the registry.
+
 `{0}` and `{1}` in a label become the run ID and attempt, which CodeBuild
 runners need. `JUMPSTART_RUNNERS_FIRST_TRY` takes the same form and applies
 only to a run's first attempt, so a re-run never waits for a machine that is

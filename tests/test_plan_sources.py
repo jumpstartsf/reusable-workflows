@@ -88,6 +88,14 @@ class Sources(unittest.TestCase):
             self.assertNotIn(name, config)
         self.assertEqual(self.check(PROVIDERS='x/*"')[0], 1)
 
+    def test_providers_a_runner_keeps(self):
+        self.assertNotIn("filesystem_mirror", self.check(JUMPSTART_PROVIDERS="/not/there")[2])
+        config = self.check(JUMPSTART_PROVIDERS="/tmp")[2]
+        self.assertIn('path    = "/tmp"', config)
+        # The same providers are allowed from both, and no others.
+        mirror, direct = config.split("direct {")
+        self.assertEqual(mirror.split("include = ")[1].split("\n")[0], direct.split("include = ")[1].split("\n")[0])
+
 
 USES = 'module "a" {\n  source = "git::https://github.com/jumpstartsf/modules.git//modules/a?ref=%s"\n}\nmodule "b" {\n  source = "git::ssh://git@github.com/jumpstartsf/modules-pro.git//modules/b?ref=%s"\n}\n'
 

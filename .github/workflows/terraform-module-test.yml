@@ -65,14 +65,24 @@ jobs:
       # Lets modules without a lock file share the provider cache. Don't copy
       # the second setting to plan or apply.
       - name: Provider cache
+        id: providers
         run: |
           mkdir -p "$HOME/.terraform.d/plugin-cache"
           {
             echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache"
             echo "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true"
           } >> "$GITHUB_ENV"
+          # Jumpstart's own runners keep providers on the machine. The registry
+          # has the rest.
+          if [ -d "${JUMPSTART_PROVIDERS:-}" ]; then
+            printf 'provider_installation {\n  filesystem_mirror {\n    path = "%s"\n  }\n  direct {}\n}\n' "$JUMPSTART_PROVIDERS" > "$RUNNER_TEMP/terraform.rc"
+            echo "TF_CLI_CONFIG_FILE=$RUNNER_TEMP/terraform.rc" >> "$GITHUB_ENV"
+          else
+            echo "cache=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.providers.outputs.cache == 'true'
         with:
           path: ~/.terraform.d/plugin-cache
           key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/.terraform.lock.hcl', '**/versions.tf') }}
