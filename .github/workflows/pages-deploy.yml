@@ -1,0 +1,203 @@
+# Puts a site that CI already built on a Cloudflare Pages project, unchanged:
+# checks that the bundle was built from exactly this commit's files, uploads it,
+# and checks that this upload answers.
+#
+# The bundle is an artifact with one file, site.tar.gz:
+#   bundle.json   {"tree": <git tree it was built from>,
+#                  "compatibility_date": ..., "compatibility_flags": [...]}
+#   dist/         the finished site, with its functions in dist/_worker.js
+#
+# It comes from the run that built it: the pull request's (run_id, from
+# ci-scope) or this one. When the branch has moved on, nothing is uploaded: the
+# newer commit's own run does that.
+#
+# Holds a Cloudflare key, so nothing of the repo's own code runs here.
+# Inputs and outputs: docs/workflows.md
+name: pages-deploy
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: The Cloudflare Pages project.
+        type: string
+        required: true
+      account_id:
+        description: Cloudflare account ID.
+        type: string
+        required: true
+      environment:
+        description: GitHub environment that holds CLOUDFLARE_PAGES_TOKEN. Let only the default branch use it.
+        type: string
+        default: dev
+      run_id:
+        description: ci-scope's run output. The bundle comes from that run. Empty uses this run's.
+        type: string
+        default: ""
+      artifact:
+        description: The bundle's artifact name.
+        type: string
+        default: site
+      health_check:
+        description: Path that must answer 200 on the new upload.
+        type: string
+        default: /
+      runner:
+        description: Runner label for this workflow's job. The JUMPSTART_RUNNERS docker class overrides it (docs/workflows.md, "Runner classes").
+        type: string
+        default: ubuntu-24.04
+    secrets:
+      CLOUDFLARE_PAGES_TOKEN:
+        description: Cloudflare token with only Cloudflare Pages Edit. Keep it in the GitHub environment.
+        required: false
+    outputs:
+      url:
+        description: The address of this upload. Empty when a newer commit goes up instead.
+        value: ${{ jobs.deploy.outputs.url }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  deploy:
+    name: Put it on ${{ inputs.environment }}
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: jumpstart-pages-${{ github.repository }}-${{ inputs.project }}
+      cancel-in-progress: false
+      queue: max   # a cancelled deploy would fail its commit's CI
+    timeout-minutes: 15
+    outputs:
+      url: ${{ steps.upload.outputs.url }}
+    env:
+      PROJECT: ${{ inputs.project }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account_id }}
+      HEALTH_CHECK: ${{ inputs.health_check }}
+      WORK: ${{ github.workspace }}/../pages-deploy
+      WRANGLER_SEND_METRICS: "false"
+      WRANGLER_HIDE_BANNER: "true"
+      NO_COLOR: "1"
+    steps:
+      - name: Check the inputs
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN != '' }}
+          ENV_NAME: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          [[ "$PROJECT" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::Unexpected project $PROJECT."; exit 1; }
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::account_id isn't a Cloudflare account ID."; exit 1; }
+          [[ "$HEALTH_CHECK" =~ ^/[A-Za-z0-9._/-]*$ ]] || { echo "::error::health_check must be a path, such as /healthz."; exit 1; }
+          [ "$HAS_TOKEN" = true ] || {
+            echo "::error::No CLOUDFLARE_PAGES_TOKEN. Add it to the $ENV_NAME environment: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/settings/environments"; exit 1; }
+          rm -rf "$WORK"
+          mkdir -p "$WORK/site"
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "$GITHUB_REF_NAME has moved on to ${head:0:12}, whose own run uploads it." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "newest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "newest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: The bundle
+        if: steps.check.outputs.newest == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/pages-bundle
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      # No links: an upload would follow one out of the folder.
+      - name: Built from these files
+        if: steps.check.outputs.newest == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          python3 -I - "$tree" "$RUNNER_TEMP/pages-bundle/site.tar.gz" "$WORK" <<'PY'
+          import json, sys, tarfile
+          tree, file, work = sys.argv[1:]
+          with tarfile.open(file) as tar:
+              info = json.load(tar.extractfile("bundle.json"))
+              if info["tree"] != tree:
+                  sys.exit(f"::error::This bundle was built from other files ({info['tree'][:12]}, not {tree[:12]}).")
+              files = [m for m in tar.getmembers() if m.name != "bundle.json"]
+              for m in files:
+                  parts = m.name.split("/")
+                  if not (m.isfile() or m.isdir()) or parts[0] != "dist" or ".." in parts:
+                      sys.exit(f"::error::Unexpected {m.name!r} in the bundle.")
+                  m.name = "/".join(parts[1:]) or "."
+              tar.extractall(f"{work}/site", members=files, filter="data")
+          with open(f"{work}/built", "w") as out:
+              json.dump([info["compatibility_date"], sorted(info["compatibility_flags"])], out)
+          PY
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.check.outputs.newest == 'true'
+        with:
+          node-version: "26"
+
+      # A version of our own, never the site's: this job holds a key.
+      - name: Wrangler
+        if: steps.check.outputs.newest == 'true'
+        env:
+          VERSION: 4.177.0
+          INTEGRITY: sha512-VsIQ3DouDuQjOP2QoZJXFp4oSKqC0qT35qURLRTXcxlWQFx15ct70J+KyUCDxh1+oP8HeyKteG1qTH6o1fCpGA==
+        run: |
+          set -euo pipefail
+          npm install --prefix "$WORK/tool" --ignore-scripts --no-audit --no-fund "wrangler@$VERSION"
+          got=$(jq -r '.packages["node_modules/wrangler"].integrity' "$WORK/tool/package-lock.json")
+          [ "$got" = "$INTEGRITY" ] || { echo "::error::wrangler $VERSION isn't the package this workflow expects."; exit 1; }
+          echo "$WORK/tool/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Upload
+        id: upload
+        if: steps.check.outputs.newest == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+        run: |
+          set -euo pipefail
+          api="${CLOUDFLARE_API_BASE_URL:-https://api.cloudflare.com/client/v4}/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT"
+          curl -sS --retry 3 --max-time 30 -H @<(echo "Authorization: Bearer $CLOUDFLARE_API_TOKEN") "$api" -o "$WORK/project.json"
+          jq -e '.success == true' "$WORK/project.json" > /dev/null || {
+            echo "::error::Cloudflare refused to show $PROJECT: $(jq -r '[.errors[]?.message] | join("; ")' "$WORK/project.json" 2> /dev/null). Does the token have Cloudflare Pages Edit on this account?"; exit 1; }
+          now=$(jq -c '.result.deployment_configs.production | [.compatibility_date, (.compatibility_flags // [] | sort)]' "$WORK/project.json")
+          [ "$now" = "$(jq -c . "$WORK/built")" ] || {
+            echo "::error::The bundle was built for $(jq -c . "$WORK/built") and $PROJECT has $now. Set the same compatibility date and flags in the build."; exit 1; }
+          # An upload under any other branch name is a preview, not the site.
+          branch=$(jq -r .result.production_branch "$WORK/project.json")
+          export WRANGLER_OUTPUT_FILE_PATH="$WORK/upload.ndjson"
+          cd "$WORK"
+          wrangler pages deploy site --project-name "$PROJECT" --branch "$branch" \
+            --commit-hash "$GITHUB_SHA" --commit-message "${GITHUB_SHA:0:12}" --commit-dirty=false
+          url=$(jq -rs '[.[] | select(.type | startswith("pages-deploy")) | .url // empty][0] // ""' "$WORK/upload.ndjson")
+          [ -n "$url" ] || { echo "::error::Wrangler didn't say where the upload is."; exit 1; }
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      # This very upload, not the site's own address, which another run may have
+      # changed again.
+      - name: Check its health
+        if: steps.check.outputs.newest == 'true'
+        env:
+          URL: ${{ steps.upload.outputs.url }}
+          PAUSE: "4"
+        run: |
+          set -euo pipefail
+          code=000
+          for ((try = 1; try <= 20; try++)); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$URL$HEALTH_CHECK") || code=000
+            if [ "$code" = 200 ]; then
+              echo "\`$PROJECT\` runs \`${GITHUB_SHA:0:12}\`: $URL" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Try $try: $code"
+            sleep "$PAUSE"
+          done
+          echo "::error::$URL$HEALTH_CHECK answered $code. This upload is on $PROJECT: fix it with another merge."
+          exit 1

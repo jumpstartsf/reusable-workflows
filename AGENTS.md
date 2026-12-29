@@ -58,9 +58,10 @@ merge on their next run. To use the workflows, start with the
 - Images are built only in `container-build` and deployed by digest, and Workers
   are bundled only in `worker-build`. A release never builds, except what a
   hotfix changed.
-- `worker-deploy` holds a key, so it never checks out the repo or runs the app's
-  scripts or its own copy of wrangler. When you bump wrangler there, bump its
-  integrity too.
+- `worker-deploy` and `pages-deploy` hold a key, so they never check out the repo or
+  run the app's scripts or its own copy of wrangler. When you bump wrangler there,
+  bump its integrity too, in both.
+- `pages-deploy` uploads only a bundle whose `tree` is the commit's own.
 - A hotfix skips waiting, never approval. It ships the latest release plus the
   pull request's commits and nothing else, and no release goes out until `main`
   has it. Its tag's message (`Hotfix-Of:`, `Pull-Request:`) is a contract with

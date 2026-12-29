@@ -28,6 +28,9 @@ on:
       skip:
         description: "The areas to leave out, as a JSON list. Every area when tested is true."
         value: ${{ jobs.scope.outputs.skip }}
+      run:
+        description: "The ID of the pull request's run that tested these files, for the artifacts it made. Empty when tested is false."
+        value: ${{ jobs.scope.outputs.run }}
 
 permissions:
   contents: read
@@ -44,6 +47,7 @@ jobs:
     outputs:
       tested: ${{ steps.scope.outputs.tested }}
       skip: ${{ steps.scope.outputs.skip }}
+      run: ${{ steps.scope.outputs.run }}
     steps:
       - name: Decide
         id: scope
@@ -95,7 +99,7 @@ jobs:
                       return None
                   runs = get(f"actions/workflows/{file}/runs?head_sha={head['sha']}&event=pull_request&per_page=1")["workflow_runs"]
                   if runs and runs[0]["status"] == "completed" and runs[0]["conclusion"] == "success":
-                      return pull["number"], runs[0]["html_url"]
+                      return pull["number"], runs[0]["html_url"], int(runs[0]["id"])
               return None
 
           def unaffected():
@@ -109,24 +113,24 @@ jobs:
               names = {f["filename"] for f in files} | {f["previous_filename"] for f in files if f.get("previous_filename")}
               return [a for a, patterns in areas.items() if not any(matters(n, patterns) for n in names)]
 
-          same, skip, why = False, [], "Nothing is left out."
+          same, skip, run, why = False, [], "", "Nothing is left out."
           try:
               if env["EVENT"] == "push":
                   found = tested()
                   if found:
-                      same, skip = True, list(areas)
+                      same, skip, run = True, list(areas), found[2]
                       why = f"Pull request #{found[0]} already tested exactly these files: {found[1]}"
               elif env["EVENT"] == "pull_request" and areas:
                   skip = unaffected()
                   if skip:
                       why = f"The changes can't affect: {', '.join(skip)}."
           except Exception as e:
-              same, skip = False, []
+              same, skip, run = False, [], ""
               why = "Nothing is left out."
               print(f"::warning title=ci-scope::Couldn't tell what to leave out, so everything runs: {' '.join(str(e).split())[:300]}")
           print(why)
           with open(env["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"tested={str(same).lower()}\nskip={json.dumps(skip)}\n")
+              out.write(f"tested={str(same).lower()}\nskip={json.dumps(skip)}\nrun={run}\n")
           with open(env["GITHUB_STEP_SUMMARY"], "a") as out:
               out.write(why + "\n")
           PY
