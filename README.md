@@ -85,6 +85,7 @@ What each one costs in GitHub minutes, and what it needs first, is in
 
 | Workflow | What it does |
 | --- | --- |
+| [`ci-scope`](docs/workflows.md#ci-scopeyml) | Leaves out CI on `main` that the pull request already ran, and checks its changes can't affect |
 | [`service-check`](docs/workflows.md#service-checkyml) | Runs a service's tests in the same dev container engineers use |
 | [`container-build`](docs/workflows.md#container-buildyml) | Builds an image once, then tests and scans it |
 | [`ecs-deploy`](docs/workflows.md#ecs-deployyml) | Deploys that image to one environment on Amazon ECS and waits for it to be healthy |

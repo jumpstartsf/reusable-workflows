@@ -32,6 +32,7 @@ which say what they cost and need themselves.
 | [`terraform-plan`](workflows.md#terraform-planyml) | 15: one per stack, a few more for big ones, and 3 | `aws-bootstrap` for the state and the plan role, and read-only keys for GitHub and Cloudflare |
 | [`terraform-apply`](workflows.md#terraform-applyyml) | 4 | `aws-bootstrap` for the state and the apply role, and the write keys in the `infra` environment |
 | [`terraform-module-test`](workflows.md#terraform-module-testyml) | 3 | A repo of Terraform modules |
+| [`ci-scope`](workflows.md#ci-scopeyml) | 1, and it saves a whole CI run on each merge | Pull requests that must be up to date before they merge |
 | [`service-check`](workflows.md#service-checkyml) | 1 to 3 | A dev container, such as the [starter's](https://github.com/jumpstartsf/modules/blob/main/docs/dev-setup.md) |
 | [`container-build`](workflows.md#container-buildyml) | 3 for a small app, on arm64 | A Dockerfile |
 | [`ecs-deploy`](workflows.md#ecs-deployyml) | 5 to 15* | An image from `container-build`, and a running `aws-ecs-service`, which needs a network first |

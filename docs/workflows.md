@@ -29,7 +29,7 @@ jobs:
 - **Infrastructure:** [terraform-plan](#terraform-planyml) ·
   [terraform-apply](#terraform-applyyml) ·
   [terraform-module-test](#terraform-module-testyml)
-- **Services:** [service-check](#service-checkyml) ·
+- **Services:** [ci-scope](#ci-scopeyml) · [service-check](#service-checkyml) ·
   [container-build](#container-buildyml) · [ecs-deploy](#ecs-deployyml) ·
   [worker-build](#worker-buildyml) · [worker-deploy](#worker-deployyml) ·
   [image-rescan](#image-rescanyml)
@@ -70,7 +70,7 @@ leave out runs on the workflow's `runner` input.
 | Class | Jobs | Needs |
 | --- | --- | --- |
 | `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-hotfix`, `release-resolve`, `release-tag`, `semver-release`, `terraform-plan`'s report, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
-| `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
+| `check` | `ci-scope`, `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
 | `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, `terraform-plan`'s plans outside a pull request, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans on a pull request, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build`, `image-rescan` and `security-label`, `security-fix` (which also needs Node, Go and Rust for those lock files), `ecs-deploy`, `worker-build` and `worker-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
@@ -199,10 +199,68 @@ modules. Works in any repo, with no cloud credentials.
 | `exclude` | `starter` | Folders to skip in tests and scans |
 | `check_command` | `""` | Extra check, for example a docs generator then `git diff --exit-code` |
 | `scan_fail_on` | `CRITICAL` | |
+| `run` | `true` | `false` skips the jobs, and their required checks pass as skipped. For [ci-scope](#ci-scopeyml) |
 
 Permissions: `contents: read`.
 
 ## Services
+
+### ci-scope.yml
+
+Tells your CI workflow what it can leave out, so nothing is tested twice:
+
+- **On `main`:** everything, when the pull request already tested the same files.
+  The merged commit must hold exactly the files of the pull request's last commit,
+  and the same workflow must have passed there. That is always so when pull requests
+  must be up to date before they merge.
+- **On a pull request:** the `areas` that none of its changed files matter to.
+
+When it can't tell, and on every other event, it leaves nothing out.
+
+```yaml
+on:
+  pull_request:
+  push: { branches: [main] }
+  schedule: [{ cron: "40 6 * * *" }]   # finds what was published since the last merge
+jobs:
+  scope:
+    permissions: { contents: read, pull-requests: read, actions: read }
+    uses: jumpstartsf/reusable-workflows/.github/workflows/ci-scope.yml@v1
+    with:
+      areas: |
+        deps: *package-lock.json *package.json .github/workflows/ci.yml
+        dev: * !*.md !docs/*
+  scan:
+    needs: scope
+    if: ${{ !cancelled() && !contains(fromJSON(needs.scope.outputs.skip || '[]'), 'deps') }}
+    ...
+  dev:
+    needs: scope
+    if: ${{ !cancelled() }}
+    uses: jumpstartsf/reusable-workflows/.github/workflows/service-check.yml@v1
+    with:
+      run: ${{ !contains(fromJSON(needs.scope.outputs.skip || '[]'), 'dev') }}
+```
+
+- Make `scope / What to check` a required check, and keep `!cancelled()`. GitHub counts a
+  skipped required check as passed. When a run is cancelled while `scope` still runs, the
+  jobs that wait for it are skipped, and only `scope` itself stops the merge.
+- For a job that calls a workflow, pass `run` instead of using `if`. GitHub reports a
+  skipped call without its inner jobs' names, so their required checks would wait
+  forever.
+- Don't use it for `container-build`, `worker-build` or a deploy: their runs on `main`
+  make what later runs need. Leave `secret-scan` in every run too.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `areas` | `""` | One check per line: a name, a colon and patterns for the files that matter to it. `*` also matches slashes, `!` takes files out again, and the last match wins |
+
+| Output | Notes |
+| --- | --- |
+| `tested` | `"true"` on a push whose files a pull request already tested |
+| `skip` | The areas to leave out, as a JSON list. Every area when `tested` is `"true"` |
+
+Permissions: `contents: read`, `pull-requests: read`, `actions: read`.
 
 ### service-check.yml
 
@@ -213,6 +271,7 @@ container, with its database beside it.
 | --- | --- | --- |
 | `compose_file` | `.devcontainer/compose.yaml` | Its service must be named `dev`. The other services in it start too |
 | `command` | `dev test && dev hooks` | Runs in the `dev` container after `.devcontainer/setup.sh`, from the repo root |
+| `run` | `true` | `false` skips the jobs, and their required checks pass as skipped. For [ci-scope](#ci-scopeyml) |
 
 Permissions: `contents: read`.
 
