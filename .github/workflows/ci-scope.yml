@@ -1,0 +1,132 @@
+# Tells a CI workflow what it can leave out: everything on main when the pull
+# request already tested the same files, and on a pull request the checks its
+# changes can't affect.
+#
+# "The same files" means that the merged commit holds exactly the tree of the
+# pull request's last commit, and that this same workflow passed there. That is
+# always so when pull requests must be up to date before they merge.
+#
+# Holds only a read-only token. When it can't tell, it leaves nothing out.
+# Inputs and how to use the outputs: docs/workflows.md
+name: ci-scope
+
+on:
+  workflow_call:
+    inputs:
+      areas:
+        description: "Checks a pull request may leave out, one per line: a name, a colon and patterns for the files that matter to it. `*` also matches slashes, a pattern that starts with ! takes files out again, and the last match wins."
+        type: string
+        default: ""
+      runner:
+        description: Runner label for this workflow's job. It needs bash, gh and python3. The JUMPSTART_RUNNERS repository variable, when set, overrides it (docs/workflows.md, "Runner classes").
+        type: string
+        default: ubuntu-24.04
+    outputs:
+      tested:
+        description: '"true" on a push whose files a pull request already tested.'
+        value: ${{ jobs.scope.outputs.tested }}
+      skip:
+        description: "The areas to leave out, as a JSON list. Every area when tested is true."
+        value: ${{ jobs.scope.outputs.skip }}
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    name: What to check
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').check || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read   # the merged pull request, and what an open one changes
+      actions: read         # whether its run passed
+    outputs:
+      tested: ${{ steps.scope.outputs.tested }}
+      skip: ${{ steps.scope.outputs.skip }}
+    steps:
+      - name: Decide
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          AREAS: ${{ inputs.areas }}
+        run: |
+          python3 - <<'PY'
+          import fnmatch, json, os, re, subprocess, sys, urllib.parse
+
+          env = os.environ
+          repo = env["GITHUB_REPOSITORY"]
+
+          def get(path):
+              done = subprocess.run(["gh", "api", f"repos/{repo}/{path}"], capture_output=True, text=True, timeout=60)
+              if done.returncode:
+                  raise RuntimeError(done.stderr.strip() or f"no answer for {path}")
+              return json.loads(done.stdout)
+
+          areas = {}
+          for line in filter(None, map(str.strip, env["AREAS"].splitlines())):
+              name, colon, patterns = line.partition(":")
+              if not re.fullmatch(r"[a-z0-9_-]+", name) or not patterns.split():
+                  sys.exit(f"::error::areas: '{line}' isn't a name, a colon and patterns.")
+              areas[name] = patterns.split()
+
+          def matters(file, patterns):
+              hit = False
+              for p in patterns:
+                  if fnmatch.fnmatchcase(file, p.removeprefix("!")):
+                      hit = not p.startswith("!")
+              return hit
+
+          def tested():
+              """The pull request whose run already checked this commit's files."""
+              tree = get(f"git/commits/{env['SHA']}")["tree"]["sha"]
+              # owner/repo/.github/workflows/ci.yml@refs/heads/main
+              file = urllib.parse.quote(env["WORKFLOW_REF"].split("@")[0].rsplit("/", 1)[1])
+              for pull in get(f"commits/{env['SHA']}/pulls"):
+                  head = pull["head"]
+                  if pull.get("merge_commit_sha") != env["SHA"] or not pull.get("merged_at") or (head.get("repo") or {}).get("full_name") != repo:
+                      continue
+                  if get(f"git/commits/{head['sha']}")["tree"]["sha"] != tree:
+                      return None
+                  runs = get(f"actions/workflows/{file}/runs?head_sha={head['sha']}&event=pull_request&per_page=1")["workflow_runs"]
+                  if runs and runs[0]["status"] == "completed" and runs[0]["conclusion"] == "success":
+                      return pull["number"], runs[0]["html_url"]
+              return None
+
+          def unaffected():
+              count = int(env["CHANGED"])
+              files = []
+              for page in range(1, count // 100 + 2):
+                  files += get(f"pulls/{int(env['PR'])}/files?per_page=100&page={page}")
+              # GitHub lists at most 3,000 files.
+              if not files or len(files) != count:
+                  raise RuntimeError(f"got {len(files)} of {count} changed files")
+              names = {f["filename"] for f in files} | {f["previous_filename"] for f in files if f.get("previous_filename")}
+              return [a for a, patterns in areas.items() if not any(matters(n, patterns) for n in names)]
+
+          same, skip, why = False, [], "Nothing is left out."
+          try:
+              if env["EVENT"] == "push":
+                  found = tested()
+                  if found:
+                      same, skip = True, list(areas)
+                      why = f"Pull request #{found[0]} already tested exactly these files: {found[1]}"
+              elif env["EVENT"] == "pull_request" and areas:
+                  skip = unaffected()
+                  if skip:
+                      why = f"The changes can't affect: {', '.join(skip)}."
+          except Exception as e:
+              same, skip = False, []
+              why = "Nothing is left out."
+              print(f"::warning title=ci-scope::Couldn't tell what to leave out, so everything runs: {' '.join(str(e).split())[:300]}")
+          print(why)
+          with open(env["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tested={str(same).lower()}\nskip={json.dumps(skip)}\n")
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(why + "\n")
+          PY

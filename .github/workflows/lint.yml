@@ -17,7 +17,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Leaves everything out on main when the pull request tested the same files.
+  scope:
+    permissions: { contents: read, pull-requests: read, actions: read }
+    uses: ./.github/workflows/ci-scope.yml
+
   actionlint:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +42,8 @@ jobs:
   # Cancelling, scan rules, releases and cleanup. No cloud account needed.
   cancel:
     name: Safe to cancel
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
