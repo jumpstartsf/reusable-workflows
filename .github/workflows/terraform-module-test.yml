@@ -22,6 +22,10 @@ on:
         description: Fail the scan at this severity or above (CRITICAL, HIGH or MEDIUM). Empty reports without failing.
         type: string
         default: CRITICAL
+      run:
+        description: Set to false to skip these jobs, for example when ci-scope says a pull request can't affect them. Their required checks then pass as skipped.
+        type: boolean
+        default: true
       runner:
         description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
         type: string
@@ -41,6 +45,7 @@ env:
 jobs:
   test:
     name: Format, validate, test
+    if: inputs.run
     runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
@@ -124,6 +129,7 @@ jobs:
 
   scan:
     name: Scan modules and secrets
+    if: inputs.run
     runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     permissions:

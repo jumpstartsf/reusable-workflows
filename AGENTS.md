@@ -51,6 +51,9 @@ merge on their next run. To use the workflows, start with the
 - `access-approval`, `secret-scan`, `release-resolve`, `release-tag` and
   `release-hotfix` fail closed: on an error, or anything they can't read, they fail. They take their
   rules from the base branch, never from the pull request.
+- `ci-scope` leaves a check out only when it is sure, and nothing on any error. A job
+  that uses it keeps `!cancelled()`, and `scope / What to check` is a required check,
+  because GitHub counts a skipped check as passed.
 - A person's own approval never counts toward their own grant.
 - Images are built only in `container-build` and deployed by digest, and Workers
   are bundled only in `worker-build`. A release never builds, except what a

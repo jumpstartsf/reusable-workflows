@@ -15,6 +15,10 @@ on:
         description: What to run in the dev container, from the repo root.
         type: string
         default: dev test && dev hooks
+      run:
+        description: Set to false to skip these jobs, for example when ci-scope says a pull request can't affect them. Their required checks then pass as skipped.
+        type: boolean
+        default: true
       runner:
         description: Runner label (Linux with Docker, x64 or arm64). The JUMPSTART_RUNNERS build class overrides it.
         type: string
@@ -30,6 +34,7 @@ env:
 jobs:
   check:
     name: Test and check
+    if: inputs.run
     runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').build || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 30
     env:
