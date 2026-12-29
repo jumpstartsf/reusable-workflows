@@ -10,7 +10,7 @@ to the AWS account it works in, using a role that allows one kind of work:
 
 | Role | Used for | Can be used from |
 | --- | --- | --- |
-| `aws-mgmt-terraform-plan-role`, `aws-<scope>-terraform-plan-role` | Read-only plans | Pull requests and `main` |
+| `aws-mgmt-terraform-plan-role`, `aws-<scope>-terraform-plan-role` | Read-only plans | Pull requests and `main`, only in the plan and drift workflows |
 | `aws-mgmt-terraform-apply-role`, `aws-<scope>-terraform-apply-role` | Applying changes | The `infra` environment, or for production a release's own (`infra-prod`) |
 | `aws-<env>-<service>-deploy-role` | Deploying one service | That GitHub environment |
 
