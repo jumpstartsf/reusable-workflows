@@ -1,6 +1,7 @@
 # Releases this repo: every commit on main that passes lint gets a vX.Y.Z tag
 # and a GitHub release, and moves v1. Put [skip release] in a commit message to
-# hold it for the next release.
+# hold it for the next release. A pull request titled "fix(security): ..." tells
+# managed upkeep to offer the release to clients right away, labeled Security.
 name: release
 
 on:
