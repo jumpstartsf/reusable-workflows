@@ -378,9 +378,9 @@ class Step(unittest.TestCase):
         if made is not None:
             (self.root / path / "infra" / STACK / "plan.json").write_text(made if isinstance(made, str) else json.dumps(made))
 
-    def run_step(self, outcome="changes", path=None):
+    def run_step(self, outcome="changes", path=None, same=""):
         env = {**os.environ, "PATH": path or f"{self.root}/bin:{os.environ['PATH']}", "RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.root / "output"),
-               "OUTCOME": outcome, "CONFIG": "infra/jumpstart.yaml", "KEY": "abc", "STACK": STACK, "STACK_DIR": f"infra/{STACK}"}
+               "OUTCOME": outcome, "SAME": same, "CONFIG": "infra/jumpstart.yaml", "KEY": "abc", "STACK": STACK, "STACK_DIR": f"infra/{STACK}"}
         done = subprocess.run(["bash", "-e", "-c", step("plan", "Read what changes")], cwd=self.root, env=env, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual((self.root / "output").read_text(), "name=jumpstart-report-abc-foundation--access\n")
@@ -395,6 +395,48 @@ class Step(unittest.TestCase):
         found, _ = self.run_step()
         self.assertTrue(found["compared"])
         self.assertEqual((found["here"]["items"], len(found["main"]["items"])), ([], 1))
+
+    def test_the_base_has_the_same_terraform(self):
+        self.folder(".", plan({}, {"aws_sns_topic.alerts": {"name": "alerts"}}))
+        found, _ = self.run_step(same="true")
+        self.assertTrue(found["compared"])
+        self.assertEqual((found["here"]["items"], len(found["main"]["items"])), ([], 1))
+
+    def test_when_the_base_needs_a_plan_of_its_own(self):
+        run = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+        (self.root / "infra").mkdir(exist_ok=True)
+        code = self.root / "infra/main.tf"
+        code.write_text('# See README.md.\nissuer = "token.actions.githubusercontent.com"\n')
+        run("init", "-q", "-b", "main")
+        run("add", "infra")
+        run("commit", "-qm", "base")
+        base = run("rev-parse", "HEAD")
+        run("checkout", "-qb", "change")
+        run("commit", "-qm", "change", "--allow-empty")
+        run("checkout", "-q", "main")
+        run("merge", "-q", "--no-ff", "-m", "merge", "change")
+        (self.root / "bin").mkdir(exist_ok=True)
+        # Answers as GitHub would, and filters as gh does.
+        (self.root / "bin/gh").write_text('#!/bin/bash\n[[ "$2" == repos/acme/infra/compare/*...* ]] || exit 1\njq "$4" "$ANSWER"\n')
+        (self.root / "bin/gh").chmod(0o755)
+        same, plan_it = "same=true\n", f"commit={base}\n"
+        docs = [{"filename": ".github/workflows/ci.yml"}, {"filename": "docs/a.md"}]
+        for files, expected in ((docs, same), ([*docs, {"filename": "infra/main.tf"}], plan_it), (docs * 150, plan_it),
+                                ([{"filename": "docs/b.md", "previous_filename": "infra/b.tf"}], plan_it), (None, plan_it)):
+            with self.subTest(files=files and files[:3]):
+                (self.root / "answer.json").write_text(json.dumps({"files": files}) if files else "")
+                self.assertEqual(self.base_step(), expected)
+        (self.root / "answer.json").write_text(json.dumps({"files": docs}))
+        code.write_text('x = file("../docs/a.md")\n')
+        self.assertEqual(self.base_step(), plan_it)
+
+    def base_step(self):
+        (self.root / "output").write_text("")
+        env = {**os.environ, "PATH": f"{self.root}/bin:{os.environ['PATH']}", "GITHUB_OUTPUT": str(self.root / "output"),
+               "GITHUB_REPOSITORY": "acme/infra", "INFRA_DIR": "infra", "ANSWER": str(self.root / "answer.json")}
+        done = subprocess.run(["bash", "-e", "-c", step("plan", "Find the base branch's commit")], cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return (self.root / "output").read_text()
 
     def test_a_stack_the_base_does_not_have(self):
         self.folder(".", plan({}, {"aws_sns_topic.alerts": {"name": "alerts"}}))

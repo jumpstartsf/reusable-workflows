@@ -57,7 +57,24 @@ jobs:
         with:
           persist-credentials: false
 
+      # Jumpstart's own runners keep Terraform on the machine (JUMPSTART_TERRAFORM).
+      # The file tells them which version a job used.
+      - name: Terraform on this machine
+        id: terraform
+        env:
+          VERSION: ${{ inputs.terraform_version }}
+        run: |
+          set -euo pipefail
+          [ -n "${JUMPSTART_TERRAFORM:-}" ] || exit 0
+          used="$(dirname "$RUNNER_WORKSPACE")/.jumpstart"
+          mkdir -p "$used" && touch "$used/terraform-${VERSION//\//}"
+          if [ -x "$JUMPSTART_TERRAFORM/$VERSION/terraform" ]; then
+            echo "$JUMPSTART_TERRAFORM/$VERSION" >> "$GITHUB_PATH"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: steps.terraform.outputs.found != 'true'
         with:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
