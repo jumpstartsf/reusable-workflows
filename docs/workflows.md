@@ -242,8 +242,9 @@ jobs:
       run: ${{ !contains(fromJSON(needs.scope.outputs.skip || '[]'), 'dev') }}
 ```
 
-- Keep `!cancelled()`. Without it, a failed `scope` skips the job, and GitHub counts a
-  skipped required check as passed.
+- Make `scope / What to check` a required check, and keep `!cancelled()`. GitHub counts a
+  skipped required check as passed. When a run is cancelled while `scope` still runs, the
+  jobs that wait for it are skipped, and only `scope` itself stops the merge.
 - For a job that calls a workflow, pass `run` instead of using `if`. GitHub reports a
   skipped call without its inner jobs' names, so their required checks would wait
   forever.
