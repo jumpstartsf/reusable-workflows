@@ -41,6 +41,10 @@ on:
         description: Plan only these environments' stacks, space-separated. Foundation stacks are left out.
         type: string
         default: ""
+      changed_only:
+        description: On a pull request, plan only the stacks it can change. Those whose folder or values from jumpstart.yaml differ from the base branch, and any it can't tell for. At least one is always planned. Only for a repo that applies when it merges to main.
+        type: boolean
+        default: false
       ref:
         description: Commit, branch or tag to plan. Empty plans the commit the workflow runs on (a PR's merge commit). Nightly drift passes the latest release tag for release environments.
         type: string
@@ -123,7 +127,8 @@ jobs:
     # Pull requests from forks are skipped.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     outputs:
-      list: ${{ steps.find.outputs.list }}
+      list: ${{ steps.pick.outputs.list || steps.find.outputs.list }}
+      skipped: ${{ steps.pick.outputs.skipped || '[]' }}
       key: ${{ steps.find.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -209,6 +214,157 @@ jobs:
           # Tells this call's report from another's on the same pull request.
           key=$(printf '%s\n' "$WORKFLOW" "$INFRA_DIR" "$STACKS" "$SKIP_ENVS" "$ONLY_ENVS" | sha256sum)
           echo "key=${key:0:12}" >> "$GITHUB_OUTPUT"
+
+      # With changed_only: what the merge commit changes, from its first parent.
+      - name: Settings changed
+        id: config
+        if: inputs.changed_only && github.event_name == 'pull_request' && inputs.ref == ''
+        env:
+          CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+        run: |
+          set -euo pipefail
+          git rev-parse -q --verify HEAD^2 > /dev/null || { echo "Not a merge commit, so every stack is planned."; exit 0; }
+          echo "compare=true" >> "$GITHUB_OUTPUT"
+          git diff --quiet HEAD^1 HEAD -- "$CONFIG" || echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # Jumpstart's own runners keep Terraform on the machine (JUMPSTART_TERRAFORM).
+      # The file tells them which version a job used.
+      - name: Terraform on this machine
+        id: terraform
+        if: steps.config.outputs.changed == 'true'
+        env:
+          VERSION: ${{ inputs.terraform_version }}
+        run: |
+          set -euo pipefail
+          [ -n "${JUMPSTART_TERRAFORM:-}" ] || exit 0
+          used="$(dirname "$RUNNER_WORKSPACE")/.jumpstart"
+          mkdir -p "$used" && touch "$used/terraform-${VERSION//\//}"
+          if [ -x "$JUMPSTART_TERRAFORM/$VERSION/terraform" ]; then
+            echo "$JUMPSTART_TERRAFORM/$VERSION" >> "$GITHUB_PATH"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: steps.config.outputs.changed == 'true' && steps.terraform.outputs.found != 'true'
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # Runs only Jumpstart's own config module, never the pull request's code.
+      - name: Pick the stacks this can change
+        id: pick
+        if: steps.config.outputs.compare == 'true'
+        env:
+          STACKS: ${{ steps.find.outputs.list }}
+          INFRA_DIR: ${{ inputs.infra_dir }}
+          CHECKPOINT_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/pick.py" <<'PY'
+          """Which stacks a pull request can change.
+
+          A stack's plan follows from its folder and from what it takes from
+          jumpstart.yaml through the config module. Where neither differs from the base,
+          the base's plan is the same. Whatever this can't tell is planned.
+
+              pick.py    env: STACKS (JSON list), INFRA_DIR. Runs on a merge commit."""
+          import json, os, pathlib, re, subprocess, sys, tempfile
+
+          infra, stacks = os.environ["INFRA_DIR"].strip("/"), json.loads(os.environ["STACKS"])
+          CONFIG = f"{infra}/jumpstart.yaml"
+          USE = re.compile(r"\bmodule\.config\b((?:\.[A-Za-z_][\w-]*)*)")
+          # The config module, given nothing but jumpstart.yaml.
+          CALL = re.compile(r'^module "config" \{\s*source\s*=\s*"(git::https://github\.com/jumpstartsf/modules\.git//modules/config\?ref=v\d+(?:\.\d+\.\d+)?)"\s*'
+                            r'config_file\s*=\s*"\$\{path\.(?:root|module)\}/((?:\.\./)+)jumpstart\.yaml"\s*\}', re.M)
+          # Reads something outside the stack's folder, or docs.
+          ELSEWHERE = re.compile(r"\.\./|jumpstart\.yaml|\.github/|\.md\b|path\.cwd|abspath|pathexpand")
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+          def config(source, commit):
+              """Every value the config module gives for a commit's jumpstart.yaml."""
+              with tempfile.TemporaryDirectory() as tmp:
+                  tmp = pathlib.Path(tmp)
+                  (tmp / "jumpstart.yaml").write_text(git("show", f"{commit}:{CONFIG}"))
+                  (tmp / "main.tf").write_text(f'module "config" {{\n  source      = "{source}"\n  config_file = "jumpstart.yaml"\n}}\n'
+                                               'output "config" {\n  value     = module.config\n  sensitive = true\n}\n')
+                  for args in (["init", "-backend=false"], ["plan", "-out=tfplan"], ["show", "-json", "tfplan"]):
+                      r = subprocess.run(["terraform", f"-chdir={tmp}", *args, "-no-color"], check=True, capture_output=True, text=True)
+                  change = json.loads(r.stdout)["output_changes"]["config"]
+                  if change["after_unknown"] is not False:
+                      raise ValueError("some values are only known after an apply")
+                  return change["after"]
+
+
+          def differs(path, new, old):
+              """Whether module.config<path> differs, comparing the whole of what the path can't lead into."""
+              for key in filter(None, path.split(".")):
+                  if not (isinstance(new, dict) and isinstance(old, dict) and (key in new or key in old)):
+                      break
+                  new, old = new.get(key), old.get(key)
+              return new != old
+
+
+          def why(stack, changed, values):
+              """Why this stack needs a plan, or None."""
+              folder = f"{infra}/{stack}/"
+              if any(c.startswith(folder) for c in changed):
+                  return "its folder differs"
+              files = [f.split("\t") for f in git("ls-files", "-sz", "--", folder).split("\0") if f]
+              if not files or any(mode[:6] not in ("100644", "100755") or name.endswith(".tf.json") for mode, name in files):
+                  return "it has files this doesn't read"
+              code = "\n".join(pathlib.Path(name).read_text(errors="replace") for _, name in files if not name.endswith(".md"))
+              # A whole line of comment, unless a heredoc could give it a meaning.
+              code = "\n".join(l for l in code.split("\n") if not re.match(r"\s*(#|//)", l) or "${" in l or "%{" in l)
+              call = CALL.search(code)
+              if call:
+                  if os.path.normpath(folder + call[2]) != os.path.normpath(infra):
+                      return "its settings come from elsewhere"
+                  code = code[:call.start()] + code[call.end():]
+              if ELSEWHERE.search(code):
+                  return "it reads files outside its folder"
+              if CONFIG not in changed:
+                  return None
+              used = sorted({m[1] for m in USE.finditer(code)})
+              if not used:
+                  return None
+              if not call:
+                  return "it doesn't take its settings the usual way"
+              source = call[1]
+              if source not in values:
+                  try:
+                      values[source] = [config(source, c) for c in ("HEAD", "HEAD^1")]
+                  except (subprocess.CalledProcessError, KeyError, ValueError) as e:
+                      print("Can't compare the settings:", (getattr(e, "stderr", "") or repr(e))[-1500:])
+                      values[source] = None
+              if values[source] is None:
+                  return "its settings can't be compared"
+              found = [f"config{path}" for path in used if differs(path, *values[source])]
+              return f"{', '.join(found)} differ{'s' * (len(found) == 1)}" if found else None
+
+
+          def main():
+              changed = {c for c in git("diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD").split("\0") if c and not c.endswith(".md")}
+              values, picked = {}, []
+              for stack in stacks:
+                  reason = why(stack, changed, values)
+                  print(f"{stack}: {'plan, ' + reason if reason else 'skip'}")
+                  if reason:
+                      picked.append(stack)
+              if not picked and stacks:
+                  picked = stacks[:1]
+                  print(f"No stack can change. {picked[0]} is planned to check the workflow.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write(f"list={json.dumps(picked)}\nskipped={json.dumps([s for s in stacks if s not in picked])}\n")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 -I "$RUNNER_TEMP/pick.py"
 
   scan:
     name: Scan Terraform and secrets
@@ -1951,6 +2107,7 @@ jobs:
           COMMIT: ${{ github.event.pull_request.head.sha }}
           KEY: ${{ needs.stacks.outputs.key }}
           STACKS: ${{ needs.stacks.outputs.list }}
+          SKIPPED: ${{ needs.stacks.outputs.skipped }}
           ONLY_ENVS: ${{ inputs.only_envs }}
           REF: ${{ inputs.ref }}
         run: |
@@ -2177,6 +2334,9 @@ jobs:
               quiet = [f"`{s['stack']}`" for s in done if not any(s["here"].values())]
               if quiet:
                   out += [f"No changes in {', '.join(quiet)}.", ""]
+              skipped = [f"`{s}`" for s in json.loads(os.environ.get("SKIPPED") or "[]")]
+              if skipped:
+                  out += [f"Not planned, because this changes nothing they use: {', '.join(skipped)}.", ""]
               text, end = "\n".join(out), f"\n{os.environ['FOOTER']}\n"
               if len(text) > limit:   # GitHub takes 65,536 characters
                   text = text.split("<details>")[0][:limit].rsplit("\n", 1)[0] + "\n\n**The rest doesn't fit in a comment.** Read the full plans.\n"
@@ -2194,9 +2354,18 @@ jobs:
           body="$RUNNER_TEMP/report.md"
           { echo "$marker"; python3 -I "$RUNNER_TEMP/comment.py" "$RUNNER_TEMP/report"; } > "$body"
           cat "$body" >> "$GITHUB_STEP_SUMMARY"
-          # Only this workflow's own comment.
-          ids=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
-            jq -r --arg m "$marker" '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m))) | .id')
+          # Only this workflow's own comments.
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
+            jq '.[] | select(.user.login == "github-actions[bot]") | {id, body}' > "$RUNNER_TEMP/comments.json"
+          ours() { jq -r --arg m "$1" 'select(.body | startswith($m)) | .id' "$RUNNER_TEMP/comments.json"; }
+          # A plan an earlier push needed, and this one doesn't.
+          jq -r '.[]' <<< "$SKIPPED" | while IFS= read -r stack; do
+            old="<!-- jumpstart-plan:$stack -->"
+            for id in $(ours "$old"); do
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f "body=$old"$'\n'"### \`$stack\`: not planned"$'\n\n'"This pull request no longer changes anything it uses." > /dev/null
+            done
+          done
+          ids=$(ours "$marker")
           id=${ids%%$'\n'*}
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" > /dev/null

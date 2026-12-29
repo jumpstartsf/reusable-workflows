@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 
 import yaml
 
@@ -294,6 +295,30 @@ class Comment(unittest.TestCase):
         quiet = [read({}, {}, stack=s) for s in ("foundation/logs", "foundation/security")]
         self.assertEqual(write(quiet), "### ✅ What this pull request changes\n\n**Access:** no changes. **Infrastructure:** no changes.\n\n"
                                        "No changes in `foundation/logs`, `foundation/security`.\n\n_Commit abc1234._\n")
+
+    def test_names_the_stacks_left_out(self):
+        with unittest.mock.patch.dict(os.environ, SKIPPED='["foundation/logs", "envs/dev"]'):
+            text = write([read({}, {})])
+        self.assertTrue(text.startswith("### ✅"))
+        self.assertIn("Not planned, because this changes nothing they use: `foundation/logs`, `envs/dev`.\n", text)
+
+    def test_updates_the_comments_an_earlier_push_made(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            (temp / "report").mkdir()
+            (temp / "report/a.json").write_text(json.dumps(read({}, {})))
+            bot, person = {"login": "github-actions[bot]"}, {"login": "ana"}
+            (temp / "listed.json").write_text(json.dumps([
+                {"id": 1, "user": bot, "body": "<!-- jumpstart-report:abc -->\nold"}, {"id": 2, "user": bot, "body": "<!-- jumpstart-plan:foundation/logs -->\nold"},
+                {"id": 3, "user": person, "body": "<!-- jumpstart-plan:foundation/logs -->\nhers"}, {"id": 4, "user": bot, "body": f"<!-- jumpstart-plan:{STACK} -->\nnew"}]))
+            (temp / "gh").write_text('#!/bin/bash\nif [ "$2" = -X ]; then echo "$3 $4" >> "$CALLS"; printf "%s\\n" "$6" >> "$CALLS"; else cat "$LISTED"; fi\n')
+            (temp / "gh").chmod(0o755)
+            subprocess.run(["bash", "-e", "-c", step("report", "Comment on the pull request")], check=True, capture_output=True, env={
+                **os.environ, "PATH": f"{temp}:{os.environ['PATH']}", "RUNNER_TEMP": str(temp), "CALLS": str(temp / "calls"), "LISTED": str(temp / "listed.json"), "PR": "7", "KEY": "abc", "COMMIT": "abc1234",
+                "STACKS": json.dumps([STACK]), "SKIPPED": '["foundation/logs", "envs/dev"]', "ONLY_ENVS": "", "REF": "", "GITHUB_STEP_SUMMARY": str(temp / "summary"),
+                "GITHUB_RUN_ID": "1", "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "acme/infra"})
+            self.assertEqual((temp / "calls").read_text(), "PATCH repos/acme/infra/issues/comments/2\nbody=<!-- jumpstart-plan:foundation/logs -->\n### `foundation/logs`: not planned\n\n"
+                             f"This pull request no longer changes anything it uses.\nPATCH repos/acme/infra/issues/comments/1\nbody=@{temp}/report.md\n")
 
     def test_a_missing_plan_is_said_first(self):
         text = write([read({}, {}), {"stack": "foundation/logs", "failed": True}, {"stack": "foundation/github", "unread": True}], [STACK, "foundation/logs", "foundation/github", "envs/dev"])
