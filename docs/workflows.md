@@ -38,7 +38,8 @@ jobs:
   [release-resolve](#release-resolveyml) · [semver-release](#semver-releaseyml)
 - **Access and security:** [access-approval](#access-approvalyml) ·
   [access-cleanup](#access-cleanupyml) · [access-review](#access-reviewyml) ·
-  [secret-scan](#secret-scanyml) · [security-label](#security-labelyml)
+  [secret-scan](#secret-scanyml) · [security-fix](#security-fixyml) ·
+  [security-label](#security-labelyml)
 - **Reporting and upkeep:** [jumpstart-report](#jumpstart-reportyml) ·
   [jumpstart-evidence](#jumpstart-evidenceyml) ·
   [jumpstart-evidence-export](#jumpstart-evidence-exportyml) ·
@@ -72,7 +73,7 @@ leave out runs on the workflow's `runner` input.
 | `check` | `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
 | `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, `terraform-plan`'s plans outside a pull request, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans on a pull request, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
-| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build`, `image-rescan` and `security-label`, `ecs-deploy`, `worker-build` and `worker-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
+| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build`, `image-rescan` and `security-label`, `security-fix` (which also needs Node, Go and Rust for those lock files), `ecs-deploy`, `worker-build` and `worker-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
 
 `check` and `plan` change nothing, so they suit a machine that isn't always
@@ -577,10 +578,30 @@ filter, so it reports on every pull request.
 
 Permissions: `contents: read`.
 
+### security-fix.yml
+
+Works out the fix for each lock file on `main` that has a High or Critical
+vulnerability, without waiting for Dependabot. It updates only the vulnerable
+libraries, or the ones that bring them in, scans again, and lists what that fixed. It
+reads the lock files of npm, pnpm, uv, Go and Cargo. Before version 12, pnpm can only
+update the libraries that `package.json` names.
+
+The result is the artifact `security-fix`, kept for 7 days. For a repo that Jumpstart
+looks after, [managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional)
+reads it within 15 minutes and opens one pull request per lock file, labeled
+`High Priority` and `Security`. What needs a person, such as a new major version of
+another library, is an alert in the app. Without Jumpstart, the run's summary lists the
+updates.
+
+Call it on `schedule`, such as every 6 hours, and on `workflow_dispatch`. It has no
+inputs of its own and needs no secrets.
+
+Permissions: `contents: read`.
+
 ### security-label.yml
 
 Labels a pull request `High Priority` and `Security` when it fixes a High or
-Critical vulnerability in a library, whether Dependabot or a person opened it. It
+Critical vulnerability in a library, whoever opened it. It
 scans the lock files before and after, and compares. The first run in a repo makes
 the labels. Jumpstart's app shows each open pull request with both labels as an
 alert.

@@ -1,0 +1,278 @@
+# Works out the fix for each lock file on main that has a library with a High or
+# Critical vulnerability and a fix, without waiting for Dependabot.
+#
+# It updates only the vulnerable libraries, or what pulls them in, scans again,
+# and lists what that fixed. The result is the artifact "security-fix". For a
+# client that Jumpstart looks after, Jumpstart's API reads it within 15 minutes
+# and opens the pull request as the Jumpstart-sf Write app, or an alert for what
+# it couldn't fix. So this holds no key, and only reads the repo.
+#
+# npm, pnpm, uv, Go and Cargo. Safe to cancel: the next run does it again.
+# Inputs: docs/workflows.md
+name: security-fix
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner label for this workflow's job. It needs what GitHub's ubuntu-24.04 image has (Docker, git, python3, node, go, cargo).
+        type: string
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+env:
+  # Pinned by digest.
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  PNPM_VERSION: "12.31.0"   # unless package.json names one
+  UV_VERSION: "0.14.0"
+
+jobs:
+  # Runs package managers on the repo's files, so it holds nothing but read
+  # access.
+  fix:
+    name: Update vulnerable libraries
+    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Fix
+        id: fix
+        env:
+          OUT: ${{ runner.temp }}/security-fix
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          cat > "$OUT/fix.py" <<'PY'
+          """Updates the libraries in this repo's lock files that have a High or
+          Critical vulnerability with a fix. Writes OUT/fixes.json: per lock file, what
+          was fixed, what wasn't, and the changed files."""
+          import base64, json, os, pathlib, re, shlex, subprocess, sys
+
+          OUT, ROOT = pathlib.Path(os.environ["OUT"]), pathlib.Path.cwd()
+          # Trivy's name for each kind of lock file, and the files its tool may change.
+          KINDS = {
+              "npm": ("package-lock.json", "package.json"),
+              "pnpm": ("pnpm-lock.yaml", "package.json"),
+              "uv": ("uv.lock", "pyproject.toml"),
+              "gomod": ("go.mod", "go.sum"),
+              "cargo": ("Cargo.lock", "Cargo.toml"),
+          }
+          SHOWN = {"CRITICAL": 0, "HIGH": 1}
+
+
+          def scan(path="."):
+              """{lock file: (kind, vulnerabilities, packages by ID)}"""
+              command = os.environ.get("TRIVY") or shlex.join([
+                  "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
+                  "-v", f"{ROOT}:/src:ro", "-v", f"{OUT}:/out", "-w", "/src", os.environ["TRIVY_IMAGE"], "--cache-dir", "/out/cache"])
+              ignore = ["--ignorefile", ".trivyignore.yaml"] if (ROOT / ".trivyignore.yaml").is_file() else []
+              r = subprocess.run([*shlex.split(command), "fs", "--scanners", "vuln", "--pkg-types", "library", "--ignore-unfixed",
+                                  "--severity", "HIGH,CRITICAL", "--list-all-pkgs", "--format", "json", "--quiet", *ignore, "."],
+                                 capture_output=True, text=True)
+              if r.returncode:
+                  sys.exit(f"::error::The scan failed: {r.stderr.strip()[-500:]}")
+              return {x["Target"]: (x.get("Type"), x.get("Vulnerabilities") or [], {p["ID"]: p for p in x.get("Packages") or [] if p.get("ID")})
+                      for x in json.loads(r.stdout).get("Results") or []}
+
+
+          def number(version):
+              return tuple(int(n) for n in re.findall(r"\d+", re.split(r"[-+]", version.strip().lstrip("v"))[0])) or (0,)
+
+
+          def fixed_in(vulns):
+              """The lowest version that fixes all of a package's vulnerabilities, in the same
+              major version where there is one."""
+              picks = []
+              for v in vulns:
+                  have = number(v["InstalledVersion"])
+                  newer = [f.strip() for f in v["FixedVersion"].split(",") if number(f) > have]
+                  if newer:
+                      picks.append(min(newer, key=lambda f: (number(f)[0] != have[0], number(f))))
+              return max(picks, key=number, default=None)
+
+
+          def tool(cwd, *command):
+              print("+", cwd.relative_to(ROOT), shlex.join(command), flush=True)
+              try:
+                  r = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=600,
+                                     env={**os.environ, "CI": "true", "npm_config_ignore_scripts": "true", "npm_config_audit": "false", "npm_config_fund": "false"})
+              except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+                  # One tool's trouble doesn't hold up the other lock files.
+                  print(f"::warning::{command[0]} didn't run: {e}", flush=True)
+                  return False
+              if r.returncode:
+                  print((r.stdout + r.stderr)[-2000:], flush=True)
+              return r.returncode == 0
+
+
+          def manifest(cwd):
+              try:
+                  return json.loads((cwd / "package.json").read_text())
+              except (OSError, ValueError):
+                  return {}
+
+
+          def direct_range(cwd, name):
+              """What package.json asks for, or None when it doesn't list the package."""
+              m = manifest(cwd)
+              return next((m[k][name] for k in ("dependencies", "devDependencies", "optionalDependencies") if name in (m.get(k) or {})), None)
+
+
+          def pnpm(cwd):
+              named = re.fullmatch(r"pnpm@(\d+\.\d+\.\d+)(\+.*)?", str(manifest(cwd).get("packageManager", "")))
+              return ["npx", "--yes", f"pnpm@{named.group(1) if named else os.environ['PNPM_VERSION']}"]
+
+
+          def newest(cwd, name, have):
+              """The newest version of an npm package in the same major version."""
+              r = subprocess.run(["npm", "view", f"{name}@^{have}", "version", "--json"], cwd=cwd, capture_output=True, text=True, timeout=120)
+              try:
+                  found = json.loads(r.stdout)
+              except ValueError:
+                  return None
+              return max([found] if isinstance(found, str) else [v for v in found if isinstance(v, str)], key=number, default=None)
+
+
+          def update(kind, cwd, wanted):
+              """wanted: [(package, installed version, version to reach)]. A None version is
+              the newest in the same major version."""
+              names = sorted({n for n, _, _ in wanted})
+              if kind in ("npm", "pnpm"):
+                  deep = []
+                  for name, have, to in wanted:
+                      asked = direct_range(cwd, name)
+                      if asked is None:
+                          deep.append(name)
+                          continue
+                      to = to or newest(cwd, name, have)
+                      if to is None:
+                          continue
+                      exact = re.match(r"\d", asked) is not None
+                      spec = f"{name}@{to if exact else '^' + to}"
+                      if kind == "npm":
+                          tool(cwd, "npm", "install", "--package-lock-only", *(["--save-exact"] if exact else []), spec)
+                      else:
+                          tool(cwd, *pnpm(cwd), "update", "--lockfile-only", spec)
+                  if deep and kind == "npm":
+                      tool(cwd, "npm", "update", "--package-lock-only", *sorted(set(deep)))
+                  elif deep:
+                      tool(cwd, *pnpm(cwd), "update", "-r", "--lockfile-only", "--no-save", "--depth", "Infinity", *sorted(set(deep)))
+              elif kind == "uv":
+                  tool(cwd, "uv", "lock", *(a for n in names for a in ("--upgrade-package", n)))
+              elif kind == "cargo":
+                  for name, have, _ in wanted:
+                      tool(cwd, "cargo", "update", "--package", f"{name}@{have}")
+              elif kind == "gomod":
+                  if tool(cwd, "go", "get", *(f"{n}@v{to.lstrip('v')}" for n, _, to in wanted if to and n != "stdlib")):
+                      tool(cwd, "go", "mod", "tidy")
+
+
+          def wanted_of(vulns):
+              by = {}
+              for v in vulns:
+                  by.setdefault((v["PkgName"], v["InstalledVersion"]), []).append(v)
+              return [(name, have, fixed_in(vs)) for (name, have), vs in sorted(by.items())]
+
+
+          def parents(vulns, packages):
+              """The packages this repo asks for itself that bring in the vulnerable ones."""
+              above = {}
+              for id_, p in packages.items():
+                  for child in p.get("DependsOn") or []:
+                      above.setdefault(child, set()).add(id_)
+              todo, seen, found = [v["PkgID"] for v in vulns if v.get("PkgID")], set(), set()
+              while todo:
+                  id_ = todo.pop()
+                  for up in above.get(id_, ()):
+                      if up in seen:
+                          continue
+                      seen.add(up)
+                      if packages[up].get("Relationship") == "direct":
+                          found.add((packages[up]["Name"], packages[up].get("Version", ""), None))
+                      else:
+                          todo.append(up)
+              return sorted(found, key=lambda p: p[:2])
+
+
+          def key(v):
+              return (v["VulnerabilityID"], v["PkgName"])
+
+
+          def main():
+              before, groups = scan(), []
+              locks = {t: k for t, (k, vulns, _) in before.items() if vulns}
+              for lock, kind in sorted(locks.items()):
+                  if kind not in KINDS:
+                      continue
+                  cwd = (ROOT / lock).parent
+                  update(kind, cwd, wanted_of(before[lock][1]))
+              now = scan()
+              for lock, kind in sorted(locks.items()):
+                  vulns, packages = now.get(lock, (kind, [], {}))[1:]
+                  if kind in KINDS and kind != "gomod" and vulns:
+                      update(kind, (ROOT / lock).parent, parents(vulns, packages))
+              now = scan()
+              for lock, kind in sorted(locks.items()):
+                  _, vulns, packages = now.get(lock, (kind, [], {}))
+                  if lock not in now and not (ROOT / lock).is_file():
+                      sys.exit(f"::error::{lock} disappeared.")
+                  left = {key(v) for v in vulns}
+                  versions = {}
+                  for p in packages.values():
+                      versions.setdefault(p["Name"], []).append(p.get("Version", ""))
+                  row = lambda v: {"id": v["VulnerabilityID"], "severity": v["Severity"], "package": v["PkgName"], "from": v["InstalledVersion"],
+                                   "fix": v["FixedVersion"], "to": ", ".join(sorted(versions.get(v["PkgName"], []), key=number)) or "removed"}
+                  order = lambda r: (SHOWN.get(r["severity"], 9), r["package"], r["id"])
+                  unique = {key(v): v for v in before[lock][1]}
+                  fixed = sorted((row(v) for k, v in unique.items() if k not in left), key=order)
+                  # An update can bring in a new one, which counts as not fixed.
+                  still = sorted((row(v) for v in {key(v): v for v in vulns}.values()), key=order)
+                  files = {}
+                  folder = pathlib.PurePosixPath(lock).parent
+                  if fixed:
+                      status = subprocess.run(["git", "status", "--porcelain", "-z", "--", *(str(folder / f) for f in KINDS[kind])],
+                                              capture_output=True, text=True, check=True).stdout
+                      for entry in filter(None, status.split("\0")):
+                          files[entry[3:]] = base64.b64encode((ROOT / entry[3:]).read_bytes()).decode()
+                  groups.append({"lock": lock, "fixed": fixed, "left": still, "files": files})
+              commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+              (OUT / "fixes.json").write_text(json.dumps({"version": 1, "commit": commit, "groups": groups}))
+              lines = ["## Vulnerable libraries on main", ""]
+              if not groups:
+                  lines.append("None with a fix at High or Critical.")
+              for g in groups:
+                  lines += [f"### `{g['lock']}`", "", "| Severity | ID | Library | From | To |", "| --- | --- | --- | --- | --- |"]
+                  lines += [f"| {r['severity']} | {r['id']} | {r['package']} | {r['from']} | {r['to']} |" for r in g["fixed"]]
+                  lines += [f"| {r['severity']} | {r['id']} | {r['package']} | {r['from']} | needs a person ({r['fix']}) |" for r in g["left"]]
+                  lines.append("")
+              for g in groups:
+                  for name in sorted({r["package"] for r in g["fixed"] + g["left"]}):
+                      print(f"::warning::{g['lock']} has a vulnerable {name}. The run's summary has the version to update to.")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
+
+
+          main()
+          PY
+          if [ -n "$(git ls-files -- uv.lock '*/uv.lock')" ] && ! command -v uv > /dev/null; then
+            python3 -m venv "$OUT/venv"
+            "$OUT/venv/bin/pip" install --quiet "uv==$UV_VERSION"
+            PATH="$PATH:$OUT/venv/bin"
+          fi
+          python3 -I "$OUT/fix.py"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-fix
+          path: ${{ runner.temp }}/security-fix/fixes.json
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
