@@ -128,6 +128,7 @@ class Scope(unittest.TestCase):
         self.assertEqual(len(waiting), 2)
         for job in waiting:
             self.assertEqual(job["if"], "${{ !cancelled() && needs.scope.outputs.tested != 'true' }}")
+        self.assertIn("!cancelled()", yaml.safe_load((WORKFLOWS / "end-to-end.yml").read_text())["jobs"]["patch"]["if"])
 
 
 if __name__ == "__main__":
