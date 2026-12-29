@@ -140,6 +140,15 @@ and Cost Explorer (one request, $0.01 a run).
 The full plan of each changed stack follows in a comment of its own. One too
 long for a comment is cut, and says so; the run has all of it.
 
+**Only the stacks a pull request can change.** A plan follows from the stack's folder and
+from what it takes from `jumpstart.yaml`. With `changed_only: true`, a stack is left out
+when both are the same as on the base branch, and the report names it. CI works out the
+config module's values for both versions of `jumpstart.yaml`, and compares the ones each
+stack uses (`module.config.github`). Nothing has to be listed by hand. A stack is planned
+whenever CI can't tell: it reads files outside its folder, has `.tf.json` files, or the
+settings can't be worked out. One stack is always planned, so a change to the workflow itself
+is tried. An apply still plans every stack, and so should the nightly drift check.
+
 **What a plan may run.** A plan runs a pull request's code before anyone has approved
 it, with read access to your accounts. So before it signs in to anything:
 
@@ -170,6 +179,7 @@ can read. Give write access only to people you trust with that.
 | `aws_region` | `""` | `client.regions.primary`. Empty reads the repository's `AWS_REGION`, else `us-west-2` |
 | `infra_dir` | `infra` | |
 | `stacks` | `""` | Space-separated stack folders. Empty plans every folder with a `backend.hcl` |
+| `changed_only` | `false` | On a pull request, plan [only the stacks it can change](#terraform-planyml). For a repo that applies when it merges to `main` |
 | `skip_envs` | `""` | Leave out these environments' stacks. A stack belongs to an environment when one of its path segments is the environment's name (`envs/prod`, `services/api/prod`) |
 | `only_envs` | `""` | Plan only these environments' stacks; foundation stacks are left out. For a release |
 | `ref` | `""` | Commit, branch or tag to plan. Empty plans the commit the run is on. For drift in production, pass the latest release tag |
