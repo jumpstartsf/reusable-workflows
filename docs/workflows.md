@@ -132,7 +132,8 @@ The full plan of each changed stack follows in a comment of its own.
 it, with read access to your accounts. So before it signs in to anything:
 
 - Terraform code changed by an app isn't planned until a person has read it and pressed
-  **Re-run jobs**. An app's key can leak. Apps may change `infra/jumpstart.yaml` freely.
+  **Re-run jobs**. An app's key can leak. Apps may change `infra/jumpstart.yaml` freely,
+  and which release of Jumpstart's modules a file uses.
 - Modules come only from the repo itself, your GitHub organization, or a release of
   Jumpstart's modules. `extra_module_sources` allows more.
 - Providers come only from Terraform's registry and a list of usual ones: AWS, Google,

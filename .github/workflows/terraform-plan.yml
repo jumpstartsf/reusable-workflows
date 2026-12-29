@@ -150,7 +150,17 @@ jobs:
             # A plain file, not a link to one.
             $2 == dir "jumpstart.yaml" && mode[2] == "100644" { next }
             # A name in quotes has odd characters.
-            /\t"/ || index($2, dir) == 1 && $2 !~ /\.md$/ || $2 ~ /\.(tf|tf\.json|tfvars|tfvars\.json|hcl)$/ { print "- " $2 }')
+            /\t"/ || index($2, dir) == 1 && $2 !~ /\.md$/ || $2 ~ /\.(tf|tf\.json|tfvars|tfvars\.json|hcl)$/ { print mode[1], mode[2], $2 }')
+          # Managed upkeep moves Jumpstart's own modules to a newer release. A
+          # file where nothing else changed runs the code it ran before.
+          same() {
+            git show "$1" | sed -E 's#("git::(https|ssh)://(git@)?github\.com/jumpstartsf/modules(-pro)?\.git//[A-Za-z0-9_./-]+\?ref=)v[0-9]+(\.[0-9]+\.[0-9]+)?"#\1"#g' | sha256sum
+          }
+          code=$(while read -r before after path; do
+            [ -n "$path" ] || continue
+            if [ "$before $after" = ":100644 100644" ] && [ "$(same "HEAD^1:$path")" = "$(same "HEAD:$path")" ]; then continue; fi
+            echo "- $path"
+          done <<< "$code")
           [ -n "$code" ] || exit 0
           {
             echo "## Not planned yet"
