@@ -2,8 +2,9 @@
 # day.
 #
 # When a system package needs a fix, it starts deploy-<service>.yml with
-# fresh=true: a new build with today's packages, tested and deployed like any
-# other. When the fix needs a new library version in the lock file, the run fails
+# fresh=true: a new build on today's base image, tested and deployed like any
+# other. If the base image still lacks the fix when the days run out, that build
+# installs it (container-build). When the fix needs a new library version in the lock file, the run fails
 # and says which, and by when: main stops deploying 2 days (Critical) or 7 days
 # (the rest) after one is first seen.
 # Inputs: docs/workflows.md
@@ -130,7 +131,7 @@ jobs:
             if [ -s "$out/findings.json" ]; then
               echo "| Severity | ID | Finding | Fixed by | Main stops deploying |"
               echo "| --- | --- | --- | --- | --- |"
-              jq -r --argjson now "$(date +%s)" '"| \(.sev) | \(.id) | \(.title) | \(if .system then "a rebuild" else "a new version in the lock file" end) | \(if .until <= $now then "now" else (.until | todate[:10]) end) |"' "$out/findings.json"
+              jq -r --argjson now "$(date +%s)" '"| \(.sev) | \(.id) | \(.title) | \(if .system then "a rebuild" else "a new version in the lock file" end) | \((if .until <= $now then "now" else (.until | todate[:10]) end) as $day | if .system then "never: patched in the build from \($day)" else $day end) |"' "$out/findings.json"
             else
               echo "Nothing fixable at $FAIL_ON or above."
             fi

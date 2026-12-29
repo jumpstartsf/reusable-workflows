@@ -372,7 +372,8 @@ Permissions: `contents: read`, `actions: read` (to fetch the bundle).
 ### image-rescan.yml
 
 Checks the images `main` last built for vulnerabilities published since. When
-a system package needs a fix, it starts `deploy-<service>.yml`. When a library does,
+a system package needs a fix, it starts `deploy-<service>.yml`, to build on the newest
+base image. When a library does,
 the run fails, names it, and says when `main`
 [stops deploying](#what-a-scan-fails-on).
 
