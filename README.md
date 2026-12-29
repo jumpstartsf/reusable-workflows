@@ -145,11 +145,15 @@ More in [the guide](docs/guide.md). To report a vulnerability, see
 
 ## Versions
 
-Use `@v1` to get every 1.x release automatically. Within v1, inputs are only
-added, never removed or renamed. A breaking change ships as `v2`, and you move
-when you're ready. To review each update yourself, pin a
-[release tag](https://github.com/jumpstartsf/reusable-workflows/releases) or a
-commit SHA.
+Pin a [release](https://github.com/jumpstartsf/reusable-workflows/releases), such
+as `@v1.34.0`: a release never changes. Jumpstart's
+[managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/updates.md)
+opens a pull request each week that moves you to the newest one, and right away
+for a security fix. `@v1` works too, and takes every 1.x release by itself.
+
+Within v1, inputs are only added, never removed or renamed. A breaking change
+ships as `v2`, and you move when you're ready. Don't pin a commit: the AWS roles
+CI plans with accept only [release tags](docs/workflows.md#terraform-planyml).
 
 ## Documentation
 
