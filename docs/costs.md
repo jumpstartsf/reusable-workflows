@@ -34,12 +34,12 @@ which say what they cost and need themselves.
 | [`terraform-module-test`](workflows.md#terraform-module-testyml) | 3 | A repo of Terraform modules |
 | [`ci-scope`](workflows.md#ci-scopeyml) | 1, and it saves a whole CI run on each merge | Pull requests that must be up to date before they merge |
 | [`service-check`](workflows.md#service-checkyml) | 1 to 3 | A dev container, such as the [starter's](https://github.com/jumpstartsf/modules/blob/main/docs/dev-setup.md) |
-| [`container-build`](workflows.md#container-buildyml) | 3 for a small app, on arm64 | A Dockerfile |
+| [`container-build`](workflows.md#container-buildyml) | 3 for a small app, on arm64. About twice that for the build of `main` that finds a new system vulnerability | A Dockerfile |
 | [`ecs-deploy`](workflows.md#ecs-deployyml) | 5 to 15* | An image from `container-build`, and a running `aws-ecs-service`, which needs a network first |
 | [`worker-build`](workflows.md#worker-buildyml) | 2* | An app with `wrangler.jsonc` and `package-lock.json`, such as the starter's `samples/cloudflare` |
 | [`worker-deploy`](workflows.md#worker-deployyml) | 2* | A bundle from `worker-build`, the `cf-app` module, which needs `cf-account` first, and a Cloudflare key in each environment |
 | [`pages-deploy`](workflows.md#pages-deployyml) | 1* | A bundle your CI built, and a Cloudflare key in the environment |
-| [`image-rescan`](workflows.md#image-rescanyml) | 1 per service* | An image that `container-build` made on `main` |
+| [`image-rescan`](workflows.md#image-rescanyml) | 1 per service that `main` hasn't built in 24 hours* | An image that `container-build` made on `main` |
 | [`release-tag`](workflows.md#release-tagyml) | 1, or up to 30 while a deploy finishes* | A release GitHub App, with its key in the `release` environment |
 | [`release-hotfix`](workflows.md#release-hotfixyml) | 1* | An earlier release |
 | [`release-resolve`](workflows.md#release-resolveyml) | 1* | A release tag, and an image that `main` deployed to dev |

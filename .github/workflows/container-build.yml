@@ -5,11 +5,13 @@
 # The image is what the Dockerfile says, with one exception. When main would stop
 # deploying because a system package has a High or Critical vulnerability, and the
 # base image still hasn't got the fix, the build installs the fixed package on top
-# and warns. In the same run it works out the change to the Dockerfile that does
-# the same, and Jumpstart opens that as a pull request, so the code catches up.
+# and warns.
 #
-# Libraries need a new version in the service's lock file. When a build of main
-# finds a new one, security-fix works that out in the same run.
+# Each build of main also works out the fix for what it finds, and Jumpstart opens
+# it as a pull request. For a system package, it first builds again without the
+# layer cache. If the image still needs the fix, that is a change to the
+# Dockerfile. For a library, security-fix changes the lock file. What a build in the
+# last 24 hours already worked out isn't done again.
 #
 # Holds no cloud credentials.
 # Inputs and outputs: docs/workflows.md
@@ -99,7 +101,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       artifact: ${{ steps.names.outputs.artifact }}
-      digest: ${{ steps.patch.outputs.digest || steps.build.outputs.digest }}
+      digest: ${{ steps.patch.outputs.digest || steps.after.outputs.digest || steps.build.outputs.digest }}
       tag: ${{ steps.names.outputs.tag }}
       patched: ${{ steps.patch.outputs.patched }}
     steps:
@@ -172,23 +174,39 @@ jobs:
           path: ${{ runner.temp }}/seen
           key: image-seen-${{ inputs.service }}.none
           restore-keys: image-seen-${{ inputs.service }}.
+      # What the last build of main worked out a fix for.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.names.outputs.patch != ''
+        with:
+          path: ${{ runner.temp }}/worked-out
+          key: image-fix-${{ inputs.service }}.none
+          restore-keys: image-fix-${{ inputs.service }}.
 
-      # If this or the next step fails, the image stays as it was built, and the
-      # scan decides.
-      - name: System packages that would stop the deploy
-        id: overdue
+      # If this or a step up to the digest check fails, the image stays as it was
+      # built, and the scan decides.
+      - name: System packages with a fix
+        id: system
         if: steps.names.outputs.patch != ''
         continue-on-error: true
         timeout-minutes: 5
         env:
           FAIL_ON: ${{ inputs.scan_fail_on || 'HIGH' }}
           PATCH: ${{ steps.names.outputs.patch }}
+          FRESH: ${{ inputs.fresh }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
           CACHE: ${{ runner.temp }}/trivy-cache
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/patch"
           rm -rf "$work"
-          mkdir -p "$work" "$CACHE" "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/seen"
+          mkdir -p "$work" "$CACHE" "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/seen" "$RUNNER_TEMP/worked-out"
+          cat > "$work/system.sh" <<'SH'
+          # Lists the image's system packages with a fix: all of them for the pull
+          # request (report.json), and those that would stop the deploy
+          # (overdue.json).
+          set -euo pipefail
+          work="$RUNNER_TEMP/patch"
+          rm -rf "$work/built"
           trivy() {
             docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
               -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/image:/image:ro" -v "$RUNNER_TEMP/baseline:/baseline" -v "$work:/out" -v "$CACHE:/cache" -w /src \
@@ -202,35 +220,89 @@ jobs:
           if [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
             trivy sbom /baseline/sbom.cdx.json --ignore-unfixed --format json --output /out/main.json
           fi
-          for file in baseline/since.json seen/since.json; do
+          for file in baseline/since.json seen/since.json worked-out/fix.json; do
             [ -s "$RUNNER_TEMP/$file" ] || echo '{}' > "$RUNNER_TEMP/$file"
           done
           # The scan's rule: one that main's last image didn't have fails at once
           # (0), the others after 2 days (Critical) or 7 days (the rest).
-          jq --arg f "$FAIL_ON" --arg patch "$PATCH" --argjson now "$(date +%s)" --slurpfile main "$work/main.json" \
+          jq --arg f "$FAIL_ON" --argjson now "$(date +%s)" --slurpfile main "$work/main.json" \
             --slurpfile built "$RUNNER_TEMP/baseline/since.json" --slurpfile seen "$RUNNER_TEMP/seen/since.json" '
             {"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1} as $r
             | ([$main[0].Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] + ($built[0] | keys) | unique) as $known
             | .Results = [.Results[]? | .Vulnerabilities = [(.Vulnerabilities // [])[] | select(($r[.Severity] // 0) >= $r[$f])
                 | "\(.VulnerabilityID) \(.PkgName)" as $key
-                | .Since = (if $known | index($key) then ([$built[0][$key], $seen[0][$key]] | map(values) | min // $now) else 0 end)
-                | select($patch == "always" or .Since == 0 or .Since + (if .Severity == "CRITICAL" then 2 else 7 end) * 86400 <= $now)]]' \
+                | .Since = (if $known | index($key) then ([$built[0][$key], $seen[0][$key]] | map(values) | min // $now) else 0 end)]]' \
             "$work/image.json" > "$work/report.json"
-          count=$(jq '[.Results[].Vulnerabilities[]] | length' "$work/report.json")
-          echo "$count system package finding(s) would stop the deploy."
+          jq --arg patch "$PATCH" --argjson now "$(date +%s)" '.Results |= map(.Vulnerabilities |= map(select(
+            $patch == "always" or .Since == 0 or .Since + (if .Severity == "CRITICAL" then 2 else 7 end) * 86400 <= $now)))' \
+            "$work/report.json" > "$work/overdue.json"
+          jq --arg dockerfile "$(sha256sum < "$DOCKERFILE" | cut -d' ' -f1)" --argjson now "$(date +%s)" \
+            '{at: $now, dockerfile: $dockerfile, keys: ([.Results[].Vulnerabilities[] | "\(.VulnerabilityID) \(.PkgName)"] | unique)}' \
+            "$work/report.json" > "$work/fix.json"
+          count=$(jq '.keys | length' "$work/fix.json")
+          overdue=$(jq '[.Results[].Vulnerabilities[]] | length' "$work/overdue.json")
+          echo "$count system package finding(s) have a fix. $overdue would stop the deploy."
+          todo=false
           if [ "$count" -gt 0 ]; then
             mkdir "$work/built"
             tar -xf "$RUNNER_TEMP/image/image.tar" -C "$work/built"
-            echo "count=$count" >> "$GITHUB_OUTPUT"
+            # Not again when a build in the last 24 hours did it for these and the
+            # same Dockerfile. Its pull request is open, or someone closed it.
+            if [ "$PATCH" = always ] || [ "$FRESH" = true ] || ! jq -e --slurpfile last "$RUNNER_TEMP/worked-out/fix.json" \
+              '$last[0] as $l | $l.dockerfile == .dockerfile and $l.at + 86400 > .at and (.keys - $l.keys == [])' "$work/fix.json" > /dev/null; then
+              todo=true
+            fi
           else
             # Closes the pull request of an earlier build.
             jq -nc --arg commit "$GITHUB_SHA" '{version: 1, commit: $commit, groups: []}' > "$work/security-fix.json"
           fi
+          { echo "overdue=$overdue"; echo "todo=$todo"; } >> "$GITHUB_OUTPUT"
+          SH
+          bash "$work/system.sh"
+
+      # An older copy of a package can sit in the layer cache. Then this is the
+      # whole fix, and the code needs no change.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: again
+        if: steps.system.outputs.todo == 'true' && !inputs.fresh
+        continue-on-error: true
+        timeout-minutes: 15
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platform }}
+          build-args: ${{ inputs.build_args }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          provenance: false
+          push: false
+          outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/again/image.tar,name=${{ steps.names.outputs.local }}
+          pull: true
+          no-cache: true
+          cache-to: type=gha,scope=${{ inputs.service }},mode=max
+      - name: Use the build without the cache
+        id: after
+        if: steps.again.outcome == 'success' && steps.again.outputs.digest != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          FAIL_ON: ${{ inputs.scan_fail_on || 'HIGH' }}
+          PATCH: ${{ steps.names.outputs.patch }}
+          FRESH: ${{ inputs.fresh }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          DIGEST: ${{ steps.again.outputs.digest }}
+          CACHE: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          mv "$RUNNER_TEMP/again/image.tar" "$RUNNER_TEMP/image/image.tar"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          bash "$RUNNER_TEMP/patch/system.sh"
 
       # Replaces the archive only once the patched image is complete.
       - name: Patch system packages
         id: patch
-        if: steps.overdue.outputs.count != '' && steps.names.outputs.patch != 'never'
+        if: (steps.after.outputs.overdue || steps.system.outputs.overdue) > 0 && steps.names.outputs.patch != 'never'
         continue-on-error: true
         timeout-minutes: 15
         env:
@@ -254,7 +326,7 @@ jobs:
           tar -xzf "$work/copa.tar.gz" -C "$work" copa
 
           patch() {
-            "$work/copa" patch --input-oci-layout "$work/built" --report "$work/report.json" --oci-dir "$work/patched" \
+            "$work/copa" patch --input-oci-layout "$work/built" --report "$work/overdue.json" --oci-dir "$work/patched" \
               --tag "docker.io/$LOCAL" --compression gzip --addr "buildx://$BUILDER" --progress plain --timeout 5m "$@"
           }
           # One package that won't install doesn't hold back the others.
@@ -264,7 +336,7 @@ jobs:
           # isn't only its Dockerfile.
           echo "FROM image" > "$work/context/Dockerfile"
           docker buildx build --builder "$BUILDER" --platform "$PLATFORM" --provenance=false --metadata-file "$work/built.json" \
-            --label "jumpstart.patched=$(jq -r '[.Results[].Vulnerabilities[].PkgName] | unique | join(" ")' "$work/report.json")" \
+            --label "jumpstart.patched=$(jq -r '[.Results[].Vulnerabilities[].PkgName] | unique | join(" ")' "$work/overdue.json")" \
             --build-context "image=oci-layout://$work/patched@$(jq -re '.manifests[0].digest' "$work/patched/index.json")" \
             --output "type=docker,oci-mediatypes=true,dest=$work/image.tar,name=$LOCAL" "$work/context"
           digest=$(jq -re '."containerimage.digest"' "$work/built.json")
@@ -272,7 +344,7 @@ jobs:
             "$TRIVY_IMAGE" image --input /work/image.tar --scanners vuln --pkg-types os --ignore-unfixed \
             --format json --output /work/left.json --cache-dir /cache --quiet
           jq --slurpfile left "$work/left.json" '[$left[0].Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] as $left
-            | [.Results[].Vulnerabilities[] | select("\(.VulnerabilityID) \(.PkgName)" | IN($left[]) | not)]' "$work/report.json" > "$work/fixed.json"
+            | [.Results[].Vulnerabilities[] | select("\(.VulnerabilityID) \(.PkgName)" | IN($left[]) | not)]' "$work/overdue.json" > "$work/fixed.json"
           count=$(jq length "$work/fixed.json")
           [ "$count" -gt 0 ] || { echo "::warning::Copacetic fixed nothing."; exit 1; }
           {
@@ -293,9 +365,10 @@ jobs:
           cat "$work/summary.md" >> "$GITHUB_STEP_SUMMARY"
           echo "::warning title=$SERVICE was patched in the build::The base image still lacks the fix for $count High or Critical finding(s), so the build installed the fixed system packages. The job summary lists them."
 
-      # The same fix as a change to the Dockerfile, for a pull request.
+      # As a change to the Dockerfile, for a pull request.
       - name: Fix for the Dockerfile
-        if: steps.overdue.outputs.count != ''
+        id: dockerfile
+        if: (steps.after.outputs.todo || steps.system.outputs.todo) == 'true'
         continue-on-error: true
         timeout-minutes: 10
         env:
@@ -439,15 +512,16 @@ jobs:
               order = lambda r: (r["severity"] != "CRITICAL", r["package"], r["id"])
               fixed = sorted((row(k) for k in wanted if k not in best_left), key=order)
               text = "\n".join(best or []) + "\n"
+              # Only when the build without the cache failed.
               has_it = best and text.split() == now.split()
               (WORK / "security-fix.json").write_text(json.dumps({"version": 1, "commit": os.environ["GITHUB_SHA"], "groups": [] if has_it else [
                   {"lock": str(PATH), "fixed": fixed, "left": sorted((row(k) for k in best_left), key=order),
                    "files": {str(PATH): base64.b64encode(text.encode()).decode()} if fixed else {}}]}))
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
                   if has_it:
-                      f.write(f"## Your Dockerfile already has this fix\n\nThe build used an older copy of it from the layer cache. A build with `fresh` installs the fixed packages.\n")
+                      f.write(f"## Your Dockerfile already has this fix\n\nThe build used an older copy of it from the layer cache. The next build without it installs the fixed packages.\n")
                   elif fixed:
-                      f.write(f"## The same fix for your Dockerfile\n\nWith this `{PATH}`, the image has the fixed packages without help from the build. "
+                      f.write(f"## A fix for your Dockerfile\n\nWith this `{PATH}`, the image has the fixed system packages. "
                               "It was tried on this image. If Jumpstart looks after this repo, it opens the pull request.\n\n"
                               f"```dockerfile\n{text}```\n")
                   else:
@@ -467,10 +541,24 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
           overwrite: true
+      - name: Remember what was worked out
+        id: remember
+        if: steps.names.outputs.patch != '' && steps.names.outputs.patch != 'always'
+        run: |
+          # No security-fix.json: there was nothing new, or it failed and the next
+          # build tries again.
+          if [ ! -s "$RUNNER_TEMP/patch/security-fix.json" ]; then exit 0; fi
+          cp "$RUNNER_TEMP/patch/fix.json" "$RUNNER_TEMP/worked-out/fix.json"
+          echo "saved=true" >> "$GITHUB_OUTPUT"
+      - if: steps.remember.outputs.saved == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worked-out
+          key: image-fix-${{ inputs.service }}.${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Check the digest
         env:
-          DIGEST: ${{ steps.patch.outputs.digest || steps.build.outputs.digest }}
+          DIGEST: ${{ steps.patch.outputs.digest || steps.after.outputs.digest || steps.build.outputs.digest }}
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::The build reported no image digest."; exit 1; }
@@ -691,6 +779,7 @@ jobs:
           if [ ! -s "$OUT/sbom.cdx.json" ] || [ ! -s "$OUT/since.json" ]; then exit 0; fi
           mkdir -p "$BASELINE"
           cp "$OUT/sbom.cdx.json" "$OUT/since.json" "$BASELINE/"
+          date +%s > "$BASELINE/built-at"   # for image-rescan
           echo "saved=true" >> "$GITHUB_OUTPUT"
       - if: always() && steps.keep.outputs.saved == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

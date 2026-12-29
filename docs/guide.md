@@ -82,10 +82,11 @@ Cutting releases, hotfixes and rollbacks:
 - **`main` gets time for new ones.** One published since its last build is a
   warning for 2 days (Critical) or 7 days (High), then fails. One that a change
   added fails at once.
-- **A system package can't stop `main`.** The daily `image-rescan` rebuilds on the
-  newest base image. If that still lacks the fix when the days run out,
-  `container-build` installs the fixed package on top of the image and warns. The same
-  run works out the change to your Dockerfile, and Jumpstart opens it as a pull request.
+- **Every build of `main` works out the fix for what it finds.** For a system package,
+  that is a build without the cache or a change to your Dockerfile. Jumpstart opens the
+  change as a pull request within 5 minutes.
+- **A system package can't stop `main`.** If the fix isn't merged when the days run out,
+  `container-build` installs the fixed package on top of the image and warns.
 - **`security-fix` works out the update for a library.** Run it every few hours. A build
   of `main` also runs it when its scan finds a new one. It updates the lock file, checks that the vulnerability is gone, and leaves the result
   for Jumpstart, which opens the pull request. It holds no key that can write.
@@ -93,7 +94,8 @@ Cutting releases, hotfixes and rollbacks:
   High or Critical vulnerability gets the labels `High Priority` and `Security`,
   whoever opened it.
 - **Vulnerabilities with no fix yet aren't reported.**
-- **`image-rescan` watches between builds.** It rebuilds an image when an
+- **`image-rescan` watches between builds.** Every day it checks each image that `main`
+  hasn't built in the last 24 hours. It rebuilds an image when an
   updated system package fixes the problem, and tells you when a library needs
   a new version, and by when.
 - **To accept a finding**, put `#trivy:ignore:<check>` above the resource with
