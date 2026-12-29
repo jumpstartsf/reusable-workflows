@@ -110,7 +110,9 @@ The first comment is one report for every stack, in plain words:
 ⚠️ marks admin rights, public access, lost protections, deletions and what would
 stop working. Each stack that changes is also planned on the base branch, so work that was merged earlier
 and isn't applied yet is folded at the end instead of counted. Values Terraform
-marks as sensitive are never shown. The report is there to help a review, not to
+marks as sensitive are never shown: the report says that one changes, and names
+the variable when it is one of a site's or function's. GitHub doesn't show a
+read-only app who may bypass a ruleset, so those come from the last apply. The report is there to help a review, not to
 replace it: some policies are only known after the apply, and it says which.
 
 With `existing_setup: true` in `jumpstart.yaml`, the report starts with **Your
@@ -126,7 +128,8 @@ policies and StackSets that stop applying when the account changes units. The
 plan job reads this with its read-only role in that account, from CloudTrail, IAM
 and Cost Explorer (one request, $0.01 a run).
 
-The full plan of each changed stack follows in a comment of its own.
+The full plan of each changed stack follows in a comment of its own. One too
+long for a comment is cut, and says so; the run has all of it.
 
 **What a plan may run.** A plan runs a pull request's code before anyone has approved
 it, with read access to your accounts. So before it signs in to anything:
@@ -185,7 +188,7 @@ something until a person allows it. With `existing_setup: true` in
 `jumpstart.yaml`, it also stops when taking over something the client already
 had would remove part of it: a setting cleared or switched off, an entry dropped
 from a list, or a lower role. A plan that would lock CI out of its own AWS role
-always stops.
+always stops, and so does one it can't read to check.
 
 | Input | Default | Notes |
 | --- | --- | --- |
@@ -775,8 +778,8 @@ Permissions: `contents: read`, `pull-requests: write`.
 ### jumpstart-report.yml
 
 Writes a nightly status report: Google users and 2-Step Verification,
-Cloudflare zones, tunnels, sites and apps, and the SOC 2 grades of
-`jumpstart.yaml`. Kept as the artifact `jumpstart-report` for 14 days, which
+Cloudflare zones, tunnels, sites (with the latest production deploy, failed or
+not) and apps, and the SOC 2 grades of `jumpstart.yaml`. Kept as the artifact `jumpstart-report` for 14 days, which
 Jumpstart's app and console show.
 
 | Input | Default | Notes |
@@ -879,7 +882,8 @@ It runs after the night's plans and looks for two things:
 
 Both go in one GitHub issue, labelled `infra-drift` and assigned to
 `drift.notify`, with who did it where CloudTrail knows. New findings add a
-comment. The issue closes by itself when nothing is left.
+comment, once: the workflow remembers what it told, also from a night that
+failed. The issue closes by itself when nothing is left.
 
 ```yaml
 jobs:
