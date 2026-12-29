@@ -1,0 +1,24 @@
+name: Bug report
+description: Something doesn't work the way the docs say
+labels: [bug]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Workflow and version
+      placeholder: container-build, v1.40.0
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, and what you got instead. Include the error, without account IDs, emails or secrets.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Settings that show it
+      description: The part of your workflow file that calls it.
+      render: yaml
