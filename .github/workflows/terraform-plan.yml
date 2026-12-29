@@ -459,6 +459,9 @@ jobs:
           while sleep 120; do renew "$1" || true; done
           EOS
           bash "$dir/renew.sh" "$dir/token" once
+          # What the role checks: the run, and the workflow it is in. No secrets.
+          claims=$(jq -Rr 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | "\(.sub) from \(.job_workflow_ref)"' "$dir/token")
+          echo "Signing in to $ROLE_NAME as $claims"
           nohup bash "$dir/renew.sh" "$dir/token" > /dev/null 2>&1 &
           {
             echo "AWS_ROLE_ARN=$ROLE_ARN"
@@ -470,7 +473,10 @@ jobs:
             echo "TF_VAR_oidc_token_file=$dir/token"
           } >> "$GITHUB_ENV"
           AWS_ROLE_ARN="$ROLE_ARN" AWS_WEB_IDENTITY_TOKEN_FILE="$dir/token" AWS_ROLE_SESSION_NAME=check \
-            aws sts get-caller-identity --query Arn --output text
+            aws sts get-caller-identity --query Arn --output text || {
+            echo "::error title=AWS sign-in failed::$ROLE_NAME didn't accept $claims. It takes pull requests and main of the repo in ci.repo, only from the workflows in ci.plan_workflows (jumpstart.yaml), which means Jumpstart's own at a release tag such as @v1."
+            exit 1
+          }
 
       - name: Google sign-in (identity stack only)
         if: inputs.gcp_workload_identity_provider != '' && contains(matrix.stack, 'identity')

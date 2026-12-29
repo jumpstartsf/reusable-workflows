@@ -142,6 +142,12 @@ it, with read access to your accounts. So before it signs in to anything:
 - A repo that holds Terraform's own folders (`.terraform`, `terraform.d`) or an AWS
   config file with `credential_process` isn't planned.
 
+The AWS roles also check where the plan runs: they accept only Jumpstart's plan and drift
+workflows, called at a release tag such as `@v1`. A workflow someone adds in a pull
+request can't use them, and neither can a call pinned to a commit, because GitHub also
+finds the commits of anyone's fork there. `ci.plan_workflows` in `jumpstart.yaml` lists
+other workflows, for a client that runs copies.
+
 This doesn't stop a person who can push to the repo from reading what the plan's roles
 can read. Give write access only to people you trust with that.
 
