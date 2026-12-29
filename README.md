@@ -1,33 +1,21 @@
-# Reusable workflows
+<img src=".github/assets/logo.svg" width="56" alt="">
 
-GitHub Actions workflows that plan and apply Terraform, build and deploy
-containers, cut releases, review access and collect audit evidence. They are
-the CI/CD behind [Jumpstart](https://github.com/jumpstartsf), a secure AWS,
-GitHub, Google Workspace and Cloudflare foundation for startups.
+# Jumpstart workflows
 
-Your repo keeps a few short files that say when to run and with which values.
-The steps live here, so fixes and security updates reach you on your next run.
+**CI/CD that's safe by default, in a few lines of YAML.**
 
-## What you can use them for
+[![Release](https://img.shields.io/github/v/release/jumpstartsf/reusable-workflows?label=release&color=2f5bd3)](https://github.com/jumpstartsf/reusable-workflows/releases)
+[![Checks](https://github.com/jumpstartsf/reusable-workflows/actions/workflows/lint.yml/badge.svg?branch=main)](https://github.com/jumpstartsf/reusable-workflows/actions/workflows/lint.yml)
+[![License](https://img.shields.io/badge/license-Elastic--2.0-5c6470)](LICENSE)
 
-- **Safe infrastructure changes.** See every Terraform plan on the pull
-  request, apply on merge, and hear about drift overnight. Nothing is
-  destroyed without a person saying so.
-- **Build once, deploy everywhere.** Build an image one time, test and scan
-  it, and run that exact image in every environment.
-- **Reviewed production releases.** Production changes only through a version
-  tag that comes from an approved pull request. An emergency fix takes a
-  shorter path with the same approval.
-- **Time-boxed access.** Check that the right people approved each access
-  grant, and clean up the expired ones.
-- **Security scanning.** Catch leaked secrets, vulnerable packages and unsafe
-  Terraform before they merge.
-- **SOC 2 evidence.** Keep a nightly, tamper-proof record of access and
-  changes, and export it for your auditor.
+[Website](https://app.sundeepbath.com) · [Guide](docs/guide.md) · [Reference](docs/workflows.md) · [Costs](docs/costs.md) · [Modules](https://github.com/jumpstartsf/modules)
+
+GitHub Actions workflows that plan Terraform, build and deploy your apps, cut releases and review
+access. Your repo keeps a few short files that say when to run. The steps live here.
 
 ## Quick start
 
-Two workflows that work in any repo, with no cloud account:
+Scan every pull request for leaked secrets. It works in any repo, with no cloud account:
 
 ```yaml
 # .github/workflows/secrets.yml
@@ -42,6 +30,8 @@ jobs:
   secrets:
     uses: jumpstartsf/reusable-workflows/.github/workflows/secret-scan.yml@v1
 ```
+
+Build, test and scan a container:
 
 ```yaml
 # .github/workflows/build.yml
@@ -59,21 +49,27 @@ jobs:
       test_command: docker run --rm "$IMAGE" npm test
 ```
 
-`container-build` builds for arm64 by default; its `runner` and `platform`
-inputs change that.
+It builds for arm64 unless you set `runner` and `platform`.
 
-The Terraform, deploy and access workflows expect an AWS organization set up
-with the [Jumpstart modules](https://github.com/jumpstartsf/modules). That
-repo's [starter](https://github.com/jumpstartsf/modules/tree/main/starter/.github/workflows)
-has a ready-made caller for each of them.
+The Terraform, deploy and access workflows need an AWS organization set up with the
+[Jumpstart modules](https://github.com/jumpstartsf/modules). The
+[starter](https://github.com/jumpstartsf/starter) has a ready-made file for each of them.
+
+## Why use them
+
+- **See every change first.** Each pull request says what Terraform will add, change or delete, and who gains access.
+- **Nothing is destroyed by accident.** A plan that deletes something waits for a person.
+- **Build once, deploy everywhere.** Production runs the exact image you tested.
+- **No stored cloud keys.** AWS and Google sign-in uses GitHub OIDC.
+- **Pull requests only read.** Write access exists only in protected GitHub environments.
+- **Pinned dependencies.** Actions are pinned to a commit, and scanners to a digest or checksum.
 
 ## The workflows
 
-Every input, secret and permission is in [docs/workflows.md](docs/workflows.md).
-What each one costs in GitHub minutes, and what it needs first, is in
-[docs/costs.md](docs/costs.md).
+Each name links to its inputs, secrets and permissions. [Costs](docs/costs.md) says what each one
+uses in GitHub minutes, and what it needs first.
 
-**Infrastructure**
+### Infrastructure
 
 | Workflow | What it does |
 | --- | --- |
@@ -81,7 +77,7 @@ What each one costs in GitHub minutes, and what it needs first, is in
 | [`terraform-apply`](docs/workflows.md#terraform-applyyml) | Applies the stacks in order after a merge or a release, and stops before destroying anything |
 | [`terraform-module-test`](docs/workflows.md#terraform-module-testyml) | Formats, validates, tests and scans a repo of Terraform modules |
 
-**Services**
+### Services
 
 | Workflow | What it does |
 | --- | --- |
@@ -94,7 +90,7 @@ What each one costs in GitHub minutes, and what it needs first, is in
 | [`pages-deploy`](docs/workflows.md#pages-deployyml) | Puts the site CI built on a pull request on Cloudflare Pages, without building it again |
 | [`image-rescan`](docs/workflows.md#image-rescanyml) | Checks images that `main` hasn't built in the last 24 hours for new vulnerabilities, and rebuilds the ones a rebuild fixes |
 
-**Releases**
+### Releases
 
 | Workflow | What it does |
 | --- | --- |
@@ -103,7 +99,7 @@ What each one costs in GitHub minutes, and what it needs first, is in
 | [`release-resolve`](docs/workflows.md#release-resolveyml) | Finds the already-tested image a release should deploy |
 | [`semver-release`](docs/workflows.md#semver-releaseyml) | Versions and releases a library repo on every merge |
 
-**Access and security**
+### Access and security
 
 | Workflow | What it does |
 | --- | --- |
@@ -115,61 +111,38 @@ What each one costs in GitHub minutes, and what it needs first, is in
 | [`security-fix`](docs/workflows.md#security-fixyml) | Works out the update for libraries with a High or Critical vulnerability, which Jumpstart opens as a pull request |
 | [`security-label`](docs/workflows.md#security-labelyml) | Labels a pull request that fixes a High or Critical vulnerability |
 
-**Reporting and upkeep**
+### Reporting and upkeep
 
 | Workflow | What it does |
 | --- | --- |
 | [`jumpstart-report`](docs/workflows.md#jumpstart-reportyml) | Writes a nightly status report on Google, Cloudflare and SOC 2 |
-| [`jumpstart-evidence`](docs/workflows.md#jumpstart-evidenceyml) | Saves a nightly SOC 2 evidence snapshot that nobody can change |
+| [`jumpstart-evidence`](docs/workflows.md#jumpstart-evidenceyml) | Saves a nightly SOC 2 evidence snapshot in locked storage |
 | [`jumpstart-evidence-export`](docs/workflows.md#jumpstart-evidence-exportyml) | Exports that evidence for an auditor, by date range |
 | [`drift-report`](docs/workflows.md#drift-reportyml) | Opens a GitHub issue when something was changed outside Terraform or isn't managed by it |
 | [`sandbox-cleanup`](docs/workflows.md#sandbox-cleanupyml) | Deletes old resources in people's AWS sandbox accounts, after a warning |
 | [`runner-fallback`](docs/workflows.md#runner-fallbackyml) | Moves waiting jobs to GitHub's runners when your own machines are busy or off |
 
-The [`skills/`](skills/) folder holds instructions for AI agents. Some of these
-workflows run one, and you can run
-[`dev-setup`](skills/README.md#give-your-app-a-dev-container) yourself to give
-your app a dev container.
-
-## Security
-
-- **No stored cloud keys.** AWS and Google sign-in uses GitHub OIDC.
-- **Pull requests only read.** Write credentials exist only in protected
-  GitHub environments, and pull requests from forks are skipped.
-- **Builds and scans hold no credentials.**
-- **Destroying needs a person**, and so does releasing to production.
-- **Pinned dependencies.** Actions are pinned to a commit, and scanners to a
-  digest or checksum.
-
-More in [the guide](docs/guide.md). To report a vulnerability, see
-[SECURITY.md](SECURITY.md).
+There are also [skills for AI agents](skills/README.md), such as one that
+[gives your app a dev container](skills/README.md#give-your-app-a-dev-container).
 
 ## Versions
 
-Pin a [release](https://github.com/jumpstartsf/reusable-workflows/releases), such
-as `@v1.34.0`: a release never changes. Jumpstart's
-[managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/updates.md)
-opens a pull request each week that moves you to the newest one, and right away
-for a security fix. `@v1` works too, and takes every 1.x release by itself.
+Pin an exact [release](https://github.com/jumpstartsf/reusable-workflows/releases), such as
+`@v1.40.0`. A release never changes. `@v1` takes every 1.x release by itself. Inputs are never removed
+or renamed within v1. A breaking change ships as `v2`, and you choose when to move.
+[How updates reach you](https://github.com/jumpstartsf/modules/blob/main/docs/updates.md).
 
-Within v1, inputs are only added, never removed or renamed. A breaking change
-ships as `v2`, and you move when you're ready. Don't pin a commit: the AWS roles
-CI plans with accept only [release tags](docs/workflows.md#terraform-planyml).
+Don't pin a commit: the AWS roles that CI plans with accept only
+[release tags](docs/workflows.md#terraform-planyml).
 
-## Documentation
+## Contributing and support
 
-- [Guide](docs/guide.md): how sign-in, releases, scanning and cancelling work,
-  and what to do when a stack stays locked
-- [Workflow reference](docs/workflows.md): inputs, outputs, secrets and
-  permissions
-- [Costs and what comes first](docs/costs.md): GitHub minutes, and what each
-  workflow needs before it works
-- [Changelog](CHANGELOG.md)
-- [AGENTS.md](AGENTS.md): for changing the workflows in this repo
+- **Found a bug, or have an idea?** [Open an issue](https://github.com/jumpstartsf/reusable-workflows/issues/new/choose).
+- **Found a vulnerability?** [Report it privately](SECURITY.md).
+- **Changing a workflow?** Read [AGENTS.md](AGENTS.md), for people and agents alike.
 
 ## License
 
-[Elastic License 2.0](LICENSE). Jumpstart clients, and anyone else, may use,
-copy and modify this code, including to run their own infrastructure. You may
-not offer it to others as a hosted or managed service, or remove or work
+[Elastic License 2.0](LICENSE). Use, copy and change this code, including to run your own
+infrastructure. You may not offer it to others as a hosted or managed service, or remove or work
 around its license notices.
