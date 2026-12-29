@@ -535,16 +535,35 @@ Your build job uploads an artifact with one file, `site.tar.gz`, that holds:
 | `environment` | `dev` | The GitHub environment with the key. Let only the default branch use it |
 | `run_id` | `""` | [ci-scope](#ci-scopeyml)'s `run`: the pull request's run that built the bundle. Empty uses this run's |
 | `artifact` | `site` | |
+| `gate` | `""` | Address of a service that [keeps the key](#keeping-the-key-out-of-the-repo), such as `https://gate.acme.workers.dev` |
 | `health_check` | `/` | Must answer 200 on the new upload |
 
 | Secret | Notes |
 | --- | --- |
-| `CLOUDFLARE_PAGES_TOKEN` | Cloudflare Pages Edit on the account, and nothing else. Cloudflare can't limit it to one project |
+| `CLOUDFLARE_PAGES_TOKEN` | Cloudflare Pages Edit on the account, and nothing else. Cloudflare can't limit it to one project. Not used with `gate` |
 
 Output: `url`, the address of this upload.
 
-Permissions: `contents: read`, `actions: read` (to fetch the bundle). Turn off Cloudflare's own
-builds of the project's production branch, or every merge is built there again.
+Permissions: `contents: read`, `actions: read` (to fetch the bundle), and `id-token: write`
+with `gate`. The job gets what you give the calling job, so give it no more. Turn off
+Cloudflare's own builds of the project's production branch, or every merge is built there again.
+
+#### Keeping the key out of the repo
+
+A Pages key works on every Pages project in the account. When a repo should change only
+one of them, a small Worker can keep the key and pass on only the calls that repo may make.
+Give its address as `gate`, and no secret.
+
+The job then signs in with GitHub's OIDC token, made for that address (its `aud`), and
+wrangler calls `<gate>/client/v4` instead of Cloudflare's API. The Worker checks the
+token's signature, `repository`, `ref`, `environment` and `job_workflow_ref` (a release of
+this workflow), and passes on:
+
+- `GET /accounts/<id>/pages/projects/<project>`, and under it `GET /upload-token`,
+  `POST /deployments`, `GET /deployments/<id>` and `GET /deployments/<id>/history/logs`,
+  with the key;
+- `POST /pages/assets/check-missing`, `/upload` and `/upsert-hashes`, as they are: they
+  carry the pass from `upload-token`.
 
 ### image-rescan.yml
 
