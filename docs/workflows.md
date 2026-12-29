@@ -1017,7 +1017,7 @@ Permissions: `contents: read`, `id-token: write`, `issues: write`.
 ### runner-fallback.yml
 
 Moves a run to GitHub's runners when none of your own machines has taken its
-jobs. Jumpstart's monitoring starts it after 5 minutes. Jobs that finished keep
+jobs. Jumpstart's monitoring starts it after 5 minutes, or 1 when none is online. Jobs that finished keep
 their result, and running jobs are never interrupted.
 
 | Input | Default | Notes |
