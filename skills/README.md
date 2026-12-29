@@ -5,7 +5,8 @@ Instructions for AI agents.
 - [`jumpstart-access-request`](jumpstart-access-request/SKILL.md): turns a
   request from Jumpstart's access portal into a pull request that adds one
   access grant. The agent only prepares the change; people approve it. The
-  access workflows run it.
+  [`access-request`](../docs/workflows.md#access-requestyml) workflow now does
+  this with no AI model or key, so use that instead.
 - [`dev-setup`](dev-setup/SKILL.md): reads an app's repo and gives it a dev
   container of its own, then proves that a fresh clone builds, starts and runs
   its tests. You run it yourself.

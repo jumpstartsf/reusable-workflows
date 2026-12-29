@@ -29,7 +29,7 @@ on:
         type: string
         default: release
       runner:
-        description: Runner label for this workflow's job. The JUMPSTART_RUNNERS repository variable, when set, overrides it (docs/workflows.md, "Runner classes").
+        description: Runner label for this workflow's job. The JUMPSTART_RUNNERS repository variables don't change it, because this job holds the release app's key.
         type: string
         default: ubuntu-24.04
     # RELEASE_APP_PRIVATE_KEY is read from the environment above. Declaring it
@@ -48,7 +48,9 @@ permissions:
 jobs:
   release:
     name: Release
-    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    # Not a machine from the JUMPSTART_RUNNERS variables, which anyone who can push
+    # can edit: this job holds the release app's key.
+    runs-on: ${{ format(inputs.runner, github.run_id, github.run_attempt) }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     concurrency:

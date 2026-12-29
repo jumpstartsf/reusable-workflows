@@ -443,8 +443,9 @@ jobs:
     if: needs.stacks.outputs.list != '[]'
     # Only a pull request's plans may run on the plan class, which can be
     # someone's own machine: a run on main can also sign in to Google, which has
-    # no read-only sign-in.
-    runs-on: ${{ format(github.event_name == 'pull_request' && fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').plan || fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    # no read-only sign-in. With Google, a run on main doesn't take its machine
+    # from a variable at all, because anyone who can push can edit those.
+    runs-on: ${{ format(github.event_name == 'pull_request' && fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').plan || (github.event_name == 'pull_request' || inputs.gcp_workload_identity_provider == '') && fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read

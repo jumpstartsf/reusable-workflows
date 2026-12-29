@@ -2,7 +2,9 @@
 # the access policy names.
 #
 # pr    on a pull request: the grants it adds or changes need approval from
-#       the teams their rule names. The person getting access never counts.
+#       the teams their rule names. Anything else that can give access, such as
+#       a new person or team, the access matrix, a stack's code or a workflow,
+#       needs an admin's. The person getting access never counts.
 # main  before an apply: every active grant must come from an approved pull
 #       request. Also reports whether the push changed only access.
 #
@@ -15,7 +17,7 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: pr (check this PR's grants) or main (check every active grant before apply).
+        description: pr (check this PR's grants, and everything else in it that can give access) or main (check every active grant before apply).
         type: string
         default: pr
       infra_dir:
@@ -67,6 +69,7 @@ jobs:
       REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BEFORE: ${{ github.event.before }}
@@ -100,6 +103,7 @@ jobs:
             splice BASE HEAD OUT   write BASE with its grants block replaced by HEAD's
             scope BEFORE AFTER     print true if only grants and people differ
             check                  check approvals; env MODE=pr|main
+
           Grants are one flow-style line each under the top-level grants key, so each
           line is one grant and git blame of a line names the change that made it."""
           import json, os, re, subprocess, sys, urllib.request
@@ -182,12 +186,17 @@ jobs:
                   page += 1
 
 
-          def approvals(repo, number, head_sha):
-              """Logins (lowercase) whose latest review approves head_sha."""
+          def approvals(repo, number, head_sha, author=None):
+              """Logins (lowercase) whose latest review approves head_sha. GitHub lets no one
+              approve their own pull request, so the author, when passed, can comment
+              "approve access" in a review of that commit instead."""
               latest = {}
               for r in api(f"repos/{repo}/pulls/{number}/reviews"):
                   if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and r.get("user"):
                       latest[r["user"]["login"].lower()] = r
+                  elif author and r.get("state") == "COMMENTED" and r.get("user") and r["user"]["login"].lower() == author:
+                      if (r.get("body") or "").strip().lower().startswith("approve access"):
+                          latest[author] = {**r, "state": "APPROVED"}
               return {u for u, r in latest.items() if r["state"] == "APPROVED" and r.get("commit_id") == head_sha}
 
 
@@ -210,14 +219,92 @@ jobs:
               return f"{g['approvals']} from {teams}, not the grantee"
 
 
+          # Settings that describe workloads and give no one access. Any other key, one
+          # added later included, needs an admin.
+          ORDINARY = {"services", "databases", "caches", "sites", "tunnels", "golden_paths", "network", "tags"}
+          # Docs, and the quarterly access review's own files.
+          NOTES = re.compile(r"(\.md|/\d{4}-q[1-4]\.json)$")
+          PERSONAL = {"email", "given_name", "family_name", "sandbox", "status"}
+
+
+          def people_reasons(before, after):
+              """What gives someone more, and who that is. Taking access away needs no one."""
+              reasons, who = [], set()
+              old = {str(p.get("email", "")).lower(): p for p in before or []}
+              new = {str(p.get("email", "")).lower(): p for p in after or []}
+              if len(new) != len(after or []):
+                  reasons.append("lists a person twice")
+              for email, p in new.items():
+                  was = old.get(email)
+                  if p == was or str(p.get("status", "active")) != "active":
+                      continue
+                  if was is None:
+                      why = ["adds"]
+                  elif str(was.get("status", "active")) != "active":
+                      why = ["reactivates"]
+                  else:
+                      why = []
+                      teams = [t for t in p.get("teams") or [] if t not in (was.get("teams") or [])]
+                      if teams:
+                          why.append(f"adds to {', '.join(f'team-{t}' for t in teams)}:")
+                      if p.get("github") and p.get("github") != was.get("github"):
+                          why.append("changes the GitHub account of")
+                      why += [f"changes `{k}` of" for k in sorted({*p, *was} - PERSONAL - {"teams", "github"}) if p.get(k) != was.get(k)]
+                  if why:
+                      who.add(email)
+                      reasons += [f"{w} `{email}`" for w in why]
+              return reasons, who
+
+
+          def admin_reasons(work, infra, config):
+              """Why this pull request needs an admin, and the people it gives more."""
+              before, after = (json.load(open(f"{work}/{n}.json")) or {} for n in ("before", "after"))
+              reasons, who = [], set()
+              for k in sorted({*before, *after}):
+                  if before.get(k) == after.get(k) or k in ORDINARY or k == "grants":
+                      continue
+                  if k == "people":
+                      reasons, who = people_reasons(before.get(k), after.get(k))
+                  else:
+                      reasons.append(f"changes `{k}`")
+              files = []
+              for path in open(f"{work}/files", encoding="utf-8").read().split("\0"):
+                  if path.startswith(".github/") or path in ("CODEOWNERS", "docs/CODEOWNERS"):
+                      files.append(path)
+                  elif path.startswith(f"{infra}/") and path != config and not NOTES.search(path):
+                      files.append(path)
+              if files:
+                  shown = ", ".join("`" + f.replace("`", "'") + "`" for f in files[:5]) + (f" and {len(files) - 5} more" if len(files) > 5 else "")
+                  reasons.append(f"changes {shown}")
+              return reasons, who
+
+
+          def admin_row(reasons, who):
+              """The table row for the admin approval, and whether it is there."""
+              work = os.environ["WORK"]
+              rendered = json.load(open(f"{work}/access.json"))
+              admins = {l.lower() for l in rendered["admins"]}
+              what = " ".join("; ".join(reasons).replace("|", "/").split())
+              if not admins:
+                  print("::warning::No admin in jumpstart.yaml on the base branch has a GitHub username, so nobody can approve this yet.")
+                  return (what, "an admin", "no admin has a GitHub username yet", "⚠️"), True, ""
+              emails = {l.lower(): e for l, e in rendered["logins"].items()}
+              able = {l for l in admins if emails.get(l) not in who} or admins
+              author = os.environ["PR_AUTHOR"].lower()
+              alone = able == {author}
+              got = sorted(approvals(os.environ["REPO"], os.environ["PR_NUMBER"], os.environ["HEAD_SHA"], author if alone else None) & able)
+              hint = f"You are the only admin who can approve this, {author}: submit a review of the latest commit that says `approve access`." if alone else ""
+              return (what, f"1 from {', '.join(sorted(able))}", ", ".join(got) or "nobody yet", "✅" if got else "⏳"), bool(got), "" if got else hint
+
+
           def check():
               mode, work, repo = os.environ["MODE"], os.environ["WORK"], os.environ["REPO"]
-              access = json.load(open(f"{work}/access.json"))["grants"]
-              rows, failed = [], False
+              access = json.load(open(f"{work}/access.json"))["access"]["grants"]
+              rows, failed, hint = [], False, ""
 
               if mode == "pr":
                   base_path = f"{work}/base_access.json"
-                  base = {key(g) for g in json.load(open(base_path))["grants"]} if os.path.exists(base_path) else set()
+                  base = {key(g) for g in json.load(open(base_path))["access"]["grants"]} if os.path.exists(base_path) else set()
                   todo = [g for g in access if key(g) not in base and g["active"]]
                   if todo:
                       approved = approvals(repo, os.environ["PR_NUMBER"], os.environ["HEAD_SHA"])
@@ -225,8 +312,13 @@ jobs:
                       ok, got = verdict(g, approved)
                       failed |= not ok
                       rows.append((name(g), needs(g), ", ".join(got) or "nobody yet", "✅" if ok else "⏳"))
-                  title = "Grants this PR adds or changes"
-                  empty = "This PR adds or changes no active grant, so it needs no access approval."
+                  reasons, who = admin_reasons(work, os.environ["INFRA_DIR"], os.environ["CONFIG"])
+                  if reasons:
+                      row, ok, hint = admin_row(reasons, who)
+                      rows.append(row)
+                      failed |= not ok
+                  title = "Access this PR can give"
+                  empty = "This PR gives no one access, so it needs no access approval."
               else:
                   config = os.environ["CONFIG"]
                   lines = read(config)
@@ -257,12 +349,13 @@ jobs:
 
               out = [f"## {title}", ""]
               if rows:
-                  out += ["| Grant | Needs | Approved by | |", "| --- | --- | --- | --- |"]
+                  out += [f"| {'Change' if mode == 'pr' else 'Grant'} | Needs | Approved by | |", "| --- | --- | --- | --- |"]
                   out += [f"| {a} | {b} | {c} | {d} |" for a, b, c, d in rows]
               else:
                   out.append(empty)
               if failed and mode == "pr":
-                  out += ["", "Approve the PR's latest commit as one of the people above. The grantee's own approval never counts."]
+                  out += ["", "Approve the PR's latest commit as one of the people above. The approval of someone getting access never counts."]
+                  out += ["", hint] if hint else []
               if failed and mode == "main":
                   out += ["", "A grant on main lacks the approvals its access_policy rule needs, so nothing is applied. Revert its line, or re-add it through a PR the right people approve."]
               text = "\n".join(out) + "\n"
@@ -321,6 +414,30 @@ jobs:
             { echo "::error::Couldn't read GitHub's SSH host keys from api.github.com/meta."; exit 1; }
           echo "GIT_SSH_COMMAND=ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
 
+      - name: What the pull request changes
+        if: inputs.mode == 'pr' && steps.configs.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          # Its own changes only, read the way Terraform will.
+          from=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          git diff --name-only --no-renames -z "$from" "$HEAD_SHA" > "$WORK/files"
+          mkdir -p "$WORK/compare"
+          for side in "before $from" "after $HEAD_SHA"; do
+            read -r name commit <<< "$side"
+            : > "$WORK/compare/$name.yaml"
+            if git cat-file -e "$commit:$CONFIG" 2> /dev/null; then git show "$commit:$CONFIG" > "$WORK/compare/$name.yaml"; fi
+            printf 'output "%s" { value = jsonencode(yamldecode(file("%s.yaml"))) }\n' "$name" "$name"
+          done > "$WORK/compare/main.tf"
+          if ! { terraform -chdir="$WORK/compare" init -no-color && terraform -chdir="$WORK/compare" plan -no-color -lock=false -out=compare.tfplan; } > "$WORK/compare.log" 2>&1; then
+            sed -n '/Error:/,$p' "$WORK/compare.log"
+            echo "::error file=$CONFIG::Can't read jumpstart.yaml as YAML; see the log."
+            exit 1
+          fi
+          terraform -chdir="$WORK/compare" show -json compare.tfplan > "$WORK/compare.json"
+          for name in before after; do
+            jq -e --arg name "$name" '.planned_values.outputs[$name].value | fromjson' "$WORK/compare.json" > "$WORK/$name.json" || [ $? -eq 1 ]
+          done
+
       - name: Render the access policy
         if: steps.configs.outputs.skip != 'true'
         env:
@@ -352,7 +469,17 @@ jobs:
             source      = "$source"
             config_file = var.config_file
           }
-          output "access" { value = module.config.access }
+          output "access" {
+            value = {
+              access = module.config.access
+              logins = module.config.access.logins
+              # Not by a grant: grants come from the pull request.
+              admins = [
+                for p in values(module.config.people) : p.github
+                if p.status == "active" && !try(p.jumpstart, false) && p.github != null && length(setintersection(p.teams, module.config.github.owners)) > 0
+              ]
+            }
+          }
           EOF
           if ! terraform -chdir="$root" init -no-color > "$WORK/init.log" 2>&1; then
             cat "$WORK/init.log"

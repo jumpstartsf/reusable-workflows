@@ -64,9 +64,10 @@ permissions:
 jobs:
   report:
     name: drift report
-    # Never the plan class, which can be someone's own machine: this runs on
-    # main and signs in to Google, which has no read-only sign-in.
-    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    # Never the plan class, which can be someone's own machine. With Google,
+    # which has no read-only sign-in, not a machine from a variable either:
+    # anyone who can push can edit those.
+    runs-on: ${{ format(inputs.gcp_workload_identity_provider == '' && fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 45
     permissions:
       contents: read
