@@ -2,7 +2,8 @@
 # machines is free. Finished jobs keep their result, and running jobs are never
 # interrupted.
 #
-# Jumpstart's monitoring starts it when a job has waited 5 minutes.
+# Jumpstart's monitoring starts it when a job has waited 5 minutes, or 1 when
+# none of the machines is online.
 # Inputs: docs/workflows.md
 name: runner-fallback
 
@@ -49,11 +50,17 @@ jobs:
           fi
 
           gh api -X POST "$run/cancel" --silent
+          # GitHub can call the run completed some seconds before its last job
+          # is, and a re-run then leaves that job cancelled.
+          stopped=""
           for _ in $(seq 60); do
             read -r status attempt url <<< "$(state)"
-            [ "$status" != completed ] || break
+            if [ "$status" = completed ]; then
+              left=$(gh api "$run/jobs?per_page=100" --paginate --jq '.jobs[] | select(.status != "completed") | .id')
+              [ -n "$left" ] || { stopped=true; break; }
+            fi
             sleep 2
           done
-          [ "$status" = completed ] || { echo "::error::$url didn't stop within 2 minutes."; exit 1; }
+          [ -n "$stopped" ] || { echo "::error::$url didn't stop within 2 minutes."; exit 1; }
           gh api -X POST "$run/rerun-failed-jobs" --silent
-          echo "No machine of yours took this run's jobs within 5 minutes, so they moved to GitHub's runners: $url" >> "$GITHUB_STEP_SUMMARY"
+          echo "No machine of yours took this run's jobs in time, so they moved to GitHub's runners: $url" >> "$GITHUB_STEP_SUMMARY"

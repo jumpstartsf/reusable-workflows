@@ -23,10 +23,19 @@ args = sys.argv[2:]
 jq = args[args.index("--jq") + 1] if "--jq" in args else "."
 if "POST" in args:
     action = next(a for a in args if "/actions/runs/" in a).rsplit("/", 1)[1]
-    run["did"].append(action)
+    left = [j for j in run["jobs"] if j["status"] != "completed"]
+    run["did"].append(action if action == "cancel" or not left else f"{action} too early")
     run["status"] = "completed"
     state.write_text(json.dumps(run))
 else:
+    # As on GitHub, a cancelled run is completed before its jobs are.
+    if run["did"] and args[0].partition("?")[0].endswith("/jobs"):
+        if run["slow"]:
+            run["slow"] -= 1
+        else:
+            for j in run["jobs"]:
+                j["status"] = "completed"
+        state.write_text(json.dumps(run))
     subprocess.run(["jq", "-r", jq], input=json.dumps(run), text=True, check=True)
 """
 
@@ -45,7 +54,7 @@ class RunnerFallback(unittest.TestCase):
             gh.write_text(GH)
             gh.chmod(0o755)
             state = tmp / "run.json"
-            state.write_text(json.dumps({"status": "queued", "run_attempt": 1, "html_url": "u", "jobs": jobs, "did": [], **run}))
+            state.write_text(json.dumps({"status": "queued", "run_attempt": 1, "html_url": "u", "jobs": jobs, "did": [], "slow": 0, **run}))
             env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "FAKE_GITHUB": str(state), "REPO": "acme/web",
                    "RUN_ID": run_id, "GH_TOKEN": "t", "GITHUB_STEP_SUMMARY": str(tmp / "summary.md")}
             done = subprocess.run(["bash", "-c", script("runner-fallback.yml", "move", "Run the waiting jobs again")], env=env, capture_output=True, text=True)
@@ -54,6 +63,9 @@ class RunnerFallback(unittest.TestCase):
     def test_moves_a_run_that_only_waits(self):
         jobs = [job("completed", HOSTED), job("queued", OWN), job("queued", HOSTED)]
         self.assertEqual(self.did(jobs), (["cancel", "rerun-failed-jobs"], 0))
+
+    def test_waits_for_the_last_job_to_stop(self):
+        self.assertEqual(self.did([job("queued", OWN), job("queued", OWN)], slow=2), (["cancel", "rerun-failed-jobs"], 0))
 
     def test_leaves_other_runs_alone(self):
         for name, jobs, run in [
