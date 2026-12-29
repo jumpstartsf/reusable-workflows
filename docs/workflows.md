@@ -230,22 +230,29 @@ artifact, with a CycloneDX SBOM. Works in any repo, with no cloud credentials.
 | `scan_fail_on` | `HIGH` | Fail at this severity or above, when a fix is available. The rest are warnings, and so are ones a pull request didn't add. `main` gets [some days](#what-a-scan-fails-on) for newly published ones |
 | `scan_only_added` | `false` | Fail only on vulnerabilities `main`'s image doesn't have, as on a pull request. For a hotfix |
 | `fresh` | `false` | Build without the layer cache, so packages get their latest patches |
+| `patch_system_packages` | `overdue` | When to install [fixed system packages](#patches-in-the-build) on top of the image. `overdue`: on `main`, for ones that would stop the deploy. `never`: leave it as the Dockerfile made it. `always`: in every build, for testing |
 | `retention_days` | `14` | How long the image archive stays, for re-running a deploy |
 | `scan_runner` | `ubuntu-24.04` | Where the scan job runs: x64 Linux with Docker. The `docker` runner class overrides it |
 
 Outputs: `artifact`, `digest` and `tag`, for `ecs-deploy`.
 
-**System packages are patched in the build.** When Trivy finds a vulnerability
-with a fix at `scan_fail_on` or above in a system package,
-[Copacetic](https://project-copacetic.github.io/copacetic/website/) installs the
-fixed package on top of the image, from the distribution's own servers. That also
-works for distroless images, which have no package manager. The tests, the scan and
-the deploy then use the patched image, and the job summary lists what was patched.
-If patching fails, the image stays as it was built and the scan decides.
+#### Patches in the build
 
-Libraries aren't patched: they need a new version in the service's lock file.
-Neither are tools a base image ships, such as npm or pip, so leave those out of the
-final image.
+An image is what its Dockerfile says, with one exception. When a system package
+would [stop `main`](#what-a-scan-fails-on) and the base image still has no fix,
+[Copacetic](https://project-copacetic.github.io/copacetic/website/) installs the
+fixed package on top, from the distribution's own servers. That also works for
+distroless images, which have no package manager.
+
+- The run warns, and its summary lists the packages. The image has the label
+  `jumpstart.patched` with their names.
+- The tests, the scan and the deploy use the patched image.
+- The first build after the base image has the fix is no longer patched.
+- If patching fails, the image stays as it was built and the scan decides.
+- Pull requests, hotfixes and other branches are never patched.
+
+Libraries need a new version in the service's lock file. Tools a base image ships,
+such as npm or pip, wait for its maker, so leave those out of the final image.
 
 #### What a scan fails on
 
@@ -365,7 +372,8 @@ Permissions: `contents: read`, `actions: read` (to fetch the bundle).
 ### image-rescan.yml
 
 Checks the images `main` last built for vulnerabilities published since. When
-a system package needs a fix, it starts `deploy-<service>.yml`. When a library does,
+a system package needs a fix, it starts `deploy-<service>.yml`, to build on the newest
+base image. When a library does,
 the run fails, names it, and says when `main`
 [stops deploying](#what-a-scan-fails-on).
 

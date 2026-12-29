@@ -82,8 +82,10 @@ Cutting releases, hotfixes and rollbacks:
 - **`main` gets time for new ones.** One published since its last build is a
   warning for 2 days (Critical) or 7 days (High), then fails. One that a change
   added fails at once.
-- **`container-build` patches system packages itself,** so those rarely need
-  anyone. A library needs a new version in the lock file.
+- **A system package can't stop `main`.** The daily `image-rescan` rebuilds on the
+  newest base image. If that still lacks the fix when the days run out,
+  `container-build` installs the fixed package on top of the image and warns. A
+  library needs a new version in the lock file.
 - **`security-label` marks the pull requests to merge first.** One that fixes a
   High or Critical vulnerability gets the labels `High Priority` and `Security`,
   whether Dependabot or a person opened it.

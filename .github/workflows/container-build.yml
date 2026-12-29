@@ -2,9 +2,10 @@
 # image is kept as a workflow artifact and identified by its digest, ready for
 # ecs-deploy to put in any environment.
 #
-# When a system package in the new image has a High or Critical vulnerability
-# with a fix, the build installs the fixed package on top before the tests and
-# the scan. Libraries need a new version in the service's lock file.
+# The image is what the Dockerfile says, with one exception. When main would stop
+# deploying because a system package has a High or Critical vulnerability, and the
+# base image still hasn't got the fix, the build installs the fixed package on top
+# and warns. Libraries need a new version in the service's lock file.
 #
 # Holds no cloud credentials.
 # Inputs and outputs: docs/workflows.md
@@ -52,6 +53,10 @@ on:
         description: Build without the layer cache and pull the base image again, so packages are installed anew with their latest patches. image-rescan sets it when main's image needs them.
         type: boolean
         default: false
+      patch_system_packages:
+        description: When to install fixed system packages on top of the built image. overdue does it only on main, and only for ones that would stop the deploy. never leaves the image as its Dockerfile made it, so main can stop. always does it in every build, for testing.
+        type: string
+        default: overdue
       retention_days:
         description: Days to keep the image archive. A later re-run of a deploy job needs it.
         type: number
@@ -92,6 +97,7 @@ jobs:
       artifact: ${{ steps.names.outputs.artifact }}
       digest: ${{ steps.patch.outputs.digest || steps.build.outputs.digest }}
       tag: ${{ steps.names.outputs.tag }}
+      patched: ${{ steps.patch.outputs.patched }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,13 +107,22 @@ jobs:
         id: names
         env:
           SERVICE: ${{ inputs.service }}
+          PATCH: ${{ inputs.patch_system_packages }}
+          ON_MAIN: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           set -euo pipefail
+          case "$PATCH" in
+            always) ;;
+            overdue) [ "$ON_MAIN" = true ] || PATCH="" ;;
+            never) PATCH="" ;;
+            *) echo "::error::patch_system_packages must be overdue, never or always."; exit 1 ;;
+          esac
           tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           {
             echo "tag=$tag"
             echo "local=jumpstart/$SERVICE:$tag"
             echo "artifact=image-$SERVICE"
+            echo "patch=$PATCH"
             echo "day=$(date -u +%Y-%m-%d)"
           } >> "$GITHUB_OUTPUT"
 
@@ -134,22 +149,82 @@ jobs:
           cache-from: type=gha,scope=${{ inputs.service }}
           cache-to: type=gha,scope=${{ inputs.service }},mode=max
 
-      # The scan job keeps this up to date.
+      # The scan job keeps these up to date: the scanner's data, main's parts list,
+      # and when each vulnerability was first seen.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.names.outputs.patch != ''
         with:
           path: ${{ runner.temp }}/trivy-cache
           key: trivy-${{ runner.os }}-${{ steps.names.outputs.day }}
           restore-keys: trivy-${{ runner.os }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.names.outputs.patch != ''
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: image-parts-${{ inputs.service }}.none
+          restore-keys: image-parts-${{ inputs.service }}.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.names.outputs.patch != ''
+        with:
+          path: ${{ runner.temp }}/seen
+          key: image-seen-${{ inputs.service }}.none
+          restore-keys: image-seen-${{ inputs.service }}.
 
-      # Replaces the archive only once the patched image is complete. If this
-      # fails, the image stays as it was built, and the scan decides.
+      # If this or the next step fails, the image stays as it was built, and the
+      # scan decides.
+      - name: System packages that would stop the deploy
+        id: overdue
+        if: steps.names.outputs.patch != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          FAIL_ON: ${{ inputs.scan_fail_on || 'HIGH' }}
+          PATCH: ${{ steps.names.outputs.patch }}
+          CACHE: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/patch"
+          rm -rf "$work"
+          mkdir -p "$work" "$CACHE" "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/seen"
+          trivy() {
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/image:/image:ro" -v "$RUNNER_TEMP/baseline:/baseline" -v "$work:/out" -v "$CACHE:/cache" -w /src \
+              "$TRIVY_IMAGE" "$@" --cache-dir /cache --quiet
+          }
+          ignore=()
+          [ -f .trivyignore.yaml ] && ignore=(--ignorefile .trivyignore.yaml)
+          trivy image --input /image/image.tar --scanners vuln --pkg-types os --ignore-unfixed \
+            "${ignore[@]}" --format json --output /out/image.json
+          echo '{}' > "$work/main.json"
+          if [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
+            trivy sbom /baseline/sbom.cdx.json --ignore-unfixed --format json --output /out/main.json
+          fi
+          for file in baseline/since.json seen/since.json; do
+            [ -s "$RUNNER_TEMP/$file" ] || echo '{}' > "$RUNNER_TEMP/$file"
+          done
+          # The scan's rule: one that main's last image didn't have fails at once
+          # (0), the others after 2 days (Critical) or 7 days (the rest).
+          jq --arg f "$FAIL_ON" --arg patch "$PATCH" --argjson now "$(date +%s)" --slurpfile main "$work/main.json" \
+            --slurpfile built "$RUNNER_TEMP/baseline/since.json" --slurpfile seen "$RUNNER_TEMP/seen/since.json" '
+            {"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1} as $r
+            | ([$main[0].Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] + ($built[0] | keys) | unique) as $known
+            | .Results = [.Results[]? | .Vulnerabilities = [(.Vulnerabilities // [])[] | select(($r[.Severity] // 0) >= $r[$f])
+                | "\(.VulnerabilityID) \(.PkgName)" as $key
+                | .Since = (if $known | index($key) then ([$built[0][$key], $seen[0][$key]] | map(values) | min // $now) else 0 end)
+                | select($patch == "always" or .Since == 0 or .Since + (if .Severity == "CRITICAL" then 2 else 7 end) * 86400 <= $now)]]' \
+            "$work/image.json" > "$work/report.json"
+          count=$(jq '[.Results[].Vulnerabilities[]] | length' "$work/report.json")
+          echo "$count system package finding(s) would stop the deploy."
+          if [ "$count" -gt 0 ]; then echo "count=$count" >> "$GITHUB_OUTPUT"; fi
+
+      # Replaces the archive only once the patched image is complete.
       - name: Patch system packages
         id: patch
+        if: steps.overdue.outputs.count != ''
         continue-on-error: true
         timeout-minutes: 15
         env:
           SERVICE: ${{ inputs.service }}
-          FAIL_ON: ${{ inputs.scan_fail_on || 'HIGH' }}
           PLATFORM: ${{ inputs.platform }}
           LOCAL: ${{ steps.names.outputs.local }}
           BUILDER: ${{ steps.buildx.outputs.name }}
@@ -157,24 +232,7 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/patch"
-          rm -rf "$work"
-          mkdir -p "$work/built" "$work/context" "$CACHE"
-          ignore=()
-          [ -f .trivyignore.yaml ] && ignore=(--ignorefile .trivyignore.yaml)
-          # System packages with a fix that would fail the scan.
-          scan() {
-            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-              -v "$GITHUB_WORKSPACE:/src:ro" -v "$1:/image:ro" -v "$work:/out" -v "$CACHE:/cache" -w /src \
-              "$TRIVY_IMAGE" image --input /image/image.tar --scanners vuln --pkg-types os --ignore-unfixed \
-              "${ignore[@]}" --format json --output /out/all.json --cache-dir /cache --quiet
-            jq --arg f "$FAIL_ON" '{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1} as $r
-              | .Results = [.Results[]? | .Vulnerabilities = [(.Vulnerabilities // [])[] | select(($r[.Severity] // 0) >= $r[$f])]]' \
-              "$work/all.json" > "$work/$2.json"
-          }
-          scan "$RUNNER_TEMP/image" report
-          count=$(jq '[.Results[].Vulnerabilities[]] | length' "$work/report.json")
-          if [ "$count" -eq 0 ]; then echo "No system package needs a patch."; exit 0; fi
-
+          mkdir -p "$work/built" "$work/context"
           case "$(uname -m)" in
             x86_64) arch=amd64 sum="$COPA_SHA256_X64" ;;
             aarch64 | arm64) arch=arm64 sum="$COPA_SHA256_ARM64" ;;
@@ -193,27 +251,38 @@ jobs:
           # One package that won't install doesn't hold back the others.
           patch || { echo "Trying again without the packages that failed."; patch --ignore-errors; }
 
-          # The same kind of archive as the build's.
+          # The same kind of archive as the build's. The label says that the image
+          # isn't only its Dockerfile.
           echo "FROM image" > "$work/context/Dockerfile"
           docker buildx build --builder "$BUILDER" --platform "$PLATFORM" --provenance=false --metadata-file "$work/built.json" \
+            --label "jumpstart.patched=$(jq -r '[.Results[].Vulnerabilities[].PkgName] | unique | join(" ")' "$work/report.json")" \
             --build-context "image=oci-layout://$work/patched@$(jq -re '.manifests[0].digest' "$work/patched/index.json")" \
             --output "type=docker,oci-mediatypes=true,dest=$work/image.tar,name=$LOCAL" "$work/context"
           digest=$(jq -re '."containerimage.digest"' "$work/built.json")
-          scan "$work" left
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$work:/work" -v "$CACHE:/cache" \
+            "$TRIVY_IMAGE" image --input /work/image.tar --scanners vuln --pkg-types os --ignore-unfixed \
+            --format json --output /work/left.json --cache-dir /cache --quiet
+          jq --slurpfile left "$work/left.json" '[$left[0].Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] as $left
+            | [.Results[].Vulnerabilities[] | select("\(.VulnerabilityID) \(.PkgName)" | IN($left[]) | not)]' "$work/report.json" > "$work/fixed.json"
+          count=$(jq length "$work/fixed.json")
+          [ "$count" -gt 0 ] || { echo "::warning::Copacetic fixed nothing."; exit 1; }
           {
-            echo "## Patched: $SERVICE"
+            echo "## ⚠️ Patched in the build: $SERVICE"
             echo
-            echo "The build installed the fixed version of these system packages:"
+            echo "Your Dockerfile's base image still has these vulnerabilities, and they would have stopped \`main\` from deploying."
+            echo "This build installed the fixed packages on top, so **this image isn't only what the Dockerfile says**."
+            echo "It stops by itself once the base image has the fix. If its version is no longer supported, move to a newer one."
             echo
             echo "| Severity | ID | Package |"
             echo "| --- | --- | --- |"
-            jq -r --slurpfile left "$work/left.json" '[$left[0].Results[].Vulnerabilities[] | "\(.VulnerabilityID) \(.PkgName)"] as $left
-              | [.Results[].Vulnerabilities[] | select("\(.VulnerabilityID) \(.PkgName)" | IN($left[]) | not)
-                 | "| \(.Severity) | \(.VulnerabilityID) | \(.PkgName) \(.InstalledVersion) → \(.FixedVersion) |"] | unique | .[:200][]' "$work/report.json"
+            jq -r 'map("| \(.Severity) | \(.VulnerabilityID) | \(.PkgName) \(.InstalledVersion) → \(.FixedVersion) |") | unique | .[:200][]' "$work/fixed.json"
           } > "$work/summary.md"
+          # For the scan job, which no longer sees them in the image.
+          patched=$(jq -c 'map({("\(.VulnerabilityID) \(.PkgName)"): .Since}) | add' "$work/fixed.json")
           mv "$work/image.tar" "$RUNNER_TEMP/image/image.tar"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          { echo "digest=$digest"; echo "patched=$patched"; } >> "$GITHUB_OUTPUT"
           cat "$work/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=$SERVICE was patched in the build::The base image still lacks the fix for $count High or Critical finding(s), so the build installed the fixed system packages. The job summary lists them."
 
       - name: Check the digest
         env:
@@ -318,6 +387,7 @@ jobs:
           DOCKERFILE: ${{ inputs.dockerfile }}
           FAIL_ON: ${{ inputs.scan_fail_on }}
           CACHE: ${{ runner.temp }}/trivy-cache
+          PATCHED: ${{ needs.build.outputs.patched || '{}' }}
           ONLY_ADDED: ${{ github.event_name == 'pull_request' || inputs.scan_only_added }}
         run: |
           set -euo pipefail
@@ -340,17 +410,19 @@ jobs:
           trivy image --input /image/image.tar --format cyclonedx --output /out/sbom.cdx.json
           # Vulnerabilities main's last image already has. With no list yet,
           # everything counts as added.
-          echo '[]' > "$out/known.json"
+          echo '{}' > "$out/main.json"
           if [ -s "$RUNNER_TEMP/baseline/sbom.cdx.json" ]; then
             trivy sbom /baseline/sbom.cdx.json --ignore-unfixed --format json --output /out/main.json
-            jq '[.Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"] | unique' \
-              "$out/main.json" > "$out/known.json"
           fi
           # When main first had each one, in seconds. 0: a change to main added
           # it, so it gets no time.
           for file in baseline/since.json seen/since.json; do
             [ -s "$RUNNER_TEMP/$file" ] || echo '{}' > "$RUNNER_TEMP/$file"
           done
+          # since.json also has what main's build patched. Without it, a pull
+          # request would seem to add those.
+          jq --slurpfile built "$RUNNER_TEMP/baseline/since.json" '[.Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"]
+            + ($built[0] | keys) | unique' "$out/main.json" > "$out/known.json"
           jq -c --slurpfile known "$out/known.json" --argjson now "$(date +%s)" \
             --slurpfile built "$RUNNER_TEMP/baseline/since.json" --slurpfile seen "$RUNNER_TEMP/seen/since.json" '.Results[]? | .Target as $t |
             ((.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)" as $key | ($known[0] | index($key) != null) as $known |
@@ -359,7 +431,7 @@ jobs:
             ((.Secrets // [])[] | {sev: .Severity, id: .RuleID, title: .Title, at: "\($t):\(.StartLine // "")"}),
             ((.Misconfigurations // [])[] | {sev: .Severity, id: (.AVDID // .ID), title: .Title, at: $t, config: true})' \
             "$out/image.json" "$out/dockerfile.json" > "$out/findings.json"
-          jq -s 'map(select(.key) | {(.key): .since}) | add // {}' "$out/findings.json" > "$out/since.json"
+          jq -s --argjson patched "$PATCHED" '$patched + (map(select(.key) | {(.key): .since}) | add // {})' "$out/findings.json" > "$out/since.json"
           # On main, one that a change to main didn't add may stay for 2 days
           # (Critical) or 7 days (the rest).
           if [ "$ONLY_ADDED" != true ]; then
