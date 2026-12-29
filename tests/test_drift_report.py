@@ -112,7 +112,7 @@ class World:
             if self.seen is not None:
                 (root / "seen.json").write_text(self.seen)
             os.environ.update({"WORK": work, "INFRA_DIR": work, "MGMT_ACCOUNT_ID": MGMT, "REPO": "acme/infra", "SHA": "abc", "RUN_ID": "7", "RUN_URL": "https://github.com/acme/infra/actions/runs/7/attempts/1",
-                               "GH_TOKEN": "x", "GITHUB_STEP_SUMMARY": os.devnull, "APP_ID": "1", "APP_INSTALLATION_ID": "2", "APP_PRIVATE_KEY": "x",
+                               "GH_TOKEN": "x", "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_OUTPUT": str(root / "output"), "APP_ID": "1", "APP_INSTALLATION_ID": "2", "APP_PRIVATE_KEY": "x",
                                "CLOUDFLARE_API_TOKEN": "x", "GOOGLE_SA": "sa", "GOOGLE_SA_TOKEN": "x", "GOOGLE_WANTED": "true"})
             os.environ.pop("GITHUB_API_URL", None)
             self.m = m = {"__name__": "drift_report"}
@@ -128,7 +128,8 @@ class World:
                 self.code = e.code
             finally:
                 m["time"].sleep = sleep
-            self.seen = (root / "seen.json").read_text()
+            if (root / "output").read_text() == "remembered=true\n":
+                self.seen = (root / "seen.json").read_text()
             report = json.loads((root / "drift.json").read_text())
             assert not re.search(r"(Attribute|Key|Type|Value)Error", json.dumps(report["unread"])), report["unread"]
             return report
@@ -230,6 +231,18 @@ class Aws(unittest.TestCase):
         by = {r["resource"]: (r["by"], r["at"], r["did"]) for r in w.night()["resources"]}
         self.assertEqual(by, {"aws_s3_bucket/b": ("ana@acme.example", "2026-02-19", "CreateBucket"), "aws_sqs_queue/lost": ("Terraform (CI)", "2026-01-01", "CreateQueue")})
         self.assertIn("| `aws_s3_bucket/b` | `acme-dev global` | `ana@acme.example`, 2026-02-19 | 2026-03-01 |", w.issues[1]["body"])
+
+
+class Memory(unittest.TestCase):
+    def test_kept_when_the_job_fails(self):
+        """A change made outside fails the job every night. actions/cache by itself
+        would save nothing then, and tell everyone the same news again."""
+        steps = yaml.safe_load((FOLDER / "drift-report.yml").read_text())["jobs"]["report"]["steps"]
+        read, kept = ([s for s in steps if s.get("uses", "").startswith(f"actions/cache/{x}@")] for x in ("restore", "save"))
+        self.assertEqual((len(read), len(kept)), (1, 1))
+        self.assertFalse([s for s in steps if s.get("uses", "").startswith("actions/cache@")])
+        self.assertEqual(kept[0]["if"], "${{ !cancelled() && steps.compare.outputs.remembered == 'true' }}")
+        self.assertEqual([kept[0]["with"][k] for k in ("path", "key")], [read[0]["with"][k] for k in ("path", "key")])
 
 
 class Changes(unittest.TestCase):
@@ -436,6 +449,15 @@ class Plan(unittest.TestCase):
             "aws_sqs_queue.q": (["delay"], True), "aws_lambda_function.f": (["memory", "modified"], True),
             "aws_sns_topic.t": ([], True), "random_password.p": ([], False)})
         self.assertEqual((kept["changes"][0]["arn"], "id" in kept["changes"][3]), ("arn:q", False))
+
+    def test_leaves_out_what_only_follows_from_a_change(self):
+        """A Cloudflare Pages project works out half of its settings again with every change."""
+        kept = self.keep({"resource_changes": [{"address": "cloudflare_pages_project.p", "type": "cloudflare_pages_project", "change": {
+            "actions": ["update"],
+            "before": {"build_config": {"root_dir": "", "tag": None}, "source": {"config": [{"owner": "acme"}]}, "latest_deployment": {"id": "x"}, "domains": ["a"], "deployment_configs": {"production": {"env_vars": {"A": 1}}}},
+            "after": {"build_config": {"root_dir": ""}, "source": {"config": [{"owner": "acme"}]}, "domains": ["a", "b"], "deployment_configs": {"production": {"env_vars": {"A": 2}}}},
+            "after_unknown": {"build_config": {"tag": True}, "source": {"config": [{"owner_id": True}]}, "latest_deployment": True, "domains": [False, False], "deployment_configs": {"production": {"env_vars": {"A": False}}}}}}]})
+        self.assertEqual(kept["changes"][0]["attributes"], ["deployment_configs", "domains"])
 
     def test_a_plan_with_nothing(self):
         self.assertEqual(self.keep({"format_version": "1.2"}), {"stack": "envs/dev", "outcome": "planned", "changes": []})

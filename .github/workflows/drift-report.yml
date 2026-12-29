@@ -184,8 +184,10 @@ jobs:
               f.write(f"mode={values.get('mode')}\n")
           PY
 
-      # When each finding was first seen, from the last run.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # When each finding was first seen, from the last run. Saved by a step of its
+      # own: actions/cache saves nothing when the job fails, and this one fails
+      # every night until a change is put back.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/drift/seen.json
           key: jumpstart-drift-${{ github.run_id }}-${{ github.run_attempt }}
@@ -204,6 +206,7 @@ jobs:
           create_credentials_file: false
 
       - name: Compare and report
+        id: compare
         env:
           GH_TOKEN: ${{ github.token }}
           MGMT_ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
@@ -1105,6 +1108,8 @@ jobs:
                   "resources": [] if public else [dict(f) for f in unmanaged[:LISTED]], "unread": [] if public else unread[:100]}, indent=1) + "\n")
               # Last, so a run that failed on the way tells the news next time.
               (work / "seen.json").write_text(json.dumps({k: str(d) for k, d in seen.items()}))
+              with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as f:
+                  f.write("remembered=true\n")
               for u in unread:
                   print(f"::warning title=Not checked::{u['where']} {u['what']}: {u['why']}".replace("\n", " "))
               if outside:
@@ -1120,6 +1125,13 @@ jobs:
               except (Problem, urllib.error.URLError) as e:
                   sys.exit(f"::error title=Drift report::{why(e) if isinstance(e, urllib.error.URLError) else e}")
           PY
+
+      - name: Remember what was found
+        if: ${{ !cancelled() && steps.compare.outputs.remembered == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/drift/seen.json
+          key: jumpstart-drift-${{ github.run_id }}-${{ github.run_attempt }}
 
       # For Jumpstart's app.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
