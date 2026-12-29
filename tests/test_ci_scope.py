@@ -35,7 +35,7 @@ def merged(**change):
     """GitHub's answers after a merge whose pull request tested the same files."""
     pull = {"number": 7, "merge_commit_sha": "main", "merged_at": "2026-01-01", "head": {"sha": "head", "repo": {"full_name": "acme/web"}}}
     pull |= change.pop("pull", {})
-    run = {"status": "completed", "conclusion": "success", "html_url": "u"} | change.pop("run", {})
+    run = {"status": "completed", "conclusion": "success", "html_url": "u", "id": 42} | change.pop("run", {})
     answers = {
         "git/commits/main": {"tree": {"sha": "t1"}},
         "git/commits/head": {"tree": {"sha": change.pop("tree", "t1")}},
@@ -63,6 +63,8 @@ class Scope(unittest.TestCase):
             if code:
                 return None
             out = dict(line.split("=", 1) for line in (tmp / "out").read_text().splitlines())
+            # The run is named exactly when it replaces this one.
+            self.assertEqual(out["run"], "42" if out["tested"] == "true" else "")
             return out["tested"], json.loads(out["skip"])
 
     def changes(self, *files, count=None, **kw):

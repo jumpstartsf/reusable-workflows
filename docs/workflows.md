@@ -32,7 +32,7 @@ jobs:
 - **Services:** [ci-scope](#ci-scopeyml) · [service-check](#service-checkyml) ·
   [container-build](#container-buildyml) · [ecs-deploy](#ecs-deployyml) ·
   [worker-build](#worker-buildyml) · [worker-deploy](#worker-deployyml) ·
-  [image-rescan](#image-rescanyml)
+  [pages-deploy](#pages-deployyml) · [image-rescan](#image-rescanyml)
 - **Releases:** [release-tag](#release-tagyml) ·
   [release-hotfix](#release-hotfixyml) ·
   [release-resolve](#release-resolveyml) · [semver-release](#semver-releaseyml)
@@ -73,7 +73,7 @@ leave out runs on the workflow's `runner` input.
 | `check` | `ci-scope`, `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
 | `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, `terraform-plan`'s plans outside a pull request, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
 | `plan` | `terraform-plan`'s plans on a pull request, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
-| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build`, `image-rescan` and `security-label`, `security-fix` (which also needs Node, Go and Rust for those lock files), `ecs-deploy`, `worker-build` and `worker-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
+| `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build`, `image-rescan` and `security-label`, `security-fix` (which also needs Node, Go and Rust for those lock files), `ecs-deploy`, `worker-build`, `worker-deploy` and `pages-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
 
 `check` and `plan` change nothing, so they suit a machine that isn't always
@@ -259,6 +259,7 @@ jobs:
 | --- | --- |
 | `tested` | `"true"` on a push whose files a pull request already tested |
 | `skip` | The areas to leave out, as a JSON list. Every area when `tested` is `"true"` |
+| `run` | The ID of the pull request's run that tested them, to use what it built ([pages-deploy](#pages-deployyml)). Empty when `tested` is `"false"` |
 
 Permissions: `contents: read`, `pull-requests: read`, `actions: read`.
 
@@ -439,6 +440,52 @@ the old code too.
 Outputs: `url`, `version`.
 
 Permissions: `contents: read`, `actions: read` (to fetch the bundle).
+
+### pages-deploy.yml
+
+Puts a site your CI already built on a Cloudflare Pages project, unchanged, so a merge
+doesn't build it again. It takes only a bundle made from exactly this commit's files,
+uploads it, and checks that the upload answers. When the branch has moved on, it leaves
+the upload to the newer commit's run.
+
+Your build job uploads an artifact with one file, `site.tar.gz`, that holds:
+
+- `bundle.json`: `tree` (`git rev-parse 'HEAD^{tree}'`), and the `compatibility_date` and
+  `compatibility_flags` its functions were built for. They must be the project's own.
+- `dist/`: the finished site, with its functions in `dist/_worker.js`
+  (`wrangler pages functions build --outdir dist/_worker.js`).
+
+```yaml
+  dev:
+    needs: [scope, test, bundle]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.scope.result == 'success' && !contains(needs.*.result, 'failure') }}
+    permissions: { contents: read, actions: read }
+    uses: jumpstartsf/reusable-workflows/.github/workflows/pages-deploy.yml@v1
+    with:
+      project: acme-web-dev
+      account_id: 0123456789abcdef0123456789abcdef
+      run_id: ${{ needs.scope.outputs.run }}
+    secrets:
+      CLOUDFLARE_PAGES_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+```
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `project` | required | The Pages project |
+| `account_id` | required | |
+| `environment` | `dev` | The GitHub environment with the key. Let only the default branch use it |
+| `run_id` | `""` | [ci-scope](#ci-scopeyml)'s `run`: the pull request's run that built the bundle. Empty uses this run's |
+| `artifact` | `site` | |
+| `health_check` | `/` | Must answer 200 on the new upload |
+
+| Secret | Notes |
+| --- | --- |
+| `CLOUDFLARE_PAGES_TOKEN` | Cloudflare Pages Edit on the account, and nothing else. Cloudflare can't limit it to one project |
+
+Output: `url`, the address of this upload.
+
+Permissions: `contents: read`, `actions: read` (to fetch the bundle). Turn off Cloudflare's own
+builds of the project's production branch, or every merge is built there again.
 
 ### image-rescan.yml
 

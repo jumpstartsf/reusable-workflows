@@ -38,6 +38,7 @@ which say what they cost and need themselves.
 | [`ecs-deploy`](workflows.md#ecs-deployyml) | 5 to 15* | An image from `container-build`, and a running `aws-ecs-service`, which needs a network first |
 | [`worker-build`](workflows.md#worker-buildyml) | 2* | An app with `wrangler.jsonc` and `package-lock.json`, such as the starter's `samples/cloudflare` |
 | [`worker-deploy`](workflows.md#worker-deployyml) | 2* | A bundle from `worker-build`, the `cf-app` module, which needs `cf-account` first, and a Cloudflare key in each environment |
+| [`pages-deploy`](workflows.md#pages-deployyml) | 1* | A bundle your CI built, and a Cloudflare key in the environment |
 | [`image-rescan`](workflows.md#image-rescanyml) | 1 per service* | An image that `container-build` made on `main` |
 | [`release-tag`](workflows.md#release-tagyml) | 1, or up to 30 while a deploy finishes* | A release GitHub App, with its key in the `release` environment |
 | [`release-hotfix`](workflows.md#release-hotfixyml) | 1* | An earlier release |
