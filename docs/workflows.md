@@ -84,8 +84,10 @@ with write access, so they never use `plan`.
 A runner that keeps Terraform's providers on its machine names their folder in
 `JUMPSTART_PROVIDERS`, laid out as Terraform's
 [`filesystem_mirror`](https://developer.hashicorp.com/terraform/cli/config/config-file#filesystem_mirror).
-Jumpstart's own runners do. Plans on pull requests and module tests take
-providers from there, and only what is missing from the registry.
+In the same way, `JUMPSTART_TERRAFORM` names a folder with a folder per
+Terraform version, such as `1.17.2/terraform`. Jumpstart's own runners set
+both. Plans on pull requests and module tests take Terraform and its providers
+from there, and download only what is missing.
 
 `{0}` and `{1}` in a label become the run ID and attempt, which CodeBuild
 runners need. `JUMPSTART_RUNNERS_FIRST_TRY` takes the same form and applies
@@ -114,8 +116,9 @@ The first comment is one report for every stack, in plain words:
 - **Infrastructure:** what is deleted, added or changed, deletions first.
 
 ⚠️ marks admin rights, public access, lost protections, deletions and what would
-stop working. Each stack that changes is also planned on the base branch, so work that was merged earlier
-and isn't applied yet is folded at the end instead of counted. Values Terraform
+stop working. Each stack that changes is also planned on the base branch, unless the pull request
+only touches `.github/` and Markdown. So work that was merged earlier and isn't applied
+yet is folded at the end instead of counted. Values Terraform
 marks as sensitive are never shown: the report says that one changes, and names
 the variable when it is one of a site's or function's. GitHub doesn't show a
 read-only app who may bypass a ruleset, so those come from the last apply. The report is there to help a review, not to

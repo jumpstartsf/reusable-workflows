@@ -329,7 +329,24 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref }}
 
+      # Jumpstart's own runners keep Terraform on the machine (JUMPSTART_TERRAFORM).
+      # The file tells them which version a job used.
+      - name: Terraform on this machine
+        id: terraform
+        env:
+          VERSION: ${{ inputs.terraform_version }}
+        run: |
+          set -euo pipefail
+          [ -n "${JUMPSTART_TERRAFORM:-}" ] || exit 0
+          used="$(dirname "$RUNNER_WORKSPACE")/.jumpstart"
+          mkdir -p "$used" && touch "$used/terraform-${VERSION//\//}"
+          if [ -x "$JUMPSTART_TERRAFORM/$VERSION/terraform" ]; then
+            echo "$JUMPSTART_TERRAFORM/$VERSION" >> "$GITHUB_PATH"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: steps.terraform.outputs.found != 'true'
         with:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
@@ -548,9 +565,7 @@ jobs:
           fi
           exit 1
 
-      - name: Validate
-        run: terraform -chdir="$STACK_DIR" validate -no-color
-
+      # Plan also does all that validate checks.
       - name: Plan
         id: plan
         env:
@@ -684,11 +699,23 @@ jobs:
       - name: Find the base branch's commit
         id: base
         if: ${{ !cancelled() && inputs.comment_on_pr && github.event_name == 'pull_request' && inputs.ref == '' && steps.plan.outputs.outcome == 'changes' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INFRA_DIR: ${{ inputs.infra_dir }}
         run: |
           set -euo pipefail
           # A pull request runs on its merge commit, whose first parent is the base.
           mapfile -t parents < <(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p')
-          if [ "${#parents[@]}" -eq 2 ]; then echo "commit=${parents[0]}" >> "$GITHUB_OUTPUT"; fi
+          [ "${#parents[@]}" -eq 2 ] || exit 0
+          # When only workflows and docs differ, the base's plan is this one,
+          # unless the Terraform reads such files. GitHub lists 300 at most.
+          if ! grep -rqE '^[^#]*(\.github/|\.md\b)' "$INFRA_DIR" --include='*.tf' --exclude-dir=.terraform &&
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/${parents[0]}...$(git rev-parse HEAD)" --jq '
+              .files | length < 300 and all(.[] | .filename, .previous_filename // empty; startswith(".github/") or endswith(".md"))')" = true ]; then
+            echo "same=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "commit=${parents[0]}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ !cancelled() && steps.base.outputs.commit != '' }}
@@ -931,6 +958,7 @@ jobs:
           OUTCOME: ${{ steps.plan.outputs.outcome }}
           CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
           KEY: ${{ needs.stacks.outputs.key }}
+          SAME: ${{ steps.base.outputs.same }}
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/describe.py" <<'PY'
@@ -1849,7 +1877,9 @@ jobs:
               timeout 15m terraform -chdir="$1" plan -no-color -lock=false -out=tfplan
           }
           base=()
-          if [ -d .jumpstart-base ]; then
+          if [ "${SAME:-}" = true ]; then
+            base=("$STACK_DIR")
+          elif [ -d .jumpstart-base ]; then
             dir=".jumpstart-base/$STACK_DIR"   # missing when the stack is new
             if [ ! -d "$dir" ] || plan_base "$dir" > "$RUNNER_TEMP/base.log" 2>&1; then
               base=("$dir")

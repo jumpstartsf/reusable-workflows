@@ -51,6 +51,23 @@ class Sources(unittest.TestCase):
             rc = tmp / "terraform.rc"
             return r.returncode, r.stdout + r.stderr, rc.read_text() if rc.exists() else ""
 
+    def test_terraform_kept_on_the_machine(self):
+        for workflow, job in (("terraform-plan.yml", "plan"), ("terraform-module-test.yml", "test")):
+            for kept in (None, "1.16.0", "1.17.2"):
+                with self.subTest(workflow=workflow, kept=kept), tempfile.TemporaryDirectory() as tmp:
+                    tmp = pathlib.Path(tmp)
+                    env = {"PATH": os.environ["PATH"], "VERSION": "1.17.2", "RUNNER_WORKSPACE": str(tmp / "_work/app"),
+                           "GITHUB_PATH": str(tmp / "path"), "GITHUB_OUTPUT": str(tmp / "output")}
+                    if kept:
+                        env["JUMPSTART_TERRAFORM"] = str(tmp / "kept")
+                        (tmp / "kept" / kept).mkdir(parents=True)
+                        (tmp / "kept" / kept / "terraform").touch(0o755)
+                    subprocess.run(["bash", "-c", script(workflow, job, "Terraform on this machine")], env=env, check=True)
+                    self.assertEqual((tmp / "_work/.jumpstart/terraform-1.17.2").exists(), bool(kept))
+                    found = kept == "1.17.2"
+                    self.assertEqual([(tmp / f).read_text() if (tmp / f).exists() else "" for f in ("output", "path")],
+                                     ["found=true\n", f"{tmp}/kept/1.17.2\n"] if found else ["", ""])
+
     def test_known_modules(self):
         for source in (JUMPSTART, JUMPSTART.replace("v1", "v1.20.3"), "git::ssh://git@github.com/jumpstartsf/modules-pro.git//modules/x?ref=v2",
                        "git::https://github.com/Acme/infra-modules.git//vpc?ref=main", "git::ssh://git@github.com/acme/modules.git"):
