@@ -352,7 +352,7 @@ jobs:
             echo
             echo "Your Dockerfile's base image still has these vulnerabilities, and they would have stopped \`main\` from deploying."
             echo "This build installed the fixed packages on top, so **this image isn't only what the Dockerfile says**."
-            echo "It stops by itself once the base image has the fix. If its version is no longer supported, move to a newer one."
+            echo "It stops once the base image or your Dockerfile has the fix: merge the pull request that Jumpstart opened, or make the change yourself."
             echo
             echo "| Severity | ID | Package |"
             echo "| --- | --- | --- |"
