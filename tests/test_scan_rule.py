@@ -10,10 +10,13 @@ jq and PyYAML:
 
     python3 -m unittest tests.test_scan_rule -v
 """
+import base64
 import json
 import os
 import pathlib
+import re
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -68,6 +71,8 @@ class Step(unittest.TestCase):
                 (tmp / f"fake/{name}.json").write_text(json.dumps(value))
             if baseline:
                 (tmp / "temp/baseline/sbom.cdx.json").write_text("{}")
+            with tarfile.open(tmp / "temp/image/image.tar", "w"):
+                pass
             for folder, since in (("baseline", built), ("seen", seen)):
                 if since is not None:
                     (tmp / f"temp/{folder}/since.json").write_text(json.dumps(since))
@@ -75,7 +80,7 @@ class Step(unittest.TestCase):
                 ["bash", "-c", code], cwd=tmp / "work", capture_output=True, text=True,
                 env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "FAKE": str(tmp / "fake"),
                      "OUT_DIR": str(tmp / "temp" / out_dir), "RUNNER_TEMP": str(tmp / "temp"),
-                     "GITHUB_WORKSPACE": str(tmp / "work"), "TRIVY_IMAGE": "trivy", "SERVICE": "api",
+                     "GITHUB_WORKSPACE": str(tmp / "work"), "TRIVY_IMAGE": "trivy", "SERVICE": "api", "GITHUB_SHA": "abc",
                      "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "GITHUB_OUTPUT": str(tmp / "output"), **env})
             read = lambda name: (tmp / name).read_text() if (tmp / name).exists() else ""
             self.since = json.loads(read(f"temp/{out_dir}/since.json") or read("temp/seen/since.json") or "null")
@@ -88,7 +93,7 @@ class ContainerBuild(Step):
         done, summary, _ = self.run_step(
             script("container-build.yml", "scan", "Trivy"), "trivy-out", files,
             {"DOCKERFILE": "Dockerfile", "FAIL_ON": fail_on, "CACHE": "/tmp/trivy-cache",
-             "ONLY_ADDED": str(pull_request).lower(), "PATCHED": json.dumps(patched or {})}, baseline, **since)
+             "ONLY_ADDED": str(pull_request).lower(), "ON_MAIN": str(not pull_request).lower(), "PATCHED": json.dumps(patched or {})}, baseline, **since)
         self.assertIn(done.returncode, (0, 1), done.stderr)
         self.assertNotIn("jq: error", done.stderr)
         return done, summary
@@ -166,6 +171,16 @@ class ContainerBuild(Step):
             self.assertIn("1 fixable finding(s) below HIGH", done.stdout)
 
 
+    def test_a_library_new_to_main_starts_its_fix_right_away(self):
+        library, system = report([flaw("CVE-1", "tar", cls="lang-pkgs")]), report([flaw("CVE-1", "openssl")])
+        starts = lambda image, on_main="true", built=None: "libraries=true" in self.run_step(
+            script("container-build.yml", "scan", "Trivy"), "trivy-out", {"image": image, "main": image},
+            {"FAIL_ON": "HIGH", "ONLY_ADDED": "false", "ON_MAIN": on_main, "DOCKERFILE": "Dockerfile", "PATCHED": "{}", "CACHE": "/tmp/trivy-cache"}, built=built)[2]
+        self.assertTrue(starts(library))
+        self.assertFalse(starts(library, built={"CVE-1 tar": NOW - 86400}))
+        self.assertFalse(starts(library, on_main="false"))
+        self.assertFalse(starts(system))
+
     def test_what_the_build_patched_is_kept_for_the_next_one(self):
         old = {"CVE-1 openssl": NOW - 8 * 86400}
         done, _ = self.scan(report(), main=report(), pull_request=False, patched=old)
@@ -216,9 +231,84 @@ class PatchInTheBuild(Step):
         self.assertEqual(self.overdue(both, main=both, patch="always"), "count=1")
 
 
+# Builds "work" unless $FAILS matches the Dockerfile. A scan finds what is in $LEFT.
+BUILDER = r"""#!/usr/bin/env bash
+case "$1 $2" in
+  "buildx build") ! grep -qE "$FAILS" "${!#}/Dockerfile" ;;
+  "buildx imagetools") echo "\"sha256:$(printf 'b%.0s' {1..64})\"" ;;
+  *) case " $* " in *" --input "*) echo "$LEFT" ;; *) echo "$LEFT_IN_BASE" ;; esac ;;
+esac
+"""
+
+
+class FixForTheDockerfile(unittest.TestCase):
+    """The change to the Dockerfile that a pull request makes when the build had to patch."""
+
+    def fix(self, dockerfile, fails="^$", left=(), left_in_base=("openssl",), family="debian", user="65532", packages=("openssl",)):
+        found = lambda names: json.dumps({"Results": [{"Packages": [{"Name": "openssl", "Version": "2.0"}],
+                                                       "Vulnerabilities": [{"VulnerabilityID": "CVE-1", "PkgName": n} for n in names]}]})
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            for folder in ("bin", "work/built"):
+                (tmp / folder).mkdir(parents=True)
+            (tmp / "bin/docker").write_text(BUILDER)
+            (tmp / "bin/docker").chmod(0o755)
+            (tmp / "Dockerfile").write_text(dockerfile)
+            (tmp / "work/built/index.json").write_text(json.dumps({"manifests": [{"digest": "sha256:0"}]}))
+            (tmp / "work/report.json").write_text(json.dumps({**report([flaw("CVE-1", p) for p in packages]), "Metadata": {
+                "OS": {"Family": family, "Name": "13.1"}, "ImageConfig": {"config": {"User": user}}}}))
+            done = subprocess.run(["bash", "-c", script("container-build.yml", "build", "Fix for the Dockerfile")], cwd=tmp, capture_output=True, text=True, env={
+                "PATH": f"{tmp}/bin:{os.environ['PATH']}", "WORK": str(tmp / "work"), "DOCKERFILE": "./Dockerfile", "GITHUB_SHA": "abc",
+                "PLATFORM": "linux/arm64", "BUILDER": "b", "CACHE": "/tmp/c", "TRIVY_IMAGE": "trivy", "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+                "FAILS": fails, "LEFT": found(left), "LEFT_IN_BASE": found(left_in_base)})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            groups = json.loads((tmp / "work/security-fix.json").read_text())["groups"]
+        if not groups:
+            return dockerfile, None
+        [group] = groups
+        text = base64.b64decode(group["files"].get("Dockerfile", "")).decode()
+        self.assertEqual(bool(text), bool(group["fixed"]))
+        return text, group
+
+    def test_it_upgrades_the_packages_and_keeps_the_user(self):
+        text, group = self.fix("FROM debian:13\nUSER 65532\n")
+        self.assertTrue(text.startswith("FROM debian:13\nUSER 65532\n\n# jumpstart-security-fix start: openssl\n"))
+        self.assertRegex(text, r"USER root\nRUN apt-get update[^#]*--only-upgrade[^#]* openssl [^#]*\nUSER 65532\n# jumpstart-security-fix end\n$")
+        self.assertEqual([(r["package"], r["from"], r["to"]) for r in group["fixed"]], [("openssl", "1.0", "2.0")])
+        self.assertNotIn("USER root", self.fix("FROM debian:13\n", user="")[0])
+
+    def test_without_a_shell_another_stage_unpacks_them(self):
+        text, _ = self.fix("# syntax=docker/dockerfile:1\nFROM go AS build\n\n# No shell.\nFROM distroless\nCMD x\n", fails="^RUN apt-get update .*install|only-upgrade")
+        self.assertEqual(re.findall(r"^(?:FROM|# No|COPY|CMD|# syntax).*", text, re.M), [
+            "# syntax=docker/dockerfile:1", "FROM go AS build", "FROM public.ecr.aws/docker/library/debian:13-slim AS jumpstart-security-fix", "# No shell.",
+            "FROM distroless", "CMD x", "COPY --from=jumpstart-security-fix /fix/ /"])
+
+    def test_a_pinned_base_moves_to_its_newest_image_when_that_has_the_fix(self):
+        pinned = f"FROM debian:13@sha256:{'a' * 64}\n"
+        self.assertEqual(self.fix(pinned, left_in_base=())[0], f"FROM debian:13@sha256:{'b' * 64}\n")
+        self.assertIn("--only-upgrade", self.fix(pinned)[0])
+
+    def test_a_later_fix_replaces_the_lines_of_an_earlier_one(self):
+        once, _ = self.fix("FROM debian:13\n", packages=("zlib",))
+        twice, _ = self.fix(once)
+        self.assertEqual(twice.count("jumpstart-security-fix start"), 1)
+        self.assertIn("start: openssl zlib\n", twice)
+
+    def test_the_same_change_twice_is_none(self):
+        for fails in ("^$", "only-upgrade"):  # with a shell and without
+            once, _ = self.fix("FROM go AS build\n\nFROM debian:13\nCMD x\n\n", fails=fails)
+            self.assertIsNone(self.fix(once, fails=fails)[1])
+            again, _ = self.fix(once, fails=fails, packages=("zlib",))
+            self.assertEqual(again.replace("openssl zlib", "openssl"), once)
+
+    def test_it_says_when_nothing_works(self):
+        text, group = self.fix("FROM debian:13\n", fails=".")
+        self.assertEqual((text, [r["package"] for r in group["left"]]), ("", ["openssl"]))
+
+
 class PatchWhen(unittest.TestCase):
     def test_only_on_main_unless_asked(self):
-        for setting, on_main, want in (("overdue", "true", "overdue"), ("overdue", "false", ""), ("never", "true", ""), ("always", "false", "always"), ("no", "true", None)):
+        for setting, on_main, want in (("overdue", "true", "overdue"), ("overdue", "false", ""), ("never", "true", "never"), ("never", "false", ""), ("always", "false", "always"), ("no", "true", None)):
             with self.subTest(setting=setting, on_main=on_main), tempfile.TemporaryDirectory() as tmp:
                 done = subprocess.run(["bash", "-c", script("container-build.yml", "build", "Names")], capture_output=True, text=True, env={
                     "PATH": os.environ["PATH"], "GITHUB_OUTPUT": f"{tmp}/out", "SERVICE": "api", "PATCH": setting, "ON_MAIN": on_main,

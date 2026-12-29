@@ -84,10 +84,10 @@ Cutting releases, hotfixes and rollbacks:
   added fails at once.
 - **A system package can't stop `main`.** The daily `image-rescan` rebuilds on the
   newest base image. If that still lacks the fix when the days run out,
-  `container-build` installs the fixed package on top of the image and warns. A
-  library needs a new version in the lock file.
-- **`security-fix` works out the update for a library.** Run it every few hours. It
-  updates the lock file, checks that the vulnerability is gone, and leaves the result
+  `container-build` installs the fixed package on top of the image and warns. The same
+  run works out the change to your Dockerfile, and Jumpstart opens it as a pull request.
+- **`security-fix` works out the update for a library.** Run it every few hours. A build
+  of `main` also runs it when its scan finds a new one. It updates the lock file, checks that the vulnerability is gone, and leaves the result
   for Jumpstart, which opens the pull request. It holds no key that can write.
 - **`security-label` marks the pull requests to merge first.** One that fixes a
   High or Critical vulnerability gets the labels `High Priority` and `Security`,
