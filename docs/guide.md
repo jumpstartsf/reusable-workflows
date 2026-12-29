@@ -86,9 +86,9 @@ Cutting releases, hotfixes and rollbacks:
   newest base image. If that still lacks the fix when the days run out,
   `container-build` installs the fixed package on top of the image and warns. A
   library needs a new version in the lock file.
-- **`security-fix` opens the pull request for a library.** Run it every few hours. It
-  updates the lock file on `main`, checks that the vulnerability is gone, and lists
-  what needs a person in one issue.
+- **`security-fix` works out the update for a library.** Run it every few hours. It
+  updates the lock file, checks that the vulnerability is gone, and leaves the result
+  for Jumpstart, which opens the pull request. It holds no key that can write.
 - **`security-label` marks the pull requests to merge first.** One that fixes a
   High or Critical vulnerability gets the labels `High Priority` and `Security`,
   whoever opened it.
