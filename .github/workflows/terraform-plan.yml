@@ -334,13 +334,21 @@ jobs:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
 
+      # Terraform takes a provider from the cache only if a committed lock file
+      # lists it, so without lock files the download would be for nothing.
       - name: Provider cache
+        id: providers
+        env:
+          LOCKS: ${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
         run: |
           mkdir -p "$HOME/.terraform.d/plugin-cache"
           echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+          # Jumpstart's own runners keep providers on the machine (JUMPSTART_PROVIDERS).
+          [ ! -d "${JUMPSTART_PROVIDERS:-}" ] || exit 0
+          if [ -n "$LOCKS" ]; then echo "cache=true" >> "$GITHUB_OUTPUT"; fi
 
-      # Terraform checks cached providers against the committed lock files.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.providers.outputs.cache == 'true'
         with:
           path: ~/.terraform.d/plugin-cache
           key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
@@ -403,7 +411,10 @@ jobs:
               providers.append(name)
           # Terraform itself refuses every other one, and looks nowhere else.
           full = json.dumps([p if p.count("/") == 2 else f"registry.terraform.io/{p}" for p in providers])
-          pathlib.Path(os.environ["RUNNER_TEMP"], "terraform.rc").write_text(f"provider_installation {{\n  direct {{\n    include = {full}\n  }}\n}}\n")
+          # A runner can keep providers on its machine. The registry has the rest.
+          kept = os.environ.get("JUMPSTART_PROVIDERS", "")
+          kept = f"  filesystem_mirror {{\n    path    = {json.dumps(kept)}\n    include = {full}\n  }}\n" if os.path.isdir(kept) else ""
+          pathlib.Path(os.environ["RUNNER_TEMP"], "terraform.rc").write_text(f"provider_installation {{\n{kept}  direct {{\n    include = {full}\n  }}\n}}\n")
 
           # Downloads the modules and runs nothing.
           if not bad and subprocess.run(["terraform", f"-chdir={stack}", "get", "-no-color"]).returncode:

@@ -169,13 +169,19 @@ jobs:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
 
+      # Terraform takes a provider from the cache only if a committed lock file
+      # lists it, so without lock files the download would be for nothing.
       - name: Provider cache
+        id: providers
+        env:
+          LOCKS: ${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
         run: |
           mkdir -p "$HOME/.terraform.d/plugin-cache"
           echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+          if [ -n "$LOCKS" ]; then echo "cache=true" >> "$GITHUB_OUTPUT"; fi
 
-      # Terraform checks cached providers against the committed lock files.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.providers.outputs.cache == 'true'
         with:
           path: ~/.terraform.d/plugin-cache
           key: terraform-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.infra_dir)) }}
