@@ -339,7 +339,10 @@ jobs:
             # Only stacks found here. Any other path, such as ../elsewhere, would
             # run as admin without the review infra/ gets.
             read -ra asked <<< "$STACKS"
-            for s in "${asked[@]}"; do
+            for i in "${!asked[@]}"; do
+              s=${asked[i]#./}
+              s=${s%/}
+              asked[i]=$s
               [[ " ${all[*]} " == *" $s "* ]] || {
                 echo "::error title=No such stack::'$s' isn't a stack in $INFRA_DIR. Choose from: ${all[*]}"
                 exit 1

@@ -458,7 +458,8 @@ class Stacks(unittest.TestCase):
     def test_only_what_is_there(self):
         self.assertEqual(self.order("")[:2], (0, ["foundation/bootstrap", "envs/dev"]))
         self.assertEqual(self.order("envs/dev")[:2], (0, ["envs/dev"]))
-        for asked in ("../elsewhere", "envs/dev ../elsewhere", "no-backend", "envs/de.", "./envs/dev", "/tmp"):
+        self.assertEqual(self.order("./envs/dev/ foundation/bootstrap")[:2], (0, ["foundation/bootstrap", "envs/dev"]))
+        for asked in ("../elsewhere", "envs/dev ../elsewhere", "no-backend", "envs/de.", "envs/dev/../../../elsewhere", "/tmp"):
             with self.subTest(asked):
                 code, found, said = self.order(asked)
                 self.assertEqual((code, found), (1, []))
