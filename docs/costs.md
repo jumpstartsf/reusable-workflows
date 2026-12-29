@@ -46,7 +46,7 @@ which say what they cost and need themselves.
 | [`access-cleanup`](workflows.md#access-cleanupyml) | 1* | A GitHub App that opens pull requests |
 | [`access-review`](workflows.md#access-reviewyml) | 1 a quarter* | A GitHub App that opens pull requests |
 | [`secret-scan`](workflows.md#secret-scanyml) | 1 | Nothing |
-| [`security-fix`](workflows.md#security-fixyml) | 2 a run, so 8 a day when it runs every 6 hours | The [Jumpstart-sf Write app](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional), for pull requests that open by themselves |
+| [`security-fix`](workflows.md#security-fixyml) | 2 a run, so 8 a day when it runs every 6 hours. 2 more when a build of `main` finds a new one | The [Jumpstart-sf Write app](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional), for pull requests that open by themselves |
 | [`security-label`](workflows.md#security-labelyml) | 1 per pull request that changes a lock file | Nothing |
 | [`jumpstart-report`](workflows.md#jumpstart-reportyml) | 1 a night | An `infra/jumpstart.yaml`. `gws-identity` and a Cloudflare read-only key for those parts |
 | [`jumpstart-evidence`](workflows.md#jumpstart-evidenceyml) | 1 a night | `aws-log-archive` with the evidence locker on |

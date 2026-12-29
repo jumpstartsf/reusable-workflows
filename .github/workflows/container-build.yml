@@ -5,7 +5,11 @@
 # The image is what the Dockerfile says, with one exception. When main would stop
 # deploying because a system package has a High or Critical vulnerability, and the
 # base image still hasn't got the fix, the build installs the fixed package on top
-# and warns. Libraries need a new version in the service's lock file.
+# and warns. In the same run it works out the change to the Dockerfile that does
+# the same, and Jumpstart opens that as a pull request, so the code catches up.
+#
+# Libraries need a new version in the service's lock file. When a build of main
+# finds a new one, security-fix works that out in the same run.
 #
 # Holds no cloud credentials.
 # Inputs and outputs: docs/workflows.md
@@ -54,7 +58,7 @@ on:
         type: boolean
         default: false
       patch_system_packages:
-        description: When to install fixed system packages on top of the built image. overdue does it only on main, and only for ones that would stop the deploy. never leaves the image as its Dockerfile made it, so main can stop. always does it in every build, for testing.
+        description: When to install fixed system packages on top of the built image. overdue does it only on main, and only for ones that would stop the deploy. never leaves the image as its Dockerfile made it, so main can stop, and only works out the change to the Dockerfile. always does it in every build, for testing.
         type: string
         default: overdue
       retention_days:
@@ -113,8 +117,7 @@ jobs:
           set -euo pipefail
           case "$PATCH" in
             always) ;;
-            overdue) [ "$ON_MAIN" = true ] || PATCH="" ;;
-            never) PATCH="" ;;
+            overdue | never) [ "$ON_MAIN" = true ] || PATCH="" ;;
             *) echo "::error::patch_system_packages must be overdue, never or always."; exit 1 ;;
           esac
           tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -215,12 +218,19 @@ jobs:
             "$work/image.json" > "$work/report.json"
           count=$(jq '[.Results[].Vulnerabilities[]] | length' "$work/report.json")
           echo "$count system package finding(s) would stop the deploy."
-          if [ "$count" -gt 0 ]; then echo "count=$count" >> "$GITHUB_OUTPUT"; fi
+          if [ "$count" -gt 0 ]; then
+            mkdir "$work/built"
+            tar -xf "$RUNNER_TEMP/image/image.tar" -C "$work/built"
+            echo "count=$count" >> "$GITHUB_OUTPUT"
+          else
+            # Closes the pull request of an earlier build.
+            jq -nc --arg commit "$GITHUB_SHA" '{version: 1, commit: $commit, groups: []}' > "$work/security-fix.json"
+          fi
 
       # Replaces the archive only once the patched image is complete.
       - name: Patch system packages
         id: patch
-        if: steps.overdue.outputs.count != ''
+        if: steps.overdue.outputs.count != '' && steps.names.outputs.patch != 'never'
         continue-on-error: true
         timeout-minutes: 15
         env:
@@ -232,7 +242,7 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/patch"
-          mkdir -p "$work/built" "$work/context"
+          mkdir -p "$work/context"
           case "$(uname -m)" in
             x86_64) arch=amd64 sum="$COPA_SHA256_X64" ;;
             aarch64 | arm64) arch=arm64 sum="$COPA_SHA256_ARM64" ;;
@@ -243,7 +253,6 @@ jobs:
           echo "$sum  $work/copa.tar.gz" | sha256sum --check --quiet
           tar -xzf "$work/copa.tar.gz" -C "$work" copa
 
-          tar -xf "$RUNNER_TEMP/image/image.tar" -C "$work/built"
           patch() {
             "$work/copa" patch --input-oci-layout "$work/built" --report "$work/report.json" --oci-dir "$work/patched" \
               --tag "docker.io/$LOCAL" --compression gzip --addr "buildx://$BUILDER" --progress plain --timeout 5m "$@"
@@ -283,6 +292,181 @@ jobs:
           { echo "digest=$digest"; echo "patched=$patched"; } >> "$GITHUB_OUTPUT"
           cat "$work/summary.md" >> "$GITHUB_STEP_SUMMARY"
           echo "::warning title=$SERVICE was patched in the build::The base image still lacks the fix for $count High or Critical finding(s), so the build installed the fixed system packages. The job summary lists them."
+
+      # The same fix as a change to the Dockerfile, for a pull request.
+      - name: Fix for the Dockerfile
+        if: steps.overdue.outputs.count != ''
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          PLATFORM: ${{ inputs.platform }}
+          BUILDER: ${{ steps.buildx.outputs.name }}
+          CACHE: ${{ runner.temp }}/trivy-cache
+          WORK: ${{ runner.temp }}/patch
+        run: |
+          set -euo pipefail
+          cat > "$WORK/dockerfix.py" <<'PY'
+          """Works out the change to the Dockerfile that installs the fixed system packages,
+          and tries it on the image that was just built. Writes security-fix.json."""
+          import base64, json, os, pathlib, re, subprocess, sys
+
+          WORK, PATH = pathlib.Path(os.environ["WORK"]), pathlib.PurePosixPath(os.path.normpath(os.environ["DOCKERFILE"]))
+          START, END = "# jumpstart-security-fix start:", "# jumpstart-security-fix end"
+          NOTE = "# The base image lacks fixes for these packages. Delete these lines once it has them."
+
+
+          def run(*command):
+              r = subprocess.run(command, capture_output=True, text=True)
+              if r.returncode:
+                  print((r.stdout + r.stderr)[-1500:], flush=True)
+              return r
+
+
+          def scan(*target):
+              """({key of each vulnerability left}, {package: version}), or None."""
+              r = run("docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", "-v", f"{WORK}:/work", "-v", f"{os.environ['CACHE']}:/cache",
+                      os.environ["TRIVY_IMAGE"], "image", *target, "--scanners", "vuln", "--pkg-types", "os", "--ignore-unfixed", "--list-all-pkgs",
+                      "--format", "json", "--cache-dir", "/cache", "--quiet")
+              if r.returncode:
+                  return None
+              results = json.loads(r.stdout).get("Results") or []
+              versions = {p["Name"]: "-".join(filter(None, (p.get("Version"), p.get("Release")))) for x in results for p in x.get("Packages") or []}
+              return {(v["VulnerabilityID"], v["PkgName"]) for x in results for v in x.get("Vulnerabilities") or []}, versions
+
+
+          def without_fix(text):
+              """The Dockerfile without the lines of an earlier fix, and the packages they named."""
+              kept, packages, inside, ended = [], set(), False, False
+              for line in text.rstrip().splitlines():
+                  after, ended = ended, inside and line.startswith(END)
+                  if line.startswith(START):
+                      inside = True
+                      packages |= set(line[len(START):].split())
+                  elif inside:
+                      inside = not ended
+                  elif line.strip() or not after:
+                      kept.append(line)
+              return "\n".join(kept).rstrip().splitlines(), packages
+
+
+          def recipes(family, release, packages, user):
+              """[(lines before the final stage, lines at its end)], likeliest first."""
+              names = " ".join(packages)
+              commands = {
+                  "alpine": [f"apk upgrade --no-cache {names}"], "wolfi": [f"apk upgrade --no-cache {names}"], "chainguard": [f"apk upgrade --no-cache {names}"],
+                  "debian": [f"apt-get update \\\n  && apt-get install -y --only-upgrade --no-install-recommends {names} \\\n  && rm -rf /var/lib/apt/lists/*"],
+              }
+              commands["ubuntu"] = commands["debian"]
+              out = []
+              for command in commands.get(family, [f"{tool} upgrade -y {names} && {tool} clean all" for tool in ("dnf", "microdnf", "yum")]):
+                  out.append(([], [*(["USER root"] if user else []), "RUN " + command, *([f"USER {user}"] if user else [])]))
+              if family == "debian":
+                  # Distroless: no shell and no package manager, so another stage unpacks them.
+                  out.append(([f"FROM public.ecr.aws/docker/library/debian:{release.split('.')[0]}-slim AS jumpstart-security-fix", "WORKDIR /tmp",
+                               f"RUN apt-get update && apt-get download {names} \\\n  && mkdir -p /fix/var/lib/dpkg/status.d \\\n  && for deb in *.deb; do \\\n"
+                               '       dpkg-deb -x "$deb" /fix \\\n       && dpkg-deb -f "$deb" > "/fix/var/lib/dpkg/status.d/$(dpkg-deb -f "$deb" Package)" || exit 1; \\\n     done'],
+                              ["COPY --from=jumpstart-security-fix /fix/ /"]))
+              return out
+
+
+          def block(packages, lines):
+              return [START + " " + " ".join(packages), NOTE, *lines, END] if lines else []
+
+
+          def final_stage(lines):
+              """Where the last FROM is, and where the comment above it starts."""
+              at = max(i for i, line in enumerate(lines) if re.match(r"\s*FROM\s", line, re.I))
+              top = at
+              while top and re.match(r"#(?!\s*(syntax|escape|check)\s*=)", lines[top - 1]):
+                  top -= 1
+              return at, top
+
+
+          def newer_base(lines):
+              """The Dockerfile with the newest image of the tag its pinned base has, and that image."""
+              at, _ = final_stage(lines)
+              m = re.search(r"\s([\w./:-]+:[\w.-]+)@(sha256:[0-9a-f]{64})", lines[at])
+              if not m:
+                  return None
+              r = run("docker", "buildx", "imagetools", "inspect", m[1], "--format", "{{json .Manifest.Digest}}")
+              digest = r.stdout.strip().strip('"')
+              if r.returncode or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or digest == m[2]:
+                  return None
+              # The same digest elsewhere in the file is the same image.
+              return [line.replace(m[2], digest) for line in lines], f"{m[1]}@{digest}"
+
+
+          def tried(before, after):
+              """What scanning the built image with these lines on top finds."""
+              folder = WORK / "try"
+              folder.mkdir(exist_ok=True)
+              (folder / "Dockerfile").write_text("\n".join([*before, "FROM image", *after]) + "\n")
+              layout = f"oci-layout://{WORK}/built@{json.loads((WORK / 'built/index.json').read_text())['manifests'][0]['digest']}"
+              r = run("docker", "buildx", "build", "--builder", os.environ["BUILDER"], "--platform", os.environ["PLATFORM"], "--provenance=false",
+                      "--build-context", f"image={layout}", "--output", f"type=docker,oci-mediatypes=true,dest={WORK}/try.tar", str(folder))
+              return None if r.returncode else scan("--input", "/work/try.tar")
+
+
+          def main():
+              report = json.loads((WORK / "report.json").read_text())
+              wanted = {(v["VulnerabilityID"], v["PkgName"]): v for x in report["Results"] for v in x["Vulnerabilities"]}
+              meta = report.get("Metadata") or {}
+              system, user = meta.get("OS") or {}, ((meta.get("ImageConfig") or {}).get("config") or {}).get("User") or ""
+              now = pathlib.Path(PATH).read_text()
+              kept, earlier = without_fix(now)
+              packages = sorted(earlier | {p for _, p in wanted})
+              best, best_left, versions = None, set(wanted), {}
+
+              def consider(text, found):
+                  nonlocal best, best_left, versions
+                  if found and len(left := found[0] & set(wanted)) < len(best_left):
+                      best, best_left, versions = text, left, found[1]
+
+              if all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]*", p) for p in packages) and re.fullmatch(r"[\w.:-]*", user):
+                  newer = newer_base(kept)
+                  if newer:
+                      consider(newer[0], scan("--platform", os.environ["PLATFORM"], newer[1]))
+                  at, top = final_stage(kept)
+                  for before, after in recipes(system.get("Family", ""), system.get("Name", ""), packages, user):
+                      if not best_left:
+                          break
+                      text = [*kept[:top], *block(packages, before), *([""] if before else []), *kept[top:], "", *block(packages, after)]
+                      consider(text, tried(before, after))
+
+              row = lambda k: {"id": k[0], "severity": wanted[k]["Severity"], "package": k[1], "from": wanted[k]["InstalledVersion"],
+                               "to": versions.get(k[1], "removed"), "fix": wanted[k]["FixedVersion"]}
+              order = lambda r: (r["severity"] != "CRITICAL", r["package"], r["id"])
+              fixed = sorted((row(k) for k in wanted if k not in best_left), key=order)
+              text = "\n".join(best or []) + "\n"
+              has_it = best and text.split() == now.split()
+              (WORK / "security-fix.json").write_text(json.dumps({"version": 1, "commit": os.environ["GITHUB_SHA"], "groups": [] if has_it else [
+                  {"lock": str(PATH), "fixed": fixed, "left": sorted((row(k) for k in best_left), key=order),
+                   "files": {str(PATH): base64.b64encode(text.encode()).decode()} if fixed else {}}]}))
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  if has_it:
+                      f.write(f"## Your Dockerfile already has this fix\n\nThe build used an older copy of it from the layer cache. A build with `fresh` installs the fixed packages.\n")
+                  elif fixed:
+                      f.write(f"## The same fix for your Dockerfile\n\nWith this `{PATH}`, the image has the fixed packages without help from the build. "
+                              "It was tried on this image. If Jumpstart looks after this repo, it opens the pull request.\n\n"
+                              f"```dockerfile\n{text}```\n")
+                  else:
+                      f.write(f"## No fix for your Dockerfile\n\nNo change to `{PATH}` was found that installs the fixed packages. Move to a newer base image.\n")
+
+
+          main()
+          PY
+          python3 -I "$WORK/dockerfix.py"
+      # Jumpstart's API reads it (managed upkeep).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.names.outputs.patch != ''
+        continue-on-error: true
+        with:
+          name: ${{ steps.names.outputs.patch == 'always' && format('security-fix-trial-{0}', inputs.service) || format('security-fix-image-{0}', inputs.service) }}
+          path: ${{ runner.temp }}/patch/security-fix.json
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
 
       - name: Check the digest
         env:
@@ -344,6 +528,8 @@ jobs:
     needs: build
     runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.scan_runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 20
+    outputs:
+      libraries: ${{ steps.trivy.outputs.libraries }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -382,6 +568,7 @@ jobs:
           restore-keys: image-seen-${{ inputs.service }}.
 
       - name: Trivy
+        id: trivy
         env:
           SERVICE: ${{ inputs.service }}
           DOCKERFILE: ${{ inputs.dockerfile }}
@@ -389,6 +576,7 @@ jobs:
           CACHE: ${{ runner.temp }}/trivy-cache
           PATCHED: ${{ needs.build.outputs.patched || '{}' }}
           ONLY_ADDED: ${{ github.event_name == 'pull_request' || inputs.scan_only_added }}
+          ON_MAIN: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/trivy-out"
@@ -424,14 +612,20 @@ jobs:
           jq --slurpfile built "$RUNNER_TEMP/baseline/since.json" '[.Results[]? | (.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)"]
             + ($built[0] | keys) | unique' "$out/main.json" > "$out/known.json"
           jq -c --slurpfile known "$out/known.json" --argjson now "$(date +%s)" \
-            --slurpfile built "$RUNNER_TEMP/baseline/since.json" --slurpfile seen "$RUNNER_TEMP/seen/since.json" '.Results[]? | .Target as $t |
+            --slurpfile built "$RUNNER_TEMP/baseline/since.json" --slurpfile seen "$RUNNER_TEMP/seen/since.json" '.Results[]? | .Target as $t | (.Class != "os-pkgs") as $library |
             ((.Vulnerabilities // [])[] | "\(.VulnerabilityID) \(.PkgName)" as $key | ($known[0] | index($key) != null) as $known |
-              {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)", at: $t, known: $known, key: $key,
+              {sev: .Severity, id: .VulnerabilityID, title: "\(.PkgName) \(.InstalledVersion) → \(.FixedVersion)", at: $t, known: $known, key: $key, library: $library,
                since: (if $known then ([$built[0][$key], $seen[0][$key]] | map(values) | min // $now) else 0 end)}),
             ((.Secrets // [])[] | {sev: .Severity, id: .RuleID, title: .Title, at: "\($t):\(.StartLine // "")"}),
             ((.Misconfigurations // [])[] | {sev: .Severity, id: (.AVDID // .ID), title: .Title, at: $t, config: true})' \
             "$out/image.json" "$out/dockerfile.json" > "$out/findings.json"
           jq -s --argjson patched "$PATCHED" '$patched + (map(select(.key) | {(.key): .since}) | add // {})' "$out/findings.json" > "$out/since.json"
+          # A library's vulnerability that main's last build didn't have starts
+          # security-fix right away.
+          if [ "$ON_MAIN" = true ] && jq -se --arg f "${FAIL_ON:-HIGH}" --slurpfile built "$RUNNER_TEMP/baseline/since.json" '{"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1} as $r
+              | any(.[]; .library and ($r[.sev] // 0) >= $r[$f] and ($built[0][.key] == null))' "$out/findings.json" > /dev/null; then
+            echo "libraries=true" >> "$GITHUB_OUTPUT"
+          fi
           # On main, one that a change to main didn't add may stay for 2 days
           # (Critical) or 7 days (the rest).
           if [ "$ONLY_ADDED" != true ]; then
@@ -503,3 +697,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/baseline
           key: image-parts-${{ inputs.service }}.${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # A vulnerability is found here first, so its fix doesn't wait for the
+  # schedule. It can't stop the deploy.
+  libraries:
+    name: Library fixes for ${{ inputs.service }}
+    needs: scan
+    if: "!cancelled() && needs.scan.outputs.libraries == 'true'"
+    uses: jumpstartsf/reusable-workflows/.github/workflows/security-fix.yml@v1
+    with:
+      runner: ${{ inputs.scan_runner }}
+      fail_run: false

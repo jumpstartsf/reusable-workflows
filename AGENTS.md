@@ -72,6 +72,9 @@ merge on their next run. To use the workflows, start with the
   `main`, and only when a system package would otherwise stop the deploy. What it
   patched stays in `since.json`, or a pull request's unpatched image would seem to
   add it.
+- The fixes for a pull request are artifacts that Jumpstart's API reads by name:
+  `security-fix` (`fixes.json`) and `security-fix-image-<service>`, both with
+  `version: 1`. The API takes them only from runs of the default branch.
 - No step runs `terraform destroy`, `import` or `state`.
 - `terraform-apply` never applies a plan after which its own role wouldn't
   trust the run.

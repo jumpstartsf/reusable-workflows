@@ -252,8 +252,19 @@ distroless images, which have no package manager.
 - If patching fails, the image stays as it was built and the scan decides.
 - Pull requests, hotfixes and other branches are never patched.
 
-Libraries need a new version in the service's lock file. Tools a base image ships,
-such as npm or pip, wait for its maker, so leave those out of the final image.
+The same run works out the change to the Dockerfile, so your code catches up with the
+image. It moves a base image pinned by digest to its newest one, or else installs the
+fixed packages at the end of the last stage. It tries the change on the image and scans
+again. The run's summary shows the result, and the artifact
+`security-fix-image-<service>` keeps it for 7 days. For a repo that Jumpstart looks
+after, [managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional)
+opens it as a pull request within 5 minutes, unless an open one already fixes the same
+vulnerabilities in that file. With `patch_system_packages: never` you still get it.
+
+Libraries need a new version in the service's lock file. When a build of `main` finds
+one with a new vulnerability, it runs [`security-fix`](#security-fixyml) after the scan.
+That can't stop the deploy, which waits about 2 minutes for it. Tools a base image
+ships, such as npm or pip, wait for its maker, so leave those out of the final image.
 
 #### What a scan fails on
 
@@ -588,12 +599,14 @@ update the libraries that `package.json` names.
 
 The result is the artifact `security-fix`, kept for 7 days. For a repo that Jumpstart
 looks after, [managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional)
-reads it within 15 minutes and opens one pull request per lock file, labeled
-`High Priority` and `Security`. What needs a person, such as a new major version of
+reads it within 5 minutes and opens one pull request per lock file, labeled
+`High Priority` and `Security`, unless an open one already fixes the same
+vulnerabilities in that file. What needs a person, such as a new major version of
 another library, is an alert in the app. Without Jumpstart, the run's summary lists the
 updates.
 
-Call it on `schedule`, such as every 6 hours, and on `workflow_dispatch`. It needs no
+Call it on `schedule`, such as every 6 hours, and on `workflow_dispatch`.
+`container-build` also runs it when `main` has a newly found one. It needs no
 secrets. Its one input of its own is `fail_run` (`true`): turn it off inside a build,
 which must not stop because this couldn't finish.
 

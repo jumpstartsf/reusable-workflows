@@ -3,7 +3,7 @@
 #
 # It updates only the vulnerable libraries, or what pulls them in, scans again,
 # and lists what that fixed. The result is the artifact "security-fix". For a
-# client that Jumpstart looks after, Jumpstart's API reads it within 15 minutes
+# client that Jumpstart looks after, Jumpstart's API reads it within 5 minutes
 # and opens the pull request as the Jumpstart-sf Write app, or an alert for what
 # it couldn't fix. So this holds no key, and only reads the repo.
 #
