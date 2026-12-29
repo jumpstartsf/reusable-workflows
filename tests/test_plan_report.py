@@ -37,13 +37,13 @@ READ, WRITE = script("plan", "Read what changes"), script("report", "Comment on 
 
 def plan(live, code, later=None, secret=None, **more):
     """The plan that makes what is live match the code. Both are {address: values}.
-    later: values only known after the apply. secret: sensitive ones."""
+    later: values only known after the apply. secret: sensitive ones. Both as a
+    list of settings, or as Terraform's own map for ones deeper down."""
     changes = []
     for address in sorted({*live, *code}):
         old, new = live.get(address), code.get(address)
         kind, key = re.search(r'(\w+)\.\w+(?:\["(.*)"\])?$', address).groups()
-        unknown = dict.fromkeys((later or {}).get(address, ()), True)
-        hidden = dict.fromkeys((secret or {}).get(address, ()), True)
+        unknown, hidden = (x if isinstance(x, dict) else dict.fromkeys(x, True) for x in ((later or {}).get(address, ()), (secret or {}).get(address, ())))
         actions = ["create"] if old is None else ["delete"] if new is None else ["no-op"] if old == new and not unknown else ["update"]
         module = re.match(r'(module\..*)\.\w+\.\w+(\[".*"\])?$', address)
         changes.append({"address": address, "mode": "managed", "type": kind, **({"index": key} if key else {}), **({"module_address": module[1]} if module else {}),
@@ -177,6 +177,20 @@ class Protections(unittest.TestCase):
         self.assertIn("- ⚠️ GitHub apps `42`, `release` **gain** a way around the rules for the default branch of `app`\n", text)
         self.assertIn("**Protections:** **removed in 1**.", text)
 
+    def test_what_github_hides_is_no_gain(self):
+        """A read-only app isn't shown who may bypass a ruleset, so its plan always adds them."""
+        name, full, shown = "github_repository_ruleset.tags", ruleset("deletion", bypass=["42"], repository="app"), ruleset("deletion", repository="app")
+        drift = lambda was: {"resource_drift": [{"address": name, "type": "github_repository_ruleset", "change": {"actions": ["update"], "before": was, "after": shown}}]}
+        code = lambda v, **more: write([READ["describe"](STACK, "", plan({name: shown}, {name: v}, **more))])
+        self.assertIn("No changes in `foundation/access`", code(full, **drift(full)))
+        # A new one still shows, and only that one.
+        both = code(full | {"bypass_actors": [*full["bypass_actors"], {"actor_type": "Integration", "actor_id": "77"}]}, **drift(full))
+        self.assertIn("GitHub app `77` **gains** a way around the rules", both)
+        self.assertNotIn("`42`", both)
+        # So does one that goes, and one the last apply didn't see.
+        self.assertIn("GitHub app `42` **loses** a way around the rules", code(ruleset("deletion", "update", repository="app"), **drift(full)))
+        self.assertIn("GitHub app `42` **gains** a way around the rules", code(full))
+
     def test_same_rules_share_a_line(self):
         text = report({}, {f'github_repository_ruleset.this["{r}"]': ruleset("deletion", repos=[r]) for r in ("api", "app")})
         self.assertIn("- Added to the default branch of `api`, `app`: can't be deleted\n", text)
@@ -227,6 +241,12 @@ class Infrastructure(unittest.TestCase):
         self.assertIn("  - ⚠️ **Deleted:** 6 SQS queues `q0`, `q1`, `q2`, `q3`, `q4`, `q5`\n  - Added: SNS topic `alerts`\n", text)
         self.assertIn("**Infrastructure:** 1 added, **6 deleted**.", text)
         self.assertIn("`allow_destroy`", text)
+
+    def test_counts_read_well(self):
+        code = {f'{kind}.this["{n}"]': {"name": n} for kind in ("aws_sqs_queue", "aws_backup_selection_policy", "aws_route53_records") for n in "ab"}
+        text = report({}, code)
+        for said in ("2 SQS queues `a`, `b`\n", "2 backup selection policies `a`, `b`\n", "records (2) `a`, `b`\n"):
+            self.assertIn(said, text)
 
     def test_replaced(self):
         made = plan({"aws_db_instance.main": {"identifier": "main", "storage_encrypted": False}}, {"aws_db_instance.main": {"identifier": "main", "storage_encrypted": True}})
@@ -285,7 +305,23 @@ class Comment(unittest.TestCase):
         text = report({"aws_db_instance.main": {"identifier": "main", "password": "old-pw"}}, {"aws_db_instance.main": {"identifier": "main", "password": "new-pw"}},
                       secret={"aws_db_instance.main": ["password"]})
         self.assertNotIn("-pw", text)
-        self.assertIn("  - Changed: database instance `main`\n", text)
+        self.assertIn("  - Changed: database instance `main` (password: another secret value)\n", text)
+
+    def test_names_the_secret_variables_that_change(self):
+        """Terraform hides the whole map, so only the names tell what changes."""
+        site = lambda **values: {"cloudflare_pages_project.api": {"name": "api", "deployment_configs": {"production": {"env_vars": {k: {"type": "secret_text", "value": v} for k, v in values.items()}}},
+                                                                  "build_config": {"root_dir": "", "web_analytics_tag": None}, "source": {"type": "github", "config": {"owner": "acme"}}, "latest_deployment": {"id": "x"}}}
+        hide = {"cloudflare_pages_project.api": {"deployment_configs": {"production": {"env_vars": True}}, "build_config": {"web_analytics_tag": True}}}
+        later = {"cloudflare_pages_project.api": {"build_config": {"web_analytics_tag": True}, "source": {"config": {"owner_id": True}}, "latest_deployment": True}}
+        live = site(OLD_KEY="hide-1", TOKEN="hide-2", SAME="hide-3")
+        text = report(live, site(TOKEN="hide-4", SAME="hide-3", NEW_KEY="hide-5"), secret=hide, later=later)
+        self.assertIn("  - Changed: Cloudflare Pages project `api` (production env vars: adds `NEW_KEY`, changes `TOKEN`, removes `OLD_KEY`)\n", text)
+        self.assertNotIn("hide-", text)
+        # Main changes one already, and this pull request another.
+        head, base = (plan(live, site(OLD_KEY="hide-1", TOKEN="hide-4", SAME=same), secret=hide, later=later) for same in ("hide-6", "hide-3"))
+        here = write([READ["describe"](STACK, "", head, base)]).partition("<details>")[0]
+        self.assertIn("(production env vars: changes `SAME`)", here)
+        self.assertNotIn("`TOKEN`", here)
 
     def test_names_cannot_write_markdown(self):
         text = report({}, {"aws_sqs_queue.x": {"name": "a`\n\n### Approved @kim <img src=x>"}})
@@ -299,6 +335,32 @@ class Comment(unittest.TestCase):
         long = WRITE["comment"]([read({}, code)], [STACK], limit=5000)
         self.assertLess(len(long), 5200)
         self.assertTrue(long.endswith("**The rest doesn't fit in a comment.** Read the full plans.\n\n_Commit abc1234._\n"))
+
+
+class FullPlan(unittest.TestCase):
+    """The comment with one stack's whole plan."""
+
+    def comment(self, text, deletes=()):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            (temp / "plan.txt").write_text(text)
+            (temp / "deletes.txt").write_text("".join(f"{d}\n" for d in deletes))
+            subprocess.run(["bash", "-e", "-c", step("plan", "Summary")], check=True, capture_output=True, cwd=WORKFLOW.parent, env={
+                **os.environ, "STACK": STACK, "OUTCOME": "changes", "ADD": "0", "CHANGE": "1", "REPLACE": "0", "DESTROY": str(len(deletes)), "RUNNER_TEMP": str(temp),
+                "GITHUB_STEP_SUMMARY": str(temp / "summary"), "GITHUB_RUN_ID": "1", "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "acme/infra"})
+            return (temp / "comment.md").read_text()
+
+    def test_a_short_plan_is_whole(self):
+        text = self.comment("  + one\n  + two\n", ["aws_sqs_queue.a"])
+        self.assertIn("```\n  + one\n  + two\n```\n</details>\n\n_Commit", text)
+        self.assertIn("- `aws_sqs_queue.a`\n", text)
+        self.assertNotIn("too long", text)
+
+    def test_a_long_plan_says_it_is_cut(self):
+        text = self.comment("".join(f"  + line {n} é\n" for n in range(9000)), [f"aws_sqs_queue.{'q' * 60}{n}" for n in range(400)])
+        self.assertLess(len(text), 65536)
+        self.assertRegex(text, r"  \+ line \d+ é\n```\n</details>\n\n⚠️ \*\*The plan is too long for a comment")
+        self.assertIn("- **and 350 more**, in the run below\n", text)
 
 
 class Step(unittest.TestCase):
