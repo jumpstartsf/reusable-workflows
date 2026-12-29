@@ -76,6 +76,9 @@ merge on their next run. To use the workflows, start with the
   `main`, and only when a system package would otherwise stop the deploy. What it
   patched stays in `since.json`, or a pull request's unpatched image would seem to
   add it.
+- A build of `main` works out the fix for every vulnerability it finds, right away, but
+  not twice in 24 hours for the same ones (`image-fix-<service>` in the cache). A change
+  to the Dockerfile comes only after a build without the cache still needed it.
 - The fixes for a pull request are artifacts that Jumpstart's API reads by name:
   `security-fix` (`fixes.json`) and `security-fix-image-<service>`, both with
   `version: 1`. The API takes them only from runs of the default branch.

@@ -11,6 +11,7 @@ jq and PyYAML:
     python3 -m unittest tests.test_scan_rule -v
 """
 import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -60,7 +61,7 @@ NOW = int(time.time())
 
 
 class Step(unittest.TestCase):
-    def run_step(self, code, out_dir, files, env, baseline=True, built=None, seen=None):
+    def run_step(self, code, out_dir, files, env, baseline=True, built=None, seen=None, worked_out=None, built_at=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             for folder in ("bin", "fake", "work", "temp/baseline", "temp/seen", "temp/image", f"temp/{out_dir}"):
@@ -73,6 +74,12 @@ class Step(unittest.TestCase):
                 (tmp / "temp/baseline/sbom.cdx.json").write_text("{}")
             with tarfile.open(tmp / "temp/image/image.tar", "w"):
                 pass
+            (tmp / "work/Dockerfile").write_text("FROM x\n")
+            if worked_out:
+                (tmp / "temp/worked-out").mkdir()
+                (tmp / "temp/worked-out/fix.json").write_text(json.dumps(worked_out))
+            if built_at:
+                (tmp / "temp/baseline/built-at").write_text(f"{built_at}\n")
             for folder, since in (("baseline", built), ("seen", seen)):
                 if since is not None:
                     (tmp / f"temp/{folder}/since.json").write_text(json.dumps(since))
@@ -194,41 +201,59 @@ class ContainerBuild(Step):
         self.assertIn("(already on main)", summary)
 
 
-class PatchInTheBuild(Step):
-    """Which system packages a build patches: only what the scan would stop main for."""
+class SystemPackages(Step):
+    """Which system packages a build patches, only what the scan would stop main for,
+    and when it works out a fix for the Dockerfile: right away, once."""
 
-    def overdue(self, image, main=None, patch="overdue", baseline=True, **since):
+    def look(self, image, main=None, patch="overdue", fresh="false", baseline=True, **since):
         done, _, output = self.run_step(
-            script("container-build.yml", "build", "System packages that would stop the deploy"), "patch",
-            {"image": image, "main": main or report()}, {"FAIL_ON": "HIGH", "PATCH": patch, "CACHE": "/tmp/trivy-cache"}, baseline, **since)
+            script("container-build.yml", "build", "System packages with a fix"), "patch", {"image": image, "main": main or report()},
+            {"FAIL_ON": "HIGH", "PATCH": patch, "FRESH": fresh, "DOCKERFILE": "Dockerfile", "CACHE": "/tmp/trivy-cache"}, baseline, **since)
         self.assertEqual(done.returncode, 0, done.stderr)
-        return output.strip()
+        return dict(line.split("=") for line in output.split())
+
+    def overdue(self, *args, **kwargs):
+        return int(self.look(*args, **kwargs)["overdue"])
+
+    def test_every_build_works_out_the_fix_for_what_it_finds(self):
+        both = report([flaw("CVE-1", "openssl"), flaw("CVE-3", "zlib", "MEDIUM")])
+        for since in ({}, {"built": {"CVE-1 openssl": NOW - 86400}}):
+            self.assertEqual(self.look(both, main=both, **since), {"overdue": "0", "todo": "true"})
+        self.assertEqual(self.look(report([flaw("CVE-3", "zlib", "MEDIUM")])), {"overdue": "0", "todo": "false"})
+
+    def test_it_does_not_work_out_the_same_fix_again_within_a_day(self):
+        both = report([flaw("CVE-1", "openssl")])
+        last = {"at": NOW - 3600, "dockerfile": hashlib.sha256(b"FROM x\n").hexdigest(), "keys": ["CVE-1 openssl", "CVE-2 gone"]}
+        for change, fresh, todo in (({}, "false", "false"), ({}, "true", "true"), ({"at": NOW - 90000}, "false", "true"),
+                                    ({"dockerfile": "other"}, "false", "true"), ({"keys": ["CVE-2 gone"]}, "false", "true")):
+            with self.subTest(change=change, fresh=fresh):
+                self.assertEqual(self.look(both, main=both, fresh=fresh, worked_out={**last, **change})["todo"], todo)
 
     def test_it_waits_until_the_days_have_run_out(self):
-        for severity, days, want in (("CRITICAL", 1.9, ""), ("CRITICAL", 2.1, "count=1"), ("HIGH", 6.9, ""), ("HIGH", 7.1, "count=1")):
+        for severity, days, want in (("CRITICAL", 1.9, 0), ("CRITICAL", 2.1, 1), ("HIGH", 6.9, 0), ("HIGH", 7.1, 1)):
             both = report([flaw("CVE-1", "openssl", severity)])
             with self.subTest(severity=severity, days=days):
                 self.assertEqual(self.overdue(both, main=both, seen={"CVE-1 openssl": int(NOW - days * 86400)}), want)
 
     def test_one_published_since_the_last_build_is_left_alone(self):
         both = report([flaw("CVE-1", "openssl")])
-        self.assertEqual(self.overdue(both, main=both), "")
+        self.assertEqual(self.overdue(both, main=both), 0)
 
     def test_it_patches_again_until_the_base_image_has_the_fix(self):
         built = {"CVE-1 openssl": NOW - 8 * 86400}
-        self.assertEqual(self.overdue(report([flaw("CVE-1", "openssl")]), built=built), "count=1")
-        self.assertEqual(self.overdue(report(), built=built), "")
+        self.assertEqual(self.overdue(report([flaw("CVE-1", "openssl")]), built=built), 1)
+        self.assertEqual(self.overdue(report(), built=built), 0)
 
     def test_a_lost_parts_list_does_not_stop_main(self):
-        self.assertEqual(self.overdue(report([flaw("CVE-1", "openssl")]), baseline=False), "count=1")
+        self.assertEqual(self.overdue(report([flaw("CVE-1", "openssl")]), baseline=False), 1)
 
     def test_only_what_would_stop_the_deploy(self):
         both = report([flaw("CVE-3", "zlib", "MEDIUM"), flaw("CVE-1", "openssl")])
-        self.assertEqual(self.overdue(both, main=both, built={"CVE-3 zlib": 1, "CVE-1 openssl": NOW}), "")
+        self.assertEqual(self.overdue(both, main=both, built={"CVE-3 zlib": 1, "CVE-1 openssl": NOW}), 0)
 
     def test_always_patches_right_away(self):
         both = report([flaw("CVE-1", "openssl")])
-        self.assertEqual(self.overdue(both, main=both, patch="always"), "count=1")
+        self.assertEqual(self.overdue(both, main=both, patch="always"), 1)
 
 
 # Builds "work" unless $FAILS matches the Dockerfile. A scan finds what is in $LEFT.
@@ -320,12 +345,18 @@ class PatchWhen(unittest.TestCase):
 
 
 class ImageRescan(Step):
-    def rescan(self, main, baseline=True, **since):
+    def rescan(self, main, baseline=True, scheduled="true", **since):
         done, summary, output = self.run_step(
             script("image-rescan.yml", "scan", "Rescan"), "rescan", {"scan": main, "main": main},
-            {"FAIL_ON": "HIGH"}, baseline, **since)
+            {"FAIL_ON": "HIGH", "SCHEDULED": scheduled}, baseline, **since)
         self.assertEqual(done.returncode, 0, done.stderr)
         return summary, output
+
+    def test_it_leaves_out_an_image_built_in_the_last_day(self):
+        flaws = report([flaw("CVE-1", "openssl")])
+        self.assertEqual(self.rescan(flaws, built_at=NOW - 3600)[1], "")
+        self.assertIn("rebuild=true", self.rescan(flaws, built_at=NOW - 90000)[1])
+        self.assertIn("rebuild=true", self.rescan(flaws, built_at=NOW - 3600, scheduled="false")[1])
 
     def test_a_system_package_starts_a_rebuild(self):
         summary, output = self.rescan(report([flaw("CVE-1", "openssl")]))

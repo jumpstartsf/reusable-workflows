@@ -92,7 +92,7 @@ What each one costs in GitHub minutes, and what it needs first, is in
 | [`worker-build`](docs/workflows.md#worker-buildyml) | Tests a Cloudflare Workers app, scans its packages and bundles it once |
 | [`worker-deploy`](docs/workflows.md#worker-deployyml) | Migrates the database, puts that bundle in one environment on Cloudflare, and goes back when it isn't healthy |
 | [`pages-deploy`](docs/workflows.md#pages-deployyml) | Puts the site CI built on a pull request on Cloudflare Pages, without building it again |
-| [`image-rescan`](docs/workflows.md#image-rescanyml) | Checks running images every day for new vulnerabilities, and rebuilds the ones a rebuild fixes |
+| [`image-rescan`](docs/workflows.md#image-rescanyml) | Checks images that `main` hasn't built in the last 24 hours for new vulnerabilities, and rebuilds the ones a rebuild fixes |
 
 **Releases**
 

@@ -338,16 +338,26 @@ distroless images, which have no package manager.
 - If patching fails, the image stays as it was built and the scan decides.
 - Pull requests, hotfixes and other branches are never patched.
 
-The same run works out the change to the Dockerfile, so your code catches up with the
-image. It moves a base image pinned by digest to its newest one, or else installs the
+#### Fixes as pull requests
+
+A build of `main` works out the fix for each vulnerability it finds at `scan_fail_on` or
+above, in the same run. It doesn't wait for the days to run out.
+
+For a system package, it first builds again without the layer cache, which can hold an
+older copy. If the new image has the fix, that is the image, and your code needs no
+change. If not, it works out a change to the Dockerfile. It moves a base image pinned by
+digest to its newest one, or else installs the
 fixed packages at the end of the last stage. It tries the change on the image and scans
-again. The run's summary shows the result, and the artifact
+again. This makes that one build longer, by about one more build. For the next 24
+hours, builds with the same Dockerfile and no newer vulnerability skip it.
+
+The run's summary shows the result, and the artifact
 `security-fix-image-<service>` keeps it for 7 days. For a repo that Jumpstart looks
 after, [managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional)
 opens it as a pull request within 5 minutes, unless an open one already fixes the same
 vulnerabilities in that file. With `patch_system_packages: never` you still get it.
 
-Libraries need a new version in the service's lock file. When a build of `main` finds
+A library needs a new version in the service's lock file. When a build of `main` finds
 one with a new vulnerability, it runs [`security-fix`](#security-fixyml) after the scan.
 That can't stop the deploy, which waits about 2 minutes for it. Tools a base image
 ships, such as npm or pip, wait for its maker, so leave those out of the final image.
@@ -515,7 +525,9 @@ builds of the project's production branch, or every merge is built there again.
 
 ### image-rescan.yml
 
-Checks the images `main` last built for vulnerabilities published since. When
+Checks the images `main` last built for vulnerabilities published since. On a schedule
+it leaves out an image that `main` built in the last 24 hours, because that build scanned
+it and worked out the [fixes](#fixes-as-pull-requests). When
 a system package needs a fix, it starts `deploy-<service>.yml`, to build on the newest
 base image. When a library does,
 the run fails, names it, and says when `main`
