@@ -652,8 +652,9 @@ reads it within 15 minutes and opens one pull request per lock file, labeled
 another library, is an alert in the app. Without Jumpstart, the run's summary lists the
 updates.
 
-Call it on `schedule`, such as every 6 hours, and on `workflow_dispatch`. It has no
-inputs of its own and needs no secrets.
+Call it on `schedule`, such as every 6 hours, and on `workflow_dispatch`. It needs no
+secrets. Its one input of its own is `fail_run` (`true`): turn it off inside a build,
+which must not stop because this couldn't finish.
 
 Permissions: `contents: read`.
 

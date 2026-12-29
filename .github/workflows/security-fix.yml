@@ -18,6 +18,10 @@ on:
         description: Runner label for this workflow's job. It needs what GitHub's ubuntu-24.04 image has (Docker, git, python3, node, go, cargo).
         type: string
         default: ubuntu-24.04
+      fail_run:
+        description: Fail the run when this can't finish. Turn off inside a build, which must not stop for it.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -35,6 +39,7 @@ jobs:
     name: Update vulnerable libraries
     runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').docker || inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: 30
+    continue-on-error: ${{ !inputs.fail_run }}
     permissions:
       contents: read
     steps:
