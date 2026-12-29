@@ -15,14 +15,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Only for the old images below. Every other job runs on main too: its scan is
-  # what the next pull request is compared with.
+  # What the change can't affect is left out. build and worker always run on main:
+  # their scans are what the next pull request is compared with.
   scope:
     permissions: { contents: read, pull-requests: read, actions: read }
     uses: ./.github/workflows/ci-scope.yml
     with:
       areas: |
         images: .github/workflows/container-build.yml .github/workflows/security-fix.yml .github/workflows/end-to-end.yml .github/workflows/ci-scope.yml tests/old-base/*
+        worker: .github/workflows/worker-build.yml .github/workflows/end-to-end.yml .github/workflows/ci-scope.yml tests/worker/*
+        check: .github/workflows/service-check.yml .github/workflows/end-to-end.yml .github/workflows/ci-scope.yml tests/app/*
 
   build:
     uses: ./.github/workflows/container-build.yml
@@ -104,6 +106,8 @@ jobs:
           done
 
   worker:
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name == 'push' || !contains(fromJSON(needs.scope.outputs.skip || '[]'), 'worker')) }}
     uses: ./.github/workflows/worker-build.yml
     with:
       service: fixture
@@ -111,7 +115,10 @@ jobs:
       retention_days: 1
 
   check:
+    needs: scope
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/service-check.yml
     with:
+      run: ${{ !contains(fromJSON(needs.scope.outputs.skip || '[]'), 'check') }}
       compose_file: tests/app/.devcontainer/compose.yaml
       command: grep -qx "set up" .setup-ran && test "$(id -u)" = 1000
