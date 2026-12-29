@@ -1,0 +1,292 @@
+# Turns an access request from the access portal into a pull request that adds
+# one grant line to jumpstart.yaml. The people access_policy names approve it,
+# and merging gives the access.
+#
+# A script does all of it: everything in the issue is data, and only the grant's
+# own fields reach jumpstart.yaml. A request it can't write gets a comment that
+# says why.
+#
+# Runs only for issues the portal's own app opened. Needs a GitHub App with
+# Contents, Pull requests and Issues write on the infra repo. Keep its key in an
+# environment that deploys from main only. Safe to cancel: re-run it to finish.
+# Inputs: docs/workflows.md
+name: access-request
+
+on:
+  workflow_call:
+    inputs:
+      infra_dir:
+        type: string
+        default: infra
+      app_client_id:
+        description: Client ID of the GitHub App that opens the PR.
+        type: string
+        required: true
+      portal_bot:
+        description: Login of the access portal's GitHub App, such as acme-access-portal[bot]. Issues from anyone else are refused.
+        type: string
+        required: true
+      environment:
+        description: GitHub environment that holds ACCESS_AGENT_APP_KEY and deploys from main only (access). Empty uses the repository secret.
+        type: string
+        default: ""
+      runner:
+        description: Runner label for this workflow's job. It needs python3. The JUMPSTART_RUNNERS repository variables don't change it, because this job holds a key that can write.
+        type: string
+        default: ubuntu-24.04
+    secrets:
+      access_agent_app_key:
+        description: That app's private key.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  request:
+    name: open the grant's pull request
+    runs-on: ${{ format(inputs.runner, github.run_id, github.run_attempt) }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
+      REPO: ${{ github.repository }}
+      BASE_SHA: ${{ github.sha }}
+      MAIN_BRANCH: ${{ github.event.repository.default_branch }}
+      PORTAL_BOT: ${{ inputs.portal_bot }}
+      ISSUE: ${{ github.event.issue.number }}
+      ISSUE_BODY: ${{ github.event.issue.body }}
+      ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+      ISSUE_AUTHOR_TYPE: ${{ github.event.issue.user.type }}
+    steps:
+      - name: Only the portal's requests
+        run: |
+          [ "$GITHUB_REF" = "refs/heads/$MAIN_BRANCH" ] || { echo "::error::Access requests are read on $MAIN_BRANCH only."; exit 1; }
+          [ -n "$ISSUE" ] || { echo "::error::This workflow runs when an issue is opened."; exit 1; }
+          if [ -z "$PORTAL_BOT" ] || [ "$ISSUE_AUTHOR" != "$PORTAL_BOT" ] || [ "$ISSUE_AUTHOR_TYPE" != Bot ]; then
+            echo "::error::#$ISSUE wasn't opened by the access portal."
+            exit 1
+          fi
+
+      - name: App token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.access_agent_app_key }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          python3 - <<'PY'
+          """Writes the request in ISSUE_BODY as one grant line, on a branch of its
+          own, and opens the pull request."""
+          import base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+          from datetime import date, datetime, timezone
+
+          REPO, CONFIG, ISSUE = os.environ["REPO"], os.environ["CONFIG"], os.environ["ISSUE"]
+          BASE_SHA, MAIN = os.environ["BASE_SHA"], os.environ["MAIN_BRANCH"]
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          MARK = "<!-- jumpstart-access-request -->"
+
+          FENCE = re.compile(r"^```yaml[ \t]+access-request[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
+          FIELDS = {
+              "request_id": (r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", "letters, digits, dots and dashes"),
+              "requester": (r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", "an email address"),
+              "requested_at": (r"[0-9TZ:.+-]{10,40}", "a time"),
+              "system": (r"aws|github|cloudflare|google", "aws, github, cloudflare or google"),
+              "scope": (r"[a-z0-9][a-z0-9-]{0,62}", "lowercase letters, digits and dashes"),
+              "role": (r"[a-z0-9][a-z0-9-]{0,62}", "lowercase letters, digits and dashes"),
+              "expires": (r"\d{4}-\d{2}-\d{2}", "a day, as YYYY-MM-DD"),
+              "ticket": (r"[A-Za-z0-9][A-Za-z0-9._#/-]{0,63}", "letters, digits and . _ # / -"),
+          }
+          TOP = re.compile(r"^[A-Za-z_][\w-]*\s*:")
+          GRANT = re.compile(r"^(\s+)-\s*\{(.*)\}\s*(#.*)?$")
+
+
+          class Refused(Exception):
+              pass
+
+
+          def call(method, path, body=None):
+              req = urllib.request.Request(
+                  f"{API}/{path}",
+                  method=method,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+
+          def unquoted(value):
+              value = value.strip()
+              return value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'" else value
+
+
+          def request(body):
+              """The request's fields, from its one fenced block. Only plain values at the
+              block's top level count; the justification is never read from it."""
+              blocks = FENCE.findall(body.replace("\r\n", "\n"))
+              if len(blocks) != 1:
+                  raise Refused(f"the issue holds {len(blocks)} request blocks instead of one")
+              found = {}
+              for line in blocks[0].splitlines():
+                  m = re.match(r"([a-z_]+):[ \t]*(.*)$", line)
+                  if not m or m.group(1) not in FIELDS:
+                      continue
+                  if m.group(1) in found:
+                      raise Refused(f"{m.group(1)} is there twice")
+                  found[m.group(1)] = unquoted(m.group(2))
+              found["requester"] = found.get("requester", "").lower()
+              for field, (pattern, what) in FIELDS.items():
+                  if not found.get(field) and field == "ticket":
+                      found[field] = found["request_id"]
+                  if not re.fullmatch(pattern, found.get(field, "")):
+                      raise Refused(f"{field} must be {what}")
+              try:
+                  if date.fromisoformat(found["expires"]) < datetime.now(timezone.utc).date():
+                      raise Refused("its last day has passed")
+              except ValueError:
+                  raise Refused("expires isn't a real day")
+              m = re.search(r"\s*\n+approvers:[ \t]*\n((?:[ \t]*- .*\n)+)", "\n" + blocks[0])
+              teams = [unquoted(l.strip()[2:]) for l in m.group(1).splitlines()] if m else []
+              found["approvers"] = [t for t in teams if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", t)]
+              return found
+
+
+          def justification(body):
+              """The requester's words, as the portal quoted them."""
+              lines = body.replace("\r\n", "\n").split("\n")
+              start = next((i for i, l in enumerate(lines) if l.startswith("**Justification**")), None)
+              quoted = []
+              for line in lines[start + 1:] if start is not None else []:
+                  if line.startswith(">"):
+                      quoted.append(line)
+                  elif quoted:
+                      break
+              return "\n".join(quoted) or f"> See #{ISSUE}."
+
+
+          def fields(flow):
+              """key: value pairs of a one-line grant."""
+              return {k: unquoted(v) for k, v in re.findall(r"""([a-z]+)\s*:\s*("[^"]*"|'[^']*'|[^,}]*)""", flow)}
+
+
+          def with_grant(text, r):
+              """jumpstart.yaml with the grant added or extended, and which it was. None
+              when the person already has it that long. The rest of the file, and
+              whether the policy allows the grant, is the approval check's to judge."""
+              lines = text.splitlines()
+              person = next((l for l in lines if re.search(rf"\bemail\s*:\s*[\"']?{re.escape(r['requester'])}[\"']?\s*(,|\}}|#|$)", l.lower())), None)
+              if person is None:
+                  raise Refused("the person isn't in people in jumpstart.yaml")
+              if re.search(r"\bstatus\s*:\s*[\"']?suspended", person):
+                  raise Refused("the person is suspended")
+              start = next((i for i, l in enumerate(lines) if re.match(r"^grants\s*:", l)), None)
+              if start is None:
+                  raise Refused("jumpstart.yaml has no grants key")
+              head = lines[start].split("#", 1)[0].strip()
+              if head != "grants:" and not re.fullmatch(r"grants\s*:\s*\[\s*\]", head):
+                  raise Refused("grants in jumpstart.yaml isn't a list with one grant per line")
+              end = next((i for i in range(start + 1, len(lines)) if TOP.match(lines[i])), len(lines))
+              indent, last, same = "  ", start, None
+              for i in range(start + 1, end):
+                  m = GRANT.match(lines[i])
+                  if not m:
+                      if lines[i].strip() and not lines[i].strip().startswith("#"):
+                          raise Refused(f"line {i + 1} of jumpstart.yaml isn't a one-line grant")
+                      continue
+                  indent, last = m.group(1), i
+                  g = fields(m.group(2))
+                  if (g.get("person", "").lower(), g.get("system", "aws"), g.get("scope"), g.get("role")) == (r["requester"], r["system"], r["scope"], r["role"]):
+                      same = (i, g.get("expires", ""))
+              line = (f'{indent}- {{ person: {r["requester"]}, system: {r["system"]}, scope: {r["scope"]}, '
+                      f'role: {r["role"]}, expires: "{r["expires"]}", ticket: "{r["ticket"]}" }}')
+              if same and same[1] >= r["expires"]:
+                  return None, f"already granted until {same[1]}"
+              if same:
+                  lines[same[0]] = line
+                  what = "extends the grant that ends" if same[1] >= date.today().isoformat() else "renews the grant that ended"
+                  what += f" {same[1]}"
+              else:
+                  lines[start] = lines[start] if head == "grants:" else "grants:"
+                  lines.insert(last + 1, line)
+                  what = "a new grant"
+              return "\n".join(lines) + "\n", what
+
+
+          def comment(text):
+              """One comment on the issue, which the portal's status page shows."""
+              here = call("GET", f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
+              if not any(MARK in (c.get("body") or "") for c in here):
+                  call("POST", f"repos/{REPO}/issues/{ISSUE}/comments", {"body": f"{text}\n\n{MARK}"})
+              print(text)
+              with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+                  f.write(text + "\n")
+
+
+          def open_pr(r, body):
+              branch = f"access/{r['request_id']}"
+              title = f"Grant {r['requester']} {r['system']}/{r['scope']}/{r['role']} until {r['expires']}"
+              head = urllib.parse.quote(f"{REPO.split('/')[0]}:{branch}")
+              pulls = call("GET", f"repos/{REPO}/pulls?state=all&head={head}")
+              if pulls:
+                  return pulls[0]
+              current = call("GET", f"repos/{REPO}/contents/{CONFIG}?ref={BASE_SHA}")
+              text, what = with_grant(base64.b64decode(current["content"]).decode(), r)
+              if text is None:
+                  raise Refused(what)
+              # A run cut off here left the branch: start it over.
+              try:
+                  call("POST", f"repos/{REPO}/git/refs", {"ref": f"refs/heads/{branch}", "sha": BASE_SHA})
+              except urllib.error.HTTPError as e:
+                  if e.code != 422:
+                      raise
+                  call("PATCH", f"repos/{REPO}/git/refs/heads/{branch}", {"sha": BASE_SHA, "force": True})
+              call("PUT", f"repos/{REPO}/contents/{CONFIG}", {
+                  "message": title, "content": base64.b64encode(text.encode()).decode(), "sha": current["sha"], "branch": branch})
+              return call("POST", f"repos/{REPO}/pulls", {"title": title, "head": branch, "base": MAIN, "body": "\n".join([
+                  f"Access request {r['request_id']}, from #{ISSUE}.",
+                  "",
+                  f"Gives `{r['requester']}` **{r['role']}** on **{r['system']}/{r['scope']}** through {r['expires']} (UTC): {what}.",
+                  "",
+                  f"Asked for at {r['requested_at']}, ticket {r['ticket']}. Why, in the requester's own words:",
+                  "",
+                  justification(body),
+                  "",
+                  "The **access / approval** check lists who may approve, never the person getting the access. "
+                  f"Merging gives the access, and the first apply after {r['expires']} takes it away.",
+              ])})
+
+
+          def main():
+              body = os.environ["ISSUE_BODY"]
+              try:
+                  r = request(body)
+                  pr = open_pr(r, body)
+              except Refused as e:
+                  comment(f"No pull request was opened: {e}. Fix that and send a new request.")
+                  return
+              for path, data in ((f"issues/{pr['number']}/labels", {"labels": ["access-request"]}),
+                                 (f"pulls/{pr['number']}/requested_reviewers", {"team_reviewers": [f"team-{t}" for t in r["approvers"]]})):
+                  try:
+                      call("POST", f"repos/{REPO}/{path}", data)
+                  except urllib.error.HTTPError as e:   # helpful, not needed
+                      print(f"::notice::{path}: HTTP {e.code}")
+              teams = " or ".join(f"team-{t}" for t in r["approvers"]) or "the people its access / approval check names"
+              comment(f"Opened #{pr['number']}. It gives the access once {teams} approve{'s' if len(r['approvers']) == 1 else ''} it and it merges.")
+
+
+          main()
+          PY

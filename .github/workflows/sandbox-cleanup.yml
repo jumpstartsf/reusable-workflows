@@ -49,7 +49,9 @@ permissions:
 jobs:
   cleanup:
     name: sandbox cleanup
-    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    # It can delete, so not on a machine from the JUMPSTART_RUNNERS variables,
+    # which anyone who can push can edit.
+    runs-on: ${{ format(inputs.runner, github.run_id, github.run_attempt) }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 180
     permissions:

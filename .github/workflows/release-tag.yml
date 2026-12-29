@@ -35,7 +35,7 @@ on:
         type: number
         default: 30
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
+        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). On a pull request, the JUMPSTART_RUNNERS repository variable overrides it (docs/workflows.md, "Runner classes").
         type: string
         default: ubuntu-24.04
     # RELEASE_APP_PRIVATE_KEY is read from the environment above. Callers in
@@ -59,7 +59,9 @@ permissions:
 jobs:
   tag:
     name: ${{ github.event_name == 'pull_request' && 'Check the release' || 'Tag the release' }}
-    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    # Only a pull request's check runs on a machine from the JUMPSTART_RUNNERS
+    # variables, which anyone who can push can edit: the rest holds the key.
+    runs-on: ${{ format(github.event_name == 'pull_request' && fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     # A pull request only checks, so it never gets the release app's key.
     environment: ${{ github.event_name != 'pull_request' && inputs.tag && inputs.environment || '' }}
     concurrency:

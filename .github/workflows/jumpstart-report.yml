@@ -55,7 +55,9 @@ permissions:
 jobs:
   report:
     name: report
-    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    # With Google or an environment this job can sign in as more than a reader, so
+    # it doesn't take its machine from a variable anyone who can push can edit.
+    runs-on: ${{ format(inputs.gcp_workload_identity_provider == '' && inputs.environment == '' && fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     permissions:

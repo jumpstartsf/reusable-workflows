@@ -107,7 +107,8 @@ What each one costs in GitHub minutes, and what it needs first, is in
 
 | Workflow | What it does |
 | --- | --- |
-| [`access-approval`](docs/workflows.md#access-approvalyml) | Requires approval from the right teams for each access grant |
+| [`access-approval`](docs/workflows.md#access-approvalyml) | Requires approval from the right people for everything that gives someone access |
+| [`access-request`](docs/workflows.md#access-requestyml) | Turns an access portal request into a pull request that adds one grant |
 | [`access-cleanup`](docs/workflows.md#access-cleanupyml) | Opens a pull request that removes expired grants |
 | [`access-review`](docs/workflows.md#access-reviewyml) | Opens the quarterly access review for sign-off |
 | [`secret-scan`](docs/workflows.md#secret-scanyml) | Scans every commit of a pull request for secrets |

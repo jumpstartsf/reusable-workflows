@@ -78,18 +78,20 @@ class Job:
 class LockedOut(unittest.TestCase):
     MAIN = "repo:acme/infra:ref:refs/heads/main"
     ENVIRONMENT = "repo:acme/infra:environment:infra"
+    WORKFLOW = "jumpstartsf/reusable-workflows/.github/workflows/terraform-apply.yml@refs/tags/v1"
 
-    def policy(self, subjects, condition="StringLike"):
+    def policy(self, subjects, condition="StringLike", workflows=None):
+        by = {} if workflows is None else {"token.actions.githubusercontent.com:job_workflow_ref": workflows}
         return json.dumps({"Version": "2012-10-17", "Statement": [{
             "Effect": "Allow", "Action": "sts:AssumeRoleWithWebIdentity",
             "Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
             "Condition": {"StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
-                          condition: {"token.actions.githubusercontent.com:sub": subjects}},
+                          condition: {"token.actions.githubusercontent.com:sub": subjects, **by}},
         }]})
 
     def apply(self, subject, before, after, role="aws-mgmt-terraform-apply-role", actions=("update",)):
         job = Job()
-        claims = base64.urlsafe_b64encode(json.dumps({"sub": subject, "aud": "sts.amazonaws.com"}).encode())
+        claims = base64.urlsafe_b64encode(json.dumps({"sub": subject, "aud": "sts.amazonaws.com", "job_workflow_ref": self.WORKFLOW}).encode())
         (job.root / "temp/oidc/token").write_text(f"e30.{claims.decode().rstrip('=')}.c2ln\n")
         (job.root / "infra/foundation/bootstrap/plan.json").write_text(json.dumps({"resource_changes": [
             {"address": "module.bootstrap.aws_iam_role.apply", "type": "aws_iam_role", "change": {
@@ -106,7 +108,7 @@ class LockedOut(unittest.TestCase):
         applied, summary, log = self.apply(self.MAIN, self.policy([self.MAIN, self.ENVIRONMENT]),
                                            self.policy([self.ENVIRONMENT]))
         self.assertFalse(applied)
-        self.assertIn(f"This run is `{self.MAIN}`. The role would trust: `{self.ENVIRONMENT}`.", summary)
+        self.assertIn(f"This run is `{self.MAIN}`, from `{self.WORKFLOW}`. The role would trust: `{self.ENVIRONMENT}`.", summary)
         self.assertIn("::error title=foundation/bootstrap would lock CI out::", log)
 
     def test_the_same_change_from_the_environment_is_applied(self):
@@ -130,6 +132,16 @@ class LockedOut(unittest.TestCase):
             with self.subTest(subject=subject, subjects=subjects):
                 self.assertEqual(self.apply(subject, old, self.policy(subjects))[0], trusted)
         self.assertTrue(self.apply(self.MAIN, old, self.policy([self.MAIN], "StringEquals"))[0])
+
+    def test_a_role_that_names_another_workflow_is_not_applied(self):
+        before, name = self.policy([self.MAIN]), self.WORKFLOW.split("@")[0]
+        for workflows, trusted in ((f"{name}@refs/tags/v*", True), ([f"{name}@refs/heads/main", self.WORKFLOW], True),
+                                   (f"{name}@refs/heads/main", False), ([], True)):
+            with self.subTest(workflows):
+                applied, summary, log = self.apply(self.MAIN, before, self.policy([self.MAIN], workflows=workflows))
+                self.assertEqual(applied, trusted, log)
+                if not trusted:
+                    self.assertIn(f"This run is `{self.MAIN}`, from `{self.WORKFLOW}`. The role would trust: `{self.MAIN}`, the workflow `{workflows}`.", summary)
 
     def test_removing_the_role_is_not_applied(self):
         applied, summary, _ = self.apply(self.MAIN, self.policy([self.MAIN]), None, actions=("delete",))

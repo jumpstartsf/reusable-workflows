@@ -36,6 +36,8 @@ merge on their next run. To use the workflows, start with the
   production. Callers pass each one by name, and one that isn't passed arrives
   empty, so give a secret here the name it has in GitHub.
 - Checkout uses `persist-credentials: false`.
+- A job that can write, or sign in as more than a reader, takes its machine only from
+  `inputs.runner`. Anyone who can push can edit the `JUMPSTART_RUNNERS` variables.
 - Validate account IDs and regions before using them.
 - Never upload a JSON plan, and never print a secret scan's finding. The report
   on a pull request takes every value through `seen`, which hides sensitive
@@ -48,13 +50,16 @@ merge on their next run. To use the workflows, start with the
   that makes several changes can be re-run after any of them. Where every
   waiting run matters, set `queue: max`. Add a test to `tests/` for a new step
   that changes something.
+- `terraform-apply` runs only stacks it finds under `infra_dir`, and never puts an older
+  `infra/` back: a re-run or an old release stops when it changed since.
 - `access-approval`, `secret-scan`, `release-resolve`, `release-tag` and
   `release-hotfix` fail closed: on an error, or anything they can't read, they fail. They take their
   rules from the base branch, never from the pull request.
 - `ci-scope` leaves a check out only when it is sure, and nothing on any error. A job
   that uses it keeps `!cancelled()`, and `scope / What to check` is a required check,
   because GitHub counts a skipped check as passed.
-- A person's own approval never counts toward their own grant.
+- A person's own approval never counts toward access they get. In `jumpstart.yaml`, only
+  the keys in `ORDINARY` need no admin, so a new key is safe until someone adds it there.
 - Images are built only in `container-build` and deployed by digest, and Workers
   are bundled only in `worker-build`. A release never builds, except what a
   hotfix changed.

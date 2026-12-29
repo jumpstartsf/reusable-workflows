@@ -41,7 +41,7 @@ on:
         type: string
         default: infra
       stacks:
-        description: Space-separated stack folders to apply. Empty applies every folder with a backend.hcl.
+        description: Space-separated stack folders to apply, each a folder under infra_dir with a backend.hcl. Empty applies all of them.
         type: string
         default: ""
       skip_stacks:
@@ -73,11 +73,11 @@ on:
         type: string
         default: ""
       role_name:
-        description: Management account role to sign in as. Empty uses aws-mgmt-terraform-apply-role.
+        description: Management account role to sign in as. Empty uses aws-mgmt-terraform-apply-role. A release passes aws-mgmt-terraform-release-role, which reaches only its own stacks' state.
         type: string
         default: ""
       runner:
-        description: Runner label for this workflow's jobs, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3, docker, the AWS CLI where the workflow uses AWS). The JUMPSTART_RUNNERS repository variable, when set, overrides it per job class (docs/workflows.md, "Runner classes").
+        description: Runner label for the apply, for a larger or self-hosted runner. It needs the tools GitHub's ubuntu-24.04 image has (bash, curl, jq, git, python3 and the AWS CLI). The JUMPSTART_RUNNERS repository variables don't change it, because anyone who can push can edit those, and this job holds admin credentials.
         type: string
         default: ubuntu-24.04
       timeout_minutes:
@@ -124,7 +124,7 @@ permissions:
 jobs:
   apply:
     name: Apply
-    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').terraform || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(inputs.runner, github.run_id, github.run_attempt) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     environment: ${{ inputs.environment }}
     # One apply at a time, and every waiting one gets its turn.
@@ -163,6 +163,54 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # GitHub lets anyone who can push run an old run again for 30 days, with
+      # the code it had then. That would give back access removed since.
+      - name: Nothing older than what is live
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONLY_ENVS: ${{ inputs.only_envs }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          again=$([ "$GITHUB_RUN_ATTEMPT" = 1 ] || echo true)
+          # Applies of main queue in order, so a first try is never out of date.
+          if [ -z "$again$ONLY_ENVS" ]; then exit 0; fi
+          api() {
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
+          }
+          dir=${INFRA_DIR#./}
+          dir=${dir%/}
+          parent=$(dirname "$dir")
+          [ "$parent" != . ] || parent=""
+          same_as() {  # whether the infra folder is the same there
+            [ "$(api "contents${parent:+/$parent}?ref=$1" | jq -r --arg name "$(basename "$dir")" '.[] | select(.name == $name).sha')" = "$(git rev-parse "HEAD:$dir")" ]
+          }
+          if [ -z "$ONLY_ENVS" ]; then
+            same_as refs/heads/main || {
+              echo "::error title=An old run::main has changed $dir since this run, so running it again would undo that. Start a new run on main instead."
+              exit 1
+            }
+            exit 0
+          fi
+          # Releases reach production on their own. By hand, only an admin may.
+          if [ -n "$again" ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            role=$(api "collaborators/$ACTOR/permission" | jq -r .permission) || role=""
+            if [ "$role" != admin ]; then
+              echo "::error title=Admins only::Only an admin of $GITHUB_REPOSITORY can apply a release to $ONLY_ENVS by hand, or run it again. $ACTOR isn't one."
+              exit 1
+            fi
+          fi
+          newest=""
+          for ((page = 1; ; page++)); do
+            tags=$(api "tags?per_page=100&page=$page" | jq -r '.[].name')
+            newest=$(printf '%s\n' "$newest" "$tags" | { grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' || true; } | sort -V | tail -n1)
+            [ "$(wc -l <<< "$tags")" -eq 100 ] || break
+          done
+          if [ -n "$newest" ] && [ "$GITHUB_REF_NAME" != "$newest" ] && ! same_as "refs/tags/$newest"; then
+            echo "::error title=An old release::$newest is the newest release, and its $dir differs from $GITHUB_REF_NAME's. Run it on $newest, or release the change you want."
+            exit 1
+          fi
 
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
@@ -285,10 +333,18 @@ jobs:
         run: |
           set -euo pipefail
           cd "$INFRA_DIR"
+          mapfile -t all < <(find . -name backend.hcl -not -path '*/.terraform/*' -printf '%h\n' | sed 's|^\./||')
           if [ -n "$STACKS" ]; then
-            read -ra all <<< "$STACKS"
-          else
-            mapfile -t all < <(find . -name backend.hcl -not -path '*/.terraform/*' -printf '%h\n' | sed 's|^\./||')
+            # Only stacks found here. Any other path, such as ../elsewhere, would
+            # run as admin without the review infra/ gets.
+            read -ra asked <<< "$STACKS"
+            for s in "${asked[@]}"; do
+              [[ " ${all[*]} " == *" $s "* ]] || {
+                echo "::error title=No such stack::'$s' isn't a stack in $INFRA_DIR. Choose from: ${all[*]}"
+                exit 1
+              }
+            done
+            all=("${asked[@]}")
           fi
           read -ra skip <<< "$SKIP"
           read -ra skip_envs <<< "$SKIP_ENVS"
@@ -438,18 +494,22 @@ jobs:
           # role would trust instead. CI couldn't sign in again to undo that.
           role=${AWS_ROLE_ARN:-}
           role=${role##*/}
-          sub=$(jq -rR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson.sub' "$RUNNER_TEMP/oidc/token" 2> /dev/null)
+          claim() { jq -rR --arg claim "$1" 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson[$claim] // ""' "$RUNNER_TEMP/oidc/token" 2> /dev/null; }
+          sub=$(claim sub)
+          workflow=$(claim job_workflow_ref)
           locked_out() {
-            jq -r --arg role "$role" --arg sub "$sub" '
+            jq -r --arg role "$role" --arg sub "$sub" --arg workflow "$workflow" '
               def list: if type == "array" then .[] else . // empty end;
-              def matches: gsub("(?<c>[^A-Za-z0-9*?])"; "\\\(.c)") | gsub("\\*"; ".*") | gsub("\\?"; ".") | . as $like | $sub | test("^\($like)$");
+              def matches($value): gsub("(?<c>[^A-Za-z0-9*?])"; "\\\(.c)") | gsub("\\*"; ".*") | gsub("\\?"; ".") | . as $like | $value | test("^\($like)$");
+              def values($claim): [(.StringLike, .StringEquals)["token.actions.githubusercontent.com:\($claim)"]? | list];
               .resource_changes[]?
               | select(.type == "aws_iam_role" and .change.before.name == $role).change
               | select(.before.assume_role_policy != .after.assume_role_policy)
               | [.after.assume_role_policy // "{}" | fromjson.Statement | list | select(.Effect == "Allow").Condition
-                 | (.StringLike, .StringEquals)["token.actions.githubusercontent.com:sub"]? | list]
-              | select(any(.[]; matches) | not)
-              | if length > 0 then map("`\(.)`") | join(", ") else "nobody" end' "$RUNNER_TEMP/plan.json"
+                 | {subs: values("sub"), workflows: values("job_workflow_ref")}]
+              | select(any(.[]; any(.subs[]; matches($sub)) and (.workflows == [] or any(.workflows[]; matches($workflow)))) | not)
+              | map((.subs[] | "`\(.)`"), (.workflows[] | "the workflow `\(.)`"))
+              | if length > 0 then join(", ") else "nobody" end' "$RUNNER_TEMP/plan.json"
           }
           echo "## Apply" >> "$summary"
           # On fd 3, so nothing Terraform runs can read the list.
@@ -494,7 +554,7 @@ jobs:
             if [ -n "$trusted" ]; then
               {
                 echo "- ⛔ \`$stack\`: stopped. \`$role\` would no longer trust this workflow, and CI couldn't sign in again to undo it."
-                echo "  This run is \`$sub\`. The role would trust: $trusted."
+                echo "  This run is \`$sub\`${workflow:+, from \`$workflow\`}. The role would trust: $trusted."
                 echo "  Change the workflow's \`environment\` first, so it runs as one of those."
               } >> "$summary"
               echo "::error title=$stack would lock CI out::Stopped before applying. See the job summary."

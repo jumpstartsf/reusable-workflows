@@ -22,14 +22,21 @@ on:
         description: Client ID of the GitHub App that opens the PR (Contents and Pull requests write on this repo).
         type: string
         required: true
+      environment:
+        description: GitHub environment that holds ACCESS_AGENT_APP_KEY and deploys from main only (access). Empty uses the repository secret.
+        type: string
+        default: ""
       runner:
-        description: Runner label for this workflow's jobs. It needs python3, git and curl, as on GitHub's ubuntu-24.04 image.
+        description: Runner label for this workflow's jobs. It needs python3, git and curl, as on GitHub's ubuntu-24.04 image. The JUMPSTART_RUNNERS repository variables don't change it, because this job holds a key that can write.
         type: string
         default: ubuntu-24.04
     secrets:
       app_private_key:
+        description: Older name of access_agent_app_key. An environment's secret doesn't reach it.
+        required: false
+      access_agent_app_key:
         description: That app's private key.
-        required: true
+        required: false
       modules_ssh_key:
         description: Read-only deploy key, when the config module's source is git::ssh.
         required: false
@@ -40,7 +47,8 @@ permissions:
 jobs:
   review:
     name: review
-    runs-on: ${{ format(fromJSON(github.run_attempt == 1 && vars.JUMPSTART_RUNNERS_FIRST_TRY || vars.JUMPSTART_RUNNERS || '{}').light || inputs.runner, github.run_id, github.run_attempt) }}
+    runs-on: ${{ format(inputs.runner, github.run_id, github.run_attempt) }}
+    environment: ${{ inputs.environment }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -240,7 +248,7 @@ jobs:
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ inputs.app_client_id }}
-          private-key: ${{ secrets.app_private_key }}
+          private-key: ${{ secrets.access_agent_app_key || secrets.app_private_key }}
           permission-contents: write
           permission-pull-requests: write
 

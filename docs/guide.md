@@ -11,7 +11,8 @@ to the AWS account it works in, using a role that allows one kind of work:
 | Role | Used for | Can be used from |
 | --- | --- | --- |
 | `aws-mgmt-terraform-plan-role`, `aws-<scope>-terraform-plan-role` | Read-only plans | Pull requests and `main`, only in the plan and drift workflows |
-| `aws-mgmt-terraform-apply-role`, `aws-<scope>-terraform-apply-role` | Applying changes | The `infra` environment, or for production a release's own (`infra-prod`) |
+| `aws-mgmt-terraform-apply-role`, `aws-<scope>-terraform-apply-role` | Applying changes | The `infra` environment, or for production a release's own (`infra-prod`), only in the apply workflow |
+| `aws-mgmt-terraform-release-role` | Reading and writing production's own state in a release | `infra-prod`, only in the apply workflow |
 | `aws-<env>-<service>-deploy-role` | Deploying one service | That GitHub environment |
 
 Workflows find the account and region in GitHub variables (`AWS_ACCOUNT_ID`,
@@ -113,6 +114,10 @@ You can cancel any run, at any time:
   Cloudflare, the summary says which version is live. Run the deploy again to
   finish.
 - **Releases** finish when you re-run them.
+
+Running an apply again uses the code it had at first. When `infra/` has changed
+since, the apply refuses, and you start a new run on `main` or the newest release
+instead. Applying a release by hand takes an admin of the repo.
 
 To save minutes, let a new push to a pull request cancel the run of the old one:
 

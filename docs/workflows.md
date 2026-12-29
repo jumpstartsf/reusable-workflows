@@ -37,6 +37,7 @@ jobs:
   [release-hotfix](#release-hotfixyml) ·
   [release-resolve](#release-resolveyml) · [semver-release](#semver-releaseyml)
 - **Access and security:** [access-approval](#access-approvalyml) ·
+  [access-request](#access-requestyml) ·
   [access-cleanup](#access-cleanupyml) · [access-review](#access-reviewyml) ·
   [secret-scan](#secret-scanyml) · [security-fix](#security-fixyml) ·
   [security-label](#security-labelyml)
@@ -51,7 +52,7 @@ jobs:
 
 | Input | Default | Notes |
 | --- | --- | --- |
-| `runner` | `ubuntu-24.04` | Runner label for the jobs. A self-hosted runner needs the tools of GitHub's image. A label in `JUMPSTART_RUNNERS` overrides it |
+| `runner` | `ubuntu-24.04` | Runner label for the jobs. A self-hosted runner needs the tools of GitHub's image. For most jobs, a label in [`JUMPSTART_RUNNERS`](#runner-classes) overrides it |
 | `timeout_minutes` | per workflow | `terraform-plan` (60, per stack), `terraform-apply` (350), `terraform-module-test` (60). For `ecs-deploy`, how long to wait for the rollout |
 
 AWS GovCloud regions work. China regions don't.
@@ -69,17 +70,23 @@ leave out runs on the workflow's `runner` input.
 
 | Class | Jobs | Needs |
 | --- | --- | --- |
-| `light` | `access-approval`, `access-cleanup`, `access-review`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report`, `release-hotfix`, `release-resolve`, `release-tag`, `semver-release`, `terraform-plan`'s report, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
+| `light` | `access-approval`, `jumpstart-evidence`, `jumpstart-evidence-export`, `jumpstart-report` without Google or an environment, `release-hotfix`, `release-resolve`, `release-tag` on a pull request, `terraform-plan`'s report, and `check`'s jobs when `check` has no label | No Docker, no root, under 15 minutes |
 | `check` | `ci-scope`, `secret-scan`, `terraform-plan`'s stack list | As `light`. No credentials beyond a read-only `GITHUB_TOKEN` |
-| `terraform` | `terraform-apply`, `sandbox-cleanup`, `drift-report`, `terraform-plan`'s plans outside a pull request, and `plan`'s jobs when `plan` has no label | Can run for an hour; holds state locks and write credentials |
+| `terraform` | `drift-report` and `terraform-plan`'s plans outside a pull request, both only without Google sign-in, and `plan`'s jobs when `plan` has no label | Can run for an hour. Read-only credentials |
 | `plan` | `terraform-plan`'s plans on a pull request, `terraform-module-test`'s tests | No Docker, no root. Read-only credentials, no state locks |
 | `docker` | Trivy scans in `terraform-plan`, `terraform-module-test`, `container-build`, `image-rescan` and `security-label`, `security-fix` (which also needs Node, Go and Rust for those lock files), `ecs-deploy`, `worker-build`, `worker-deploy` and `pages-deploy` | Docker, and root for `ecs-deploy`'s skopeo install |
 | `build` | `container-build`'s build and test, and `service-check` | Docker, native arm64 |
 
 `check` and `plan` change nothing, so they suit a machine that isn't always
-on. Without a label of their own they use `light`'s and `terraform`'s. The
-nightly plans and `drift-report` run on `main`, which can sign in to Google
-with write access, so they never use `plan`.
+on. Without a label of their own they use `light`'s and `terraform`'s.
+
+Anyone who can push to a repo can edit its variables, so a job that can write,
+or sign in as more than a reader, never takes its machine from these. That is
+`terraform-apply`, `sandbox-cleanup`, `semver-release`, `release-tag` after a
+merge, `access-request`, `access-cleanup`, `access-review`, and on `main` every
+job that signs in to Google, which has no read-only sign-in. To run one of them
+on your own machine, name it in the workflow's `runner` input, which only a
+reviewed pull request can change.
 
 A runner that keeps Terraform's providers on its machine names their folder in
 `JUMPSTART_PROVIDERS`, laid out as Terraform's
@@ -209,6 +216,13 @@ had would remove part of it: a setting cleared or switched off, an entry dropped
 from a list, or a lower role. A plan that would lock CI out of its own AWS role
 always stops, and so does one it can't read to check.
 
+A run started again from the Actions tab uses the code it had at first, so it
+could give back access that was removed since. The apply refuses that:
+
+- On `main`, a re-run stops when `main` has changed `infra/` since.
+- A release stops when a newer release has a different `infra/`.
+- Only an admin of the repo can apply a release by hand or run one again.
+
 | Input | Default | Notes |
 | --- | --- | --- |
 | `aws_account_id` | `""` | Management account ID. Empty reads the environment's `AWS_ACCOUNT_ID`, else the repository's `AWS_MGMT_ACCOUNT_ID` |
@@ -217,13 +231,14 @@ always stops, and so does one it can't read to check.
 | `skip_envs` | `""` | From `main`: leave out the stacks of environments that deploy from release tags (`prod`) |
 | `only_envs` | `""` | For a release: apply only these environments' stacks. The run must be on a release tag. Foundation stacks are left out |
 | `infra_dir` | `infra` | |
-| `stacks` | `""` | Empty applies every stack |
+| `stacks` | `""` | Folders under `infra_dir` with a `backend.hcl`. Empty applies every stack |
 | `skip_stacks` | `foundation/bootstrap` | Stacks CI never applies. Pass `""` to apply bootstrap too, as the starter does |
 | `allow_destroy` | `false` | Set only from a manual run, after reading the plan |
 | `access_removal_types` | the access types | Resource types that may be deleted without `allow_destroy`, because deleting one only removes someone's access |
 | `terraform_version` | `1.17.2` | |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | |
-| `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-apply-role` |
+| `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-apply-role`. A release uses `aws-mgmt-terraform-release-role`, which reaches only its environments' state |
+| `runner` | `ubuntu-24.04` | `JUMPSTART_RUNNERS` doesn't change it |
 
 Secrets are the **write** keys: `cloudflare_api_token`, `tf_github_app_id`,
 `tf_github_app_installation_id`, `tf_github_app_private_key` and
@@ -703,13 +718,27 @@ Permissions: `contents: read`.
 
 ### access-approval.yml
 
-Checks that every access grant in `jumpstart.yaml` was approved by the teams
-its policy names. How grants work:
+Checks that everything that gives someone access was approved by the right
+people. How access works:
 [Access requests](https://github.com/jumpstartsf/modules/blob/main/docs/access-requests.md).
+
+| A pull request that | Needs |
+| --- | --- |
+| Adds or changes a grant | The teams its policy names |
+| Adds or reactivates a person, adds them to a team or changes their GitHub account | An admin |
+| Changes any other setting of `jumpstart.yaml` that can give access, such as `access`, `aws` or `github` | An admin |
+| Changes another file in `infra/` (docs aside), or anything in `.github/` | An admin |
+| Only takes access away, or changes `services`, `databases`, `caches`, `sites`, `tunnels`, `golden_paths`, `network` or `tags` | Nobody here. Your branch rules still apply |
+
+An admin is an active person in one of the `github.owners` teams on the base
+branch. Approvals count on the latest commit only, and never from someone who
+gets access by the change. If the author is the only admin, they submit a review
+of the latest commit that says `approve access`, because GitHub lets nobody
+approve their own pull request.
 
 | Input | Default | Notes |
 | --- | --- | --- |
-| `mode` | `pr` | `pr` checks the PR's new and changed grants against its reviews. `main` checks every active grant on `main` before apply |
+| `mode` | `pr` | `pr` checks what the PR changes against its reviews. `main` checks every active grant on `main` before apply |
 | `infra_dir` | `infra` | |
 | `config_module` | `""` | Source of Jumpstart's `modules/config`. Empty reads it from the identity stack |
 | `terraform_version` | `1.17.2` | |
@@ -722,6 +751,29 @@ Secret: `modules_ssh_key`, only for a config module that uses `git::ssh`.
 
 Permissions: `contents: read`, `pull-requests: read`.
 
+### access-request.yml
+
+Turns a request from the
+[access portal](https://github.com/jumpstartsf/modules/blob/main/docs/access-requests.md)
+into a pull request that adds one grant to `jumpstart.yaml`. A script does it,
+with no AI model. It reads only the request's own fields, quotes the reason as
+text, and comments on the issue with the link or why it opened nothing.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `infra_dir` | `infra` | |
+| `app_client_id` | required | Client ID of the GitHub App that opens the PR |
+| `portal_bot` | required | Login of the portal's GitHub App, such as `acme-access-portal[bot]`. Anyone else's issue is refused |
+| `environment` | `""` | GitHub environment that holds `ACCESS_AGENT_APP_KEY` and deploys from `main` only: `access`. Empty uses the repository secret |
+| `runner` | `ubuntu-24.04` | `JUMPSTART_RUNNERS` doesn't change it |
+
+Secret: `access_agent_app_key`, the app's key. The app needs Contents, Pull
+requests and Issues write on this repo only.
+
+Call it when an issue is opened (`on: issues: types: [opened]`).
+
+Permissions: `contents: read`.
+
 ### access-cleanup.yml
 
 Opens a pull request that deletes expired grants.
@@ -730,8 +782,10 @@ Opens a pull request that deletes expired grants.
 | --- | --- | --- |
 | `infra_dir` | `infra` | |
 | `app_client_id` | required | Client ID of the GitHub App that opens the PR |
+| `environment` | `""` | GitHub environment that holds `ACCESS_AGENT_APP_KEY` and deploys from `main` only: `access`. Empty uses the repository secret |
 
-Secret: `app_private_key`, the app's key. The app needs Contents and Pull
+Secret: `access_agent_app_key`, the app's key (`app_private_key` is its older
+name, for a repository secret). The app needs Contents and Pull
 requests write on this repo only.
 
 Permissions: `contents: read`.
@@ -748,8 +802,10 @@ kept in `<infra_dir>/access-reviews/`.
 | `infra_dir` | `infra` | |
 | `terraform_version` | `"1.17.2"` | For reading the config |
 | `app_client_id` | required | Client ID of the GitHub App that opens the PR, with Contents and Pull requests write |
+| `environment` | `""` | GitHub environment that holds `ACCESS_AGENT_APP_KEY` and deploys from `main` only: `access`. Empty uses the repository secret |
 
-Secrets: `app_private_key`, required, and `modules_ssh_key`, only for a config
+Secrets: `access_agent_app_key` (`app_private_key` is its older name, for a
+repository secret), and `modules_ssh_key`, only for a config
 module that uses `git::ssh`.
 
 The teams in `compliance.access_reviewers` are asked to review. If the
