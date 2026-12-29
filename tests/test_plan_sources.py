@@ -89,13 +89,16 @@ class Sources(unittest.TestCase):
         self.assertEqual(self.check(PROVIDERS='x/*"')[0], 1)
 
 
+USES = 'module "a" {\n  source = "git::https://github.com/jumpstartsf/modules.git//modules/a?ref=%s"\n}\nmodule "b" {\n  source = "git::ssh://git@github.com/jumpstartsf/modules-pro.git//modules/b?ref=%s"\n}\n'
+
+
 class ChangedByAnApp(unittest.TestCase):
     def run_step(self, change):
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp, "repo")
             repo.mkdir()
             git(repo, "init", "-q")
-            write(repo, {"infra/jumpstart.yaml": "a: 1\n", "infra/a/main.tf": "# a\n"})
+            write(repo, {"infra/jumpstart.yaml": "a: 1\n", "infra/a/main.tf": "# a\n", "infra/a/uses.tf": USES % ("v1", "v1.2.3")})
             git(repo, "commit", "-qm", "base")
             change(repo)
             git(repo, "add", "-Af")
@@ -107,6 +110,15 @@ class ChangedByAnApp(unittest.TestCase):
 
     def test_settings_and_other_files_are_planned(self):
         self.assertEqual(self.run_step(lambda r: write(r, {"infra/jumpstart.yaml": "a: 2\n", "infra/README.md": "x", "services/api/main.go": "x"})), 0)
+
+    def test_a_new_release_of_jumpstarts_modules_is_planned(self):
+        self.assertEqual(self.run_step(lambda r: write(r, {"infra/a/uses.tf": USES % ("v1.3.0", "v1.3.0"), ".github/workflows/infra-plan.yml": "x"})), 0)
+        for text in (USES % ("v1.3.0", "v1.3.0") + "# more\n", USES % ("main", "v1.3.0"), USES % ("a" * 40, "v1.3.0"),
+                     (USES % ("v1.3.0", "v1.3.0")).replace("jumpstartsf/modules.git", "evil/modules.git"), (USES % ("v1.3.0", "v1.3.0")).replace("//modules/a?", "//modules/c?")):
+            with self.subTest(text=text):
+                self.assertEqual(self.run_step(lambda r: write(r, {"infra/a/uses.tf": text})), 1)
+        self.assertEqual(self.run_step(lambda r: (r / "infra/a/uses.tf").chmod(0o755)), 1)
+        self.assertEqual(self.run_step(lambda r: (r / "infra/a/uses.tf").unlink()), 1)
 
     def test_code_waits_for_a_person(self):
         def link(repo):

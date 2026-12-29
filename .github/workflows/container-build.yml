@@ -704,7 +704,8 @@ jobs:
     name: Library fixes for ${{ inputs.service }}
     needs: scan
     if: "!cancelled() && needs.scan.outputs.libraries == 'true'"
-    uses: jumpstartsf/reusable-workflows/.github/workflows/security-fix.yml@v1
+    # From the same release as this file, also when the caller pins one.
+    uses: ./.github/workflows/security-fix.yml
     with:
       runner: ${{ inputs.scan_runner }}
       fail_run: false
