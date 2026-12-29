@@ -67,6 +67,7 @@ jobs:
     concurrency:
       group: jumpstart-pages-${{ github.repository }}-${{ inputs.project }}
       cancel-in-progress: false
+      queue: max   # a cancelled deploy would fail its commit's CI
     timeout-minutes: 15
     outputs:
       url: ${{ steps.upload.outputs.url }}
