@@ -51,7 +51,8 @@ merge on their next run. To use the workflows, start with the
   waiting run matters, set `queue: max`. Add a test to `tests/` for a new step
   that changes something.
 - `terraform-apply` runs only stacks it finds under `infra_dir`, and never puts an older
-  `infra/` back: a re-run or an old release stops when it changed since.
+  `infra/` back: a re-run or an old release stops when it changed since. Only an admin
+  can go back to an earlier release, by hand.
 - `access-approval`, `secret-scan`, `release-resolve`, `release-tag` and
   `release-hotfix` fail closed: on an error, or anything they can't read, they fail. They take their
   rules from the base branch, never from the pull request.

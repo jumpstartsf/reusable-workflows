@@ -143,7 +143,7 @@ class ContainerBuild(Step):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("or main stops deploying", done.stdout)
         self.assertIn("(fix by ", summary)
-        self.assertAlmostEqual(self.since["CVE-1 left-pad"], NOW, delta=120)
+        self.assertAlmostEqual(self.since["CVE-1 left-pad"], time.time(), delta=120)
 
     def test_the_time_runs_from_when_it_was_first_seen(self):
         for severity, days, code in (("CRITICAL", 1.9, 0), ("CRITICAL", 2.1, 1), ("HIGH", 6.9, 0), ("HIGH", 7.1, 1)):
@@ -374,7 +374,7 @@ class ImageRescan(Step):
         flaws = report([flaw("CVE-1", "left-pad", cls="lang-pkgs"), flaw("CVE-2", "is-odd", cls="lang-pkgs")])
         _, output = self.rescan(flaws, seen={"CVE-1 left-pad": old, "CVE-9 gone": old})
         self.assertEqual(self.since["CVE-1 left-pad"], old)
-        self.assertAlmostEqual(self.since["CVE-2 is-odd"], NOW, delta=120)
+        self.assertAlmostEqual(self.since["CVE-2 is-odd"], time.time(), delta=120)
         self.assertNotIn("CVE-9 gone", self.since)
         self.assertIn("until=on " + time.strftime("%Y-%m-%d", time.gmtime(old + 7 * 86400)), output)
 

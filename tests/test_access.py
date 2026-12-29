@@ -177,17 +177,22 @@ class Approval(Case):
         if then:   # main moves on
             self.git("checkout", "-q", "-B", "main", start)
             tip = self.commit({"infra/jumpstart.yaml": then})
-        self.github.fixed["pulls/3/reviews"] = [
-            {"user": {"login": who}, "state": state, "body": body, "commit_id": head if fresh else start} for who, state, body, fresh in reviews]
         work = self.root / "work"
         work.mkdir(exist_ok=True)
-        env = {"MODE": "pr", "WORK": str(work), "BASE_SHA": tip, "HEAD_SHA": head, "PR_NUMBER": "3", "PR_AUTHOR": author,
+        self.head, self.start = head, start
+        self.env = {"MODE": "pr", "WORK": str(work), "BASE_SHA": tip, "HEAD_SHA": head, "PR_NUMBER": "3", "PR_AUTHOR": author,
                "CONFIG_MODULE": str(self.root / "module/modules/config")}
-        for step in ("Check script", "What to check", "What the pull request changes", "Render the access policy", "Check approvals"):
-            code, _ = self.run_step(script("access-approval.yml", "check", step), **env)
-            if code and step != "Check approvals":
+        for step in ("Check script", "What to check", "What the pull request changes", "Render the access policy"):
+            code, _ = self.run_step(script("access-approval.yml", "check", step), **self.env)
+            if code:
                 self.fail(f"{step}: {self.said}")
-        return code == 0
+        return self.reviewed(*reviews)
+
+    def reviewed(self, *reviews):
+        """The same pull request with other reviews: who, state, body, and whether it is of the latest commit."""
+        self.github.fixed["pulls/3/reviews"] = [
+            {"user": {"login": who}, "state": state, "body": body, "commit_id": self.head if fresh else self.start} for who, state, body, fresh in reviews]
+        return self.run_step(script("access-approval.yml", "check", "Check approvals"), **self.env)[0] == 0
 
     def change(self, old, new, text=CONFIG):
         self.assertEqual(text.count(old), 1)
@@ -207,9 +212,9 @@ class Approval(Case):
             with self.subTest(said):
                 self.assertFalse(self.check(self.change(old, new)))
                 self.assertIn(said, self.said)
-                self.assertFalse(self.check(self.change(old, new), [("cat", "APPROVED", "", True)]), "ops isn't an admin")
-                self.assertFalse(self.check(self.change(old, new), [("ana", "APPROVED", "", False)]), "an older commit")
-                self.assertTrue(self.check(self.change(old, new), [("ana", "APPROVED", "", True)]), self.said)
+                self.assertFalse(self.reviewed(("cat", "APPROVED", "", True)), "ops isn't an admin")
+                self.assertFalse(self.reviewed(("ana", "APPROVED", "", False)), "an older commit")
+                self.assertTrue(self.reviewed(("ana", "APPROVED", "", True)), self.said)
 
     def test_what_gives_no_one_access_needs_nobody(self):
         for old, new in (
@@ -233,24 +238,26 @@ class Approval(Case):
     def test_no_one_approves_their_own_increase(self):
         both = self.change("teams: [admin] }", "teams: [admin, billing] }")
         self.assertFalse(self.check(both, [("ana", "APPROVED", "", True)]))
-        self.assertTrue(self.check(both, [("bob", "APPROVED", "", True)]), self.said)
+        self.assertTrue(self.reviewed(("bob", "APPROVED", "", True)), self.said)
 
     def test_a_grant_in_the_pull_request_makes_no_admin(self):
         grant = '  - { person: cat@acme.com, system: github, scope: org, role: owner, expires: "2099-01-01", ticket: x }\naccess:\n'
         config = self.change("access:\n", grant).replace("cloudflare: readonly", "cloudflare: admin")
         self.assertFalse(self.check(config, [("cat", "APPROVED", "", True)], author="dev"))
-        self.assertFalse(self.check(config, [("ana", "APPROVED", "", True)], author="dev"), "the grant still needs ops")
-        self.assertTrue(self.check(config, [("bob", "APPROVED", "", True)], author="dev"), self.said)
+        self.assertFalse(self.reviewed(("ana", "APPROVED", "", True)), "the grant still needs ops")
+        self.assertTrue(self.reviewed(("bob", "APPROVED", "", True)), self.said)
 
     def test_the_only_admin_confirms_their_own_change(self):
         config = self.change("cloudflare: readonly", "cloudflare: admin", SOLO)
         said = "approve access: yes"
         self.assertFalse(self.check(config, author="ana", base=SOLO))
         self.assertIn("submit a review of the latest commit that says `approve access`", self.said)
-        self.assertFalse(self.check(config, [("ana", "COMMENTED", "looks fine", True)], author="ana", base=SOLO))
-        self.assertFalse(self.check(config, [("ana", "COMMENTED", said, False)], author="ana", base=SOLO))
-        self.assertFalse(self.check(config, [("cat", "COMMENTED", said, True)], author="cat", base=SOLO))
-        self.assertTrue(self.check(config, [("ana", "COMMENTED", said, True)], author="ana", base=SOLO), self.said)
+        self.assertFalse(self.reviewed(("ana", "COMMENTED", "looks fine", True)))
+        self.assertFalse(self.reviewed(("ana", "COMMENTED", said, False)))
+        self.assertTrue(self.reviewed(("ana", "COMMENTED", said, True)), self.said)
+        self.env["PR_AUTHOR"] = "cat"
+        self.assertFalse(self.reviewed(("cat", "COMMENTED", said, True)))
+        self.assertFalse(self.reviewed(("ana", "COMMENTED", said, True)), "someone else's pull request takes a real approval")
         config = self.change("cloudflare: readonly", "cloudflare: admin")
         self.assertFalse(self.check(config, [("ana", "COMMENTED", said, True)], author="ana"), "bob can approve it")
 
@@ -417,6 +424,7 @@ class OldRun(Case):
         for how in ({"attempt": "2"}, {"event": "workflow_dispatch"}):
             with self.subTest(how):
                 self.assertTrue(self.apply("same", new, "prod", actor="ana", **how), self.said)
+                self.assertTrue(self.apply("changed", "refs/tags/v1.9.0", "prod", actor="ana", **how), "going back to an older release")
                 self.assertFalse(self.apply("same", new, "prod", actor="dev", **how))
                 self.assertFalse(self.apply("same", new, "prod", actor="nobody", **how))
                 self.assertIn("nobody isn't one", self.said)

@@ -220,8 +220,9 @@ A run started again from the Actions tab uses the code it had at first, so it
 could give back access that was removed since. The apply refuses that:
 
 - On `main`, a re-run stops when `main` has changed `infra/` since.
-- A release stops when a newer release has a different `infra/`.
-- Only an admin of the repo can apply a release by hand or run one again.
+- A release stops when a newer one has a different `infra/`.
+- Only an admin of the repo can apply a release by hand or run one again, for
+  example to go back to an earlier one.
 
 | Input | Default | Notes |
 | --- | --- | --- |

@@ -200,6 +200,7 @@ jobs:
               echo "::error title=Admins only::Only an admin of $GITHUB_REPOSITORY can apply a release to $ONLY_ENVS by hand, or run it again. $ACTOR isn't one."
               exit 1
             fi
+            exit 0   # going back to an older release is theirs to decide
           fi
           newest=""
           for ((page = 1; ; page++)); do
@@ -208,7 +209,7 @@ jobs:
             [ "$(wc -l <<< "$tags")" -eq 100 ] || break
           done
           if [ -n "$newest" ] && [ "$GITHUB_REF_NAME" != "$newest" ] && ! same_as "refs/tags/$newest"; then
-            echo "::error title=An old release::$newest is the newest release, and its $dir differs from $GITHUB_REF_NAME's. Run it on $newest, or release the change you want."
+            echo "::error title=An old release::$newest is the newest release, and its $dir differs from $GITHUB_REF_NAME's. To go back to it, an admin runs this workflow by hand on $GITHUB_REF_NAME."
             exit 1
           fi
 

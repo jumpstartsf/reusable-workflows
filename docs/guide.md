@@ -116,8 +116,8 @@ You can cancel any run, at any time:
 - **Releases** finish when you re-run them.
 
 Running an apply again uses the code it had at first. When `infra/` has changed
-since, the apply refuses, and you start a new run on `main` or the newest release
-instead. Applying a release by hand takes an admin of the repo.
+since, the apply refuses, and you start a new run on `main` instead. Only an admin
+of the repo can apply a release by hand, for example to go back to an earlier one.
 
 To save minutes, let a new push to a pull request cancel the run of the old one:
 
