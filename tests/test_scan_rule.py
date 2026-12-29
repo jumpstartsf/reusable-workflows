@@ -3,7 +3,8 @@ findings, with a stand-in for the scanner.
 
 The rule: a pull request fails only on High and Critical vulnerabilities it
 adds. Main fails on the ones a change added, and on one published later once it
-has stayed for 2 days (Critical) or 7 days (High). One with no fix yet is never
+has stayed for 2 days (Critical) or 7 days (High). Just before that, a build of
+main patches system packages itself. One with no fix yet is never
 reported (Trivy leaves it out); a secret in the image always fails. Needs bash,
 jq and PyYAML:
 
@@ -82,12 +83,12 @@ class Step(unittest.TestCase):
 
 
 class ContainerBuild(Step):
-    def scan(self, image, main=None, pull_request=True, baseline=True, fail_on="HIGH", dockerfile=None, **since):
+    def scan(self, image, main=None, pull_request=True, baseline=True, fail_on="HIGH", dockerfile=None, patched=None, **since):
         files = {"image": image, "main": main or report(), "dockerfile": dockerfile or report()}
         done, summary, _ = self.run_step(
             script("container-build.yml", "scan", "Trivy"), "trivy-out", files,
             {"DOCKERFILE": "Dockerfile", "FAIL_ON": fail_on, "CACHE": "/tmp/trivy-cache",
-             "ONLY_ADDED": str(pull_request).lower()}, baseline, **since)
+             "ONLY_ADDED": str(pull_request).lower(), "PATCHED": json.dumps(patched or {})}, baseline, **since)
         self.assertIn(done.returncode, (0, 1), done.stderr)
         self.assertNotIn("jq: error", done.stderr)
         return done, summary
@@ -163,6 +164,69 @@ class ContainerBuild(Step):
             done, _ = self.scan(report([flaw("CVE-3", "zlib", "MEDIUM")]), pull_request=pull_request, dockerfile=advice)
             self.assertEqual(done.returncode, 0, done.stdout)
             self.assertIn("1 fixable finding(s) below HIGH", done.stdout)
+
+
+    def test_what_the_build_patched_is_kept_for_the_next_one(self):
+        old = {"CVE-1 openssl": NOW - 8 * 86400}
+        done, _ = self.scan(report(), main=report(), pull_request=False, patched=old)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(self.since, old)
+
+    def test_a_pull_request_does_not_add_what_main_patched(self):
+        """Its own image isn't patched, and main's parts list no longer has the flaw."""
+        done, summary = self.scan(report([flaw("CVE-1", "openssl")]), main=report(), built={"CVE-1 openssl": NOW - 8 * 86400})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("(already on main)", summary)
+
+
+class PatchInTheBuild(Step):
+    """Which system packages a build patches: only what the scan would stop main for."""
+
+    def overdue(self, image, main=None, patch="overdue", baseline=True, **since):
+        done, _, output = self.run_step(
+            script("container-build.yml", "build", "System packages that would stop the deploy"), "patch",
+            {"image": image, "main": main or report()}, {"FAIL_ON": "HIGH", "PATCH": patch, "CACHE": "/tmp/trivy-cache"}, baseline, **since)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return output.strip()
+
+    def test_it_waits_until_the_days_have_run_out(self):
+        for severity, days, want in (("CRITICAL", 1.9, ""), ("CRITICAL", 2.1, "count=1"), ("HIGH", 6.9, ""), ("HIGH", 7.1, "count=1")):
+            both = report([flaw("CVE-1", "openssl", severity)])
+            with self.subTest(severity=severity, days=days):
+                self.assertEqual(self.overdue(both, main=both, seen={"CVE-1 openssl": int(NOW - days * 86400)}), want)
+
+    def test_one_published_since_the_last_build_is_left_alone(self):
+        both = report([flaw("CVE-1", "openssl")])
+        self.assertEqual(self.overdue(both, main=both), "")
+
+    def test_it_patches_again_until_the_base_image_has_the_fix(self):
+        built = {"CVE-1 openssl": NOW - 8 * 86400}
+        self.assertEqual(self.overdue(report([flaw("CVE-1", "openssl")]), built=built), "count=1")
+        self.assertEqual(self.overdue(report(), built=built), "")
+
+    def test_a_lost_parts_list_does_not_stop_main(self):
+        self.assertEqual(self.overdue(report([flaw("CVE-1", "openssl")]), baseline=False), "count=1")
+
+    def test_only_what_would_stop_the_deploy(self):
+        both = report([flaw("CVE-3", "zlib", "MEDIUM"), flaw("CVE-1", "openssl")])
+        self.assertEqual(self.overdue(both, main=both, built={"CVE-3 zlib": 1, "CVE-1 openssl": NOW}), "")
+
+    def test_always_patches_right_away(self):
+        both = report([flaw("CVE-1", "openssl")])
+        self.assertEqual(self.overdue(both, main=both, patch="always"), "count=1")
+
+
+class PatchWhen(unittest.TestCase):
+    def test_only_on_main_unless_asked(self):
+        for setting, on_main, want in (("overdue", "true", "overdue"), ("overdue", "false", ""), ("never", "true", ""), ("always", "false", "always"), ("no", "true", None)):
+            with self.subTest(setting=setting, on_main=on_main), tempfile.TemporaryDirectory() as tmp:
+                done = subprocess.run(["bash", "-c", script("container-build.yml", "build", "Names")], capture_output=True, text=True, env={
+                    "PATH": os.environ["PATH"], "GITHUB_OUTPUT": f"{tmp}/out", "SERVICE": "api", "PATCH": setting, "ON_MAIN": on_main,
+                    "GITHUB_SHA": "a", "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"})
+                if want is None:
+                    self.assertEqual(done.returncode, 1)
+                else:
+                    self.assertIn(f"patch={want}\n", pathlib.Path(tmp, "out").read_text())
 
 
 class ImageRescan(Step):

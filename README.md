@@ -86,7 +86,7 @@ What each one costs in GitHub minutes, and what it needs first, is in
 | Workflow | What it does |
 | --- | --- |
 | [`service-check`](docs/workflows.md#service-checkyml) | Runs a service's tests in the same dev container engineers use |
-| [`container-build`](docs/workflows.md#container-buildyml) | Builds an image once, patches its system packages, then tests and scans it |
+| [`container-build`](docs/workflows.md#container-buildyml) | Builds an image once, then tests and scans it |
 | [`ecs-deploy`](docs/workflows.md#ecs-deployyml) | Deploys that image to one environment on Amazon ECS and waits for it to be healthy |
 | [`worker-build`](docs/workflows.md#worker-buildyml) | Tests a Cloudflare Workers app, scans its packages and bundles it once |
 | [`worker-deploy`](docs/workflows.md#worker-deployyml) | Migrates the database, puts that bundle in one environment on Cloudflare, and goes back when it isn't healthy |

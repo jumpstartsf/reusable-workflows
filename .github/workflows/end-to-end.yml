@@ -44,7 +44,7 @@ jobs:
 
   # Old base images with vulnerable system packages: one with a package manager
   # and one without. Nothing is on main's list for them, so the scan passes only
-  # when the build patched every one.
+  # when the build patched every one. A build does that by itself only on main.
   patch:
     strategy:
       fail-fast: false
@@ -60,9 +60,11 @@ jobs:
       context: tests/old-base
       dockerfile: tests/old-base/Dockerfile
       build_args: BASE=${{ matrix.base }}
+      patch_system_packages: always
       # The image still starts, as the user its Dockerfile set.
       test_command: >-
         test "$(docker inspect --format '{{ .Config.User }}' "$IMAGE")" = 65532 &&
+        test -n "$(docker inspect --format '{{ index .Config.Labels "jumpstart.patched" }}' "$IMAGE")" &&
         case "$IMAGE" in
         *old-distroless*) docker run --rm "$IMAGE" -e 'require("tls").createSecureContext()' ;;
         *) docker run --rm "$IMAGE" true ;;
