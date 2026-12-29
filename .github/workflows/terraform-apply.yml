@@ -466,7 +466,12 @@ jobs:
               echo "::endgroup::"
               continue
             fi
-            terraform -chdir="$dir" show -json tfplan > "$RUNNER_TEMP/plan.json"
+            # The checks below read this file, and an empty one would pass them all.
+            if ! terraform -chdir="$dir" show -json tfplan > "$RUNNER_TEMP/plan.json" || ! jq -e 'type == "object"' "$RUNNER_TEMP/plan.json" > /dev/null; then
+              rm -f "$RUNNER_TEMP/plan.json"
+              echo "- ❌ \`$stack\`: couldn't read the plan to check what it destroys, so nothing was applied" >> "$summary"
+              exit 1
+            fi
             # Removing access is routine; destroying anything else needs a
             # person.
             ok_types=$(jq -cn --arg t "$ACCESS_REMOVAL_TYPES" '$t | split(" ") | map(select(length > 0))')

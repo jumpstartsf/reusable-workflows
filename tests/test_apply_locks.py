@@ -22,7 +22,7 @@ TERRAFORM = r"""#!/usr/bin/env bash
 dir=${1#-chdir=}
 case "$2" in
   plan) exit 2 ;;
-  show) cat "$dir/plan.json" ;;
+  show) cat "$dir/plan.json"; exit "${SHOW_EXIT:-0}" ;;
   apply) echo "$dir" >> "$APPLIED" ;;
 esac
 """
@@ -145,6 +145,27 @@ class LockedOut(unittest.TestCase):
         applied, summary, _ = self.apply(self.MAIN, self.policy([self.MAIN]), "not a policy")
         self.assertFalse(applied)
         self.assertIn("would trust: a policy this step can't read", summary)
+
+
+class UnreadPlan(unittest.TestCase):
+    """The checks for deletions read the plan as JSON, so without it nothing is applied."""
+
+    def run_with(self, shown, **env):
+        job = Job()
+        (job.root / "infra/foundation/bootstrap/plan.json").write_text(shown)
+        code = job.step("Plan and apply each stack", ALLOW_DESTROY="false", ACCESS_REMOVAL_TYPES="", **env)
+        self.assertEqual(code, 0 if job.file("applied") else 1, job.log)
+        return bool(job.file("applied")), job.file("GITHUB_STEP_SUMMARY")
+
+    def test_a_plan_it_cannot_read_is_not_applied(self):
+        for shown, env in (("", {}), ("", {"SHOW_EXIT": "1"}), ('{"resource_changes": [', {}), ("{}", {"SHOW_EXIT": "1"})):
+            with self.subTest(shown=shown, env=env):
+                applied, summary = self.run_with(shown, **env)
+                self.assertFalse(applied)
+                self.assertIn("couldn't read the plan to check what it destroys, so nothing was applied", summary)
+
+    def test_a_plan_that_only_changes_outputs_is_applied(self):
+        self.assertTrue(self.run_with('{"format_version": "1.2"}')[0])
 
 
 class LockedKeys(unittest.TestCase):

@@ -574,13 +574,19 @@ jobs:
           # the change undoes was done outside Terraform.
           jq --arg stack "$STACK" '
             def differ($a; $b): [(($a // {}) + ($b // {}) | keys[]) as $k | select(($a // {})[$k] != ($b // {})[$k]) | $k];
+            # Whether more changes than what is only known after the apply.
+            def certain($a; $b; $new):
+              if $new == true then false
+              elif ([$a, $b, $new] | map(type) | unique) == ["object"] then any(($a + $b + $new | keys[]) as $k | [$a[$k], $b[$k], $new[$k]]; certain(.[0]; .[1]; .[2]))
+              elif ([$a, $b, $new] | map(type) | unique) == ["array"] and ($a | length) == ($b | length) then any(range($b | length) as $i | [$a[$i], $b[$i], $new[$i]]; certain(.[0]; .[1]; .[2]))
+              else $a != $b end;
             (reduce .resource_drift[]? as $d ({}; .[$d.address] = {actions: $d.change.actions, attributes: differ($d.change.before; $d.change.after)})) as $moved |
             {stack: $stack, outcome: "planned", changes: [.resource_changes[]? |
               select(.change.actions | . != ["no-op"] and . != ["read"]) |
               (differ(.change.before; .change.after) + ((.change.after_unknown // {}) | if type == "object" then [to_entries[] | select(.value == true) | .key] else [] end) | unique) as $attributes |
               # What only follows from the change (latest_deployment) says less.
-              ((.change.after // {}) as $after | (.change.after_unknown // {}) as $new |
-                [$attributes[] | select(($new | type) != "object" or $new[.] != true or $after[.] != null)]) as $known |
+              ((.change.before // {}) as $before | (.change.after // {}) as $after | (.change.after_unknown // {} | objects // {}) as $new |
+                [$attributes[] | select(certain($before[.]; $after[.]; $new[.]))]) as $known |
               ($moved[.address] // null) as $m |
               {address, type, actions: .change.actions,
                attributes: (if .change.actions == ["update"] then (if $known == [] then $attributes else $known end) else [] end),
@@ -617,16 +623,25 @@ jobs:
               echo
               echo "**⚠️ Destroys or replaces:** read these before approving. Apply refuses them unless run by hand with allow_destroy."
               echo
-              while IFS= read -r address; do echo "- ${fence:0:1}${address}${fence:0:1}"; done < "$RUNNER_TEMP/deletes.txt"
+              head -n 50 "$RUNNER_TEMP/deletes.txt" | while IFS= read -r address; do echo "- ${fence:0:1}${address}${fence:0:1}"; done
+              count=$(wc -l < "$RUNNER_TEMP/deletes.txt")
+              [ "$count" -le 50 ] || echo "- **and $((count - 50)) more**, in the run below"
             fi
             echo
             echo "<details><summary>Plan output</summary>"
             echo
             echo "$fence"
             src="$RUNNER_TEMP/plan.txt"; [ -f "$src" ] || src="$RUNNER_TEMP/plan.log"
-            head -c 60000 "$src"
+            # GitHub takes 65,536 characters.
+            if [ "$(wc -c < "$src")" -gt 50000 ]; then
+              head -c 50000 "$src" | sed '$d'   # the last line is cut in half
+              cut=true
+            else
+              cat "$src"
+            fi
             echo "$fence"
             echo "</details>"
+            [ -z "${cut:-}" ] || printf '\n%s\n' "⚠️ **The plan is too long for a comment, so this is only its start.** Read all of it in the run below, under **Plan**."
             echo
             commit=$(git rev-parse --short=7 HEAD)
             [ -z "${WITHOUT_GOOGLE:-}" ] || printf '%s\n\n' "Compared with what the last apply saw. Pull requests can't sign in to Google."
@@ -950,6 +965,46 @@ jobs:
               return value
 
 
+          def secrets(value, unknown=None, sensitive=None, path=()):
+              """The secret values themselves, by where they are. Only for telling whether
+              one changes: never print them."""
+              if unknown is True:
+                  return {}
+              if sensitive is True:
+                  return {path: value}
+              pairs = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+              at = lambda x, k: x.get(k) if isinstance(x, dict) else x[k] if isinstance(x, list) and isinstance(k, int) and k < len(x) else None
+              return {p: v for k, x in pairs for p, v in secrets(x, at(unknown, k), at(sensitive, k), (*path, k)).items()}
+
+
+          def certain(a, b):
+              """Whether b, a value as seen, differs from a in more than what is only known later."""
+              if b == LATER:
+                  return False
+              if isinstance(a, dict) and isinstance(b, dict):
+                  return any(certain(a.get(k), b.get(k)) for k in {*a, *b})
+              if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+                  return any(map(certain, a, b))
+              return a != b
+
+
+          # What GitHub doesn't show a read-only app. The same in drift-report.yml.
+          HIDDEN = {"github_repository_ruleset": {"bypass_actors"}, "github_organization_ruleset": {"bypass_actors"}}
+
+
+          def unhide(plan):
+              """Puts back what the last apply saw and GitHub hides from this plan, which
+              would otherwise add it again each time."""
+              saw = {d["address"]: d["change"].get("before") or {} for d in plan.get("resource_drift") or []}
+              for r in plan.get("resource_changes") or []:
+                  c, was = r["change"], saw.get(r["address"], {})
+                  back = {k: was[k] for k in HIDDEN.get(r["type"], ()) if was.get(k) and c.get("before") and not c["before"].get(k)}
+                  if back:
+                      c["before"] = {**c["before"], **back}
+                      if c["actions"] == ["update"] and not certain(c["before"], seen(c.get("after"), c.get("after_unknown"))):
+                          c["actions"] = ["no-op"]
+
+
           # ---- Taking over what was there -----------------------------------------------
           # The same in terraform-plan.yml and terraform-apply.yml.
           # Settings that only Terraform has, or that no longer do anything.
@@ -1008,6 +1063,7 @@ jobs:
                   self.because = sorted({str(p[0]) for p in c.get("replace_paths") or [] if p})
                   self.before = seen(c.get("before"), None, c.get("before_sensitive"))
                   self.after = None if self.action in ("delete", "forget") else seen(c.get("after"), c.get("after_unknown"), c.get("after_sensitive"))
+                  self.secrets = secrets(c.get("before"), None, c.get("before_sensitive")), secrets(c.get("after"), c.get("after_unknown"), c.get("after_sensitive"))
                   for k in () if self.kind.endswith("_policy") or not self.after else self.COPIES:
                       if self.after.get(k) == LATER or self.before and self.before.get(k) == self.after.get(k):
                           self.after.pop(k, None)
@@ -1015,6 +1071,7 @@ jobs:
 
 
           def resources(plan):
+              unhide(plan)
               found = [Resource(r) for r in plan.get("resource_changes") or [] if r["mode"] == "managed" and r["change"]["actions"] != ["read"]]
               point = pointers(plan, {r.address: r for r in found})
               for r in found:
@@ -1600,14 +1657,36 @@ jobs:
           SIZE = ("engine", "instance_class", "instance_type", "node_type", "allocated_storage", "desired_count", "cpu", "memory")
 
 
-          def detail(r, old, told):
-              """What changes in a resource, beyond the access it changes."""
+          # Settings whose keys are the names of variables, so not secret themselves.
+          VARIABLES = re.compile("env_vars|env(ironment)?(_variables)?|variables")
+
+
+          def hushed(old, new):
+              """Which secret values change, as (setting, what to say). Never the values."""
+              for path in sorted({*old} & {*new}, key=str):
+                  a, b = old[path], new[path]
+                  if a == b:
+                      continue
+                  name = " ".join([k for k in path if isinstance(k, str)][-2:]).replace("_", " ")
+                  if VARIABLES.fullmatch(str(path[-1])) and all(x is None or isinstance(x, dict) for x in (a, b)):
+                      a, b = a or {}, b or {}
+                      does = ("adds", [k for k in b if k not in a]), ("changes", [k for k in b if k in a and a[k] != b[k]]), ("removes", [k for k in a if k not in b])
+                      yield path[0], f"{name}: " + ", ".join(f"{verb} {some(map(code, sorted(keys)))}" for verb, keys in does if keys)
+                  else:
+                      yield path[0], f"{name}: " + ("secret value removed" if b is None else "secret value added" if a is None else "another secret value")
+
+
+          def detail(r, old, told, secret):
+              """What changes in a resource, beyond the access it changes. old and secret: the
+              values it had, and the secret ones."""
               new, said = r.after or {}, []
               if r.action == "add":
                   return some(f"{k.replace('_', ' ')} {code(new[k])}" for k in SIZE if new.get(k) not in (None, "", LATER))
               if r.action == "replace":
                   return f"because {some(k.replace('_', ' ') for k in r.because)} can't change in place" if r.because else ""
+              quiet = list(hushed(secret, r.secrets[1])) if r.action == "change" else []
               for k in sorted({*old, *new}) if r.action == "change" else ():
+                  said += [(True, text) for setting, text in quiet if setting == k and not (told and TOLD.fullmatch(k))]
                   a, b = old.get(k), new.get(k)
                   if a == b or NOISE.fullmatch(k) or told and TOLD.fullmatch(k) or b == LATER and a in (None, "", [], {}):
                       continue
@@ -1615,12 +1694,12 @@ jobs:
                       x, y = template(old), template(new)
                       parts = [f"{'adds' if n not in x else 'removes' if n not in y else 'changes'} {code(n)} ({(y.get(n) or x[n])[0]})" for n in sorted({*x, *y})
                                if x.get(n) != y.get(n) and not (told and "::IAM::" in str((y.get(n) or x[n])[0]))]
-                      said += [(b, p) for p in parts] or ([] if told else [(b, "template")])
+                      said += [(True, p) for p in parts] or ([] if told else [(True, "template")])
                       continue
                   short = all(x is None or isinstance(x, (str, int, float, bool)) and len(str(x)) <= 60 for x in (a, b))
-                  said.append((b, k.replace("_", " ") + (f" {code('none' if a in (None, '') else a)} → {code('none' if b in (None, '') else b)}" if short else "")))
+                  said.append((certain(a, b), k.replace("_", " ") + (f" {code('none' if a in (None, '') else a)} → {code('none' if b in (None, '') else b)}" if short else "")))
               # What only follows from the change says less.
-              return some([text for b, text in said if b != LATER] or [text for _, text in said])
+              return some([text for sure, text in said if sure] or [text for _, text in said])
 
 
           def items(found, base, known):
@@ -1630,10 +1709,11 @@ jobs:
                   if not r.action or r.kind in ("time_sleep", "null_resource"):
                       continue
                   other = waiting.get(r.address)
-                  same = other and (other.action, other.after) == (r.action, r.after)
+                  same = other and (other.action, other.after, other.secrets[1]) == (r.action, r.after, r.secrets[1])
                   before, after = (set(map(str, facts(r, v, known))) for v in (r.before, r.after))
                   access, told = bool(ACCESS.search(r.kind)), before != after
-                  text = detail(r, (other.after if other and not same else None) or r.before or {}, told)
+                  main = other if other and not same and other.after else None
+                  text = detail(r, main.after if main else r.before or {}, told, main.secrets[1] if main else r.secrets[0])
                   # Nothing more to say: the access lines have it all.
                   if told and not text and (access or r.action == "change"):
                       continue
@@ -1912,6 +1992,11 @@ jobs:
           VERBS = {"delete": "⚠️ **Deleted:**", "replace": "⚠️ **Deleted and made again:**", "add": "Added:", "change": "Changed:", "import": "Now managed by Terraform:", "forget": "No longer managed by Terraform:"}
 
 
+          def several(kind, n):
+              """2 SQS queues, 2 IAM policies, group members (2)"""
+              return f"{kind} ({n})" if kind.endswith("s") else f"{n} {kind[:-1] + 'ies' if kind.endswith('y') else kind + 's'}"
+
+
           def item_lines(items):
               """What happens to resources, the same kinds together."""
               lines = []
@@ -1922,7 +2007,7 @@ jobs:
                           by[kind].append(" ".join([title] * bool(title) + [f"({text})"] * bool(text)))
                   parts = []
                   for kind, found in sorted(by.items(), key=lambda x: x[0].lower()):
-                      kinds = kind if len(found) == 1 else f"{len(found)} {kind[:-1] + 'ies' if kind.endswith('y') else kind + 's'}"
+                      kinds = kind if len(found) == 1 else several(kind, len(found))
                       # Every name, for what is deleted.
                       parts.append(kinds + " " * any(found) + (", ".join(sorted(filter(None, found))) if len(found) < 5 or action in ("delete", "replace") else ""))
                   if parts:
@@ -1964,7 +2049,7 @@ jobs:
                   lines.append(f"- {name}: {said[0]}" if len(said) == 1 else "\n".join([f"- {name}", *cut([f"  - {t}" for t in said], EACH, "  ")]))
               if lines:
                   out += ["Changes to what you have:", "", *cut(lines, LINES), ""]
-              count = lambda kinds: ", ".join(f"{n} {k}{'s' * (n > 1)}" for k, n in sorted(collections.Counter(kinds).items()))
+              count = lambda kinds: ", ".join(f"1 {k}" if n == 1 else several(k, n) for k, n in sorted(collections.Counter(kinds).items()))
               same = [k for k, _, said in taken if not said]
               if same:
                   out += [f"Managed by Terraform from now on, with nothing changed: {count(same)}.", ""]
