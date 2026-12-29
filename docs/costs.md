@@ -46,7 +46,8 @@ which say what they cost and need themselves.
 | [`access-cleanup`](workflows.md#access-cleanupyml) | 1* | A GitHub App that opens pull requests |
 | [`access-review`](workflows.md#access-reviewyml) | 1 a quarter* | A GitHub App that opens pull requests |
 | [`secret-scan`](workflows.md#secret-scanyml) | 1 | Nothing |
-| [`security-label`](workflows.md#security-labelyml) | 1 per pull request that changes a lock file | Dependabot security updates on, for pull requests that open by themselves |
+| [`security-fix`](workflows.md#security-fixyml) | 2 a run, so 8 a day when it runs every 6 hours | A GitHub App that opens pull requests |
+| [`security-label`](workflows.md#security-labelyml) | 1 per pull request that changes a lock file | Nothing |
 | [`jumpstart-report`](workflows.md#jumpstart-reportyml) | 1 a night | An `infra/jumpstart.yaml`. `gws-identity` and a Cloudflare read-only key for those parts |
 | [`jumpstart-evidence`](workflows.md#jumpstart-evidenceyml) | 1 a night | `aws-log-archive` with the evidence locker on |
 | [`jumpstart-evidence-export`](workflows.md#jumpstart-evidence-exportyml) | 1* | Snapshots that `jumpstart-evidence` saved |

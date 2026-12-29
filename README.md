@@ -109,6 +109,7 @@ What each one costs in GitHub minutes, and what it needs first, is in
 | [`access-cleanup`](docs/workflows.md#access-cleanupyml) | Opens a pull request that removes expired grants |
 | [`access-review`](docs/workflows.md#access-reviewyml) | Opens the quarterly access review for sign-off |
 | [`secret-scan`](docs/workflows.md#secret-scanyml) | Scans every commit of a pull request for secrets |
+| [`security-fix`](docs/workflows.md#security-fixyml) | Opens a pull request that updates libraries with a High or Critical vulnerability |
 | [`security-label`](docs/workflows.md#security-labelyml) | Labels a pull request that fixes a High or Critical vulnerability |
 
 **Reporting and upkeep**
