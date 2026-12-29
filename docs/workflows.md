@@ -326,7 +326,8 @@ Outputs: `artifact`, `digest` and `tag`, for `ecs-deploy`.
 #### Patches in the build
 
 An image is what its Dockerfile says, with one exception. When a system package
-would [stop `main`](#what-a-scan-fails-on) and the base image still has no fix,
+would [stop `main`](#what-a-scan-fails-on), because the
+[pull request with the fix](#fixes-as-pull-requests) isn't merged in time,
 [Copacetic](https://project-copacetic.github.io/copacetic/website/) installs the
 fixed package on top, from the distribution's own servers. That also works for
 distroless images, which have no package manager.
@@ -334,7 +335,7 @@ distroless images, which have no package manager.
 - The run warns, and its summary lists the packages. The image has the label
   `jumpstart.patched` with their names.
 - The tests, the scan and the deploy use the patched image.
-- The first build after the base image has the fix is no longer patched.
+- The first build after the Dockerfile or the base image has the fix is no longer patched.
 - If patching fails, the image stays as it was built and the scan decides.
 - Pull requests, hotfixes and other branches are never patched.
 
