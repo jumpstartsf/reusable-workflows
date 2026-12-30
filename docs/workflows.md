@@ -627,7 +627,7 @@ know the release can go.
 | Input | Default | Notes |
 | --- | --- | --- |
 | `release_file` | `release.yaml` | `version: vX.Y.Z` and, optionally, `commit:` (a commit of `main`; default the merge commit) |
-| `app_client_id` | required | Client ID of the release GitHub App |
+| `app_client_id` | `""` | Client ID of the release GitHub App. Needed unless `tag` is `false` |
 | `environment` | `release` | GitHub environment that holds `RELEASE_APP_PRIVATE_KEY` and deploys from `main` only |
 | `tag` | `true` | Create the tag and GitHub release. `false` only checks, and outputs what to tag |
 | `wait_minutes` | `30` | How long to wait for deploy and infra apply runs still going on `main` |
