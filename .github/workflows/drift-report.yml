@@ -573,12 +573,43 @@ jobs:
                       if r["GroupId"] in groups and r["SecurityGroupRuleId"] not in ids:
                           self.add(kinds[1 if r.get("IsEgress") else 0], f"{r['GroupId']}/{r['SecurityGroupRuleId']}", region, lookup=r["GroupId"])
 
+              def sign_ins(self, region):
+                  """Identity Center: who can sign in to which account. A plan
+                  doesn't see a person or an account that someone added by hand."""
+                  refs = self.state.refs
+                  for center in self.call("sso-admin list-instances", region).get("Instances") or []:
+                      store, instance = center["IdentityStoreId"], center["InstanceArn"]
+                      people = {u["UserId"]: u["UserName"] for u in self.call(f"identitystore list-users --identity-store-id {store}", region).get("Users") or []}
+                      names = dict(people)
+                      for g in self.call(f"identitystore list-groups --identity-store-id {store}", region).get("Groups") or []:
+                          names[g["GroupId"]] = name = g.get("DisplayName") or g["GroupId"]
+                          if f"{store}/{g['GroupId']}" not in refs:
+                              self.add("aws_identitystore_group", name, region, lookup=g["GroupId"])
+                              continue
+                          for m in self.call(f"identitystore list-group-memberships --identity-store-id {store} --group-id {g['GroupId']}", region).get("GroupMemberships") or []:
+                              if f"{store}/{m['MembershipId']}" not in refs:
+                                  user = m["MemberId"]["UserId"]
+                                  self.add("aws_identitystore_group_membership", f"{name}/{people.get(user, user)}", region, lookup=m["MembershipId"])
+                      for arn in self.call(f"sso-admin list-permission-sets --instance-arn {instance}", region).get("PermissionSets") or []:
+                          one = f"--instance-arn {instance} --permission-set-arn {arn}"
+                          name = self.call(f"sso-admin describe-permission-set {one}", region)["PermissionSet"]["Name"]
+                          if arn not in refs:
+                              self.add("aws_ssoadmin_permission_set", name, region, arn)
+                              continue
+                          for account in self.call(f"sso-admin list-accounts-for-provisioned-permission-set {one}", region).get("AccountIds") or []:
+                              for a in self.call(f"sso-admin list-account-assignments {one} --account-id {account}", region).get("AccountAssignments") or []:
+                                  who, kind = a["PrincipalId"], a["PrincipalType"]
+                                  if f"{who},{kind},{account},AWS_ACCOUNT,{arn},{instance}" not in refs:
+                                      self.add("aws_ssoadmin_account_assignment", f"{name}/{account}/{names.get(who, who)}", region, lookup=who)
+
               def jobs(self):
                   """The first pass is what the second needs to know."""
                   first = [(what, r, f) for r in allowed for what, f in (("aws_cloudformation_stack", self.cloudformation), ("aws_vpc", self.vpcs))]
                   second = [(row[0], r, lambda r, row=row: self.table(row, r)) for r in allowed for row in REGIONAL]
                   second += [(row[0], "global", lambda r, row=row: self.table(row, r)) for row in WORLDWIDE]
                   second += [(what, r, f) for r in allowed for what, f in (("aws_kms_key", self.kms), ("aws_ecs_service", self.ecs), ("security group rules", self.rules))]
+                  if self.id == mgmt_id:
+                      second.append(("AWS sign-in access", primary, self.sign_ins))
                   return first, second + [("IAM", "global", self.iam)]
 
 

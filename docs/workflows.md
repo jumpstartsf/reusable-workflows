@@ -1046,7 +1046,8 @@ It runs after the night's plans and looks for two things:
   with `keep_changes: true`.
 - **Not managed by Terraform**: what exists in the organization's AWS
   accounts, GitHub organization, Cloudflare account and Google directory but
-  is in no Terraform state.
+  is in no Terraform state. That includes AWS sign-in access given by hand, such
+  as a person added to an admin group.
 
 Both go in one GitHub issue, labelled `infra-drift` and assigned to
 `drift.notify`, with who did it where CloudTrail knows. New findings add a

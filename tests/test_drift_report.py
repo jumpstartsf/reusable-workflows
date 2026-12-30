@@ -214,6 +214,26 @@ class Aws(unittest.TestCase):
         self.assertEqual(w.found(), ["aws_iam_role_policy/app:extra", "aws_iam_role_policy_attachment/app/arn:aws:iam::aws:policy/AdministratorAccess",
                                      "aws_vpc_security_group_ingress_rule/sg-0123456789abcdef0/sgr-2"])
 
+    def test_sign_in_access_given_by_hand(self):
+        w = World()
+        center, ps, theirs = "arn:aws:sso:::instance/ssoins-1", "arn:aws:sso:::permissionSet/ssoins-1/ps-1", "arn:aws:sso:::permissionSet/ssoins-1/ps-2"
+        ours = f"g-1,GROUP,{DEV},AWS_ACCOUNT,{ps},{center}"
+        w.state += [managed("aws_identitystore_group", id="d-1/g-1"), managed("aws_identitystore_group_membership", id="d-1/m-1"),
+                    managed("aws_ssoadmin_permission_set", id=f"{ps},{center}", arn=ps), managed("aws_ssoadmin_account_assignment", id=ours)]
+        w.live = {
+            (MGMT, "sso-admin list-instances"): {"Instances": [{"IdentityStoreId": "d-1", "InstanceArn": center}]},
+            (MGMT, "identitystore list-users"): {"Users": [{"UserId": "u-1", "UserName": "ana@acme.example"}, {"UserId": "u-2", "UserName": "eve@acme.example"}]},
+            (MGMT, "identitystore list-groups"): {"Groups": [{"GroupId": "g-1", "DisplayName": "aws-prod-admin"}, {"GroupId": "g-2", "DisplayName": "by-hand"}]},
+            (MGMT, "identitystore list-group-memberships"): {"GroupMemberships": [{"MembershipId": "m-1", "MemberId": {"UserId": "u-1"}}, {"MembershipId": "m-2", "MemberId": {"UserId": "u-2"}}]},
+            (MGMT, "sso-admin list-permission-sets"): {"PermissionSets": [ps, theirs]},
+            (MGMT, "sso-admin describe-permission-set"): {"PermissionSet": {"Name": "Prod-Temporary-Admin"}},
+            (MGMT, "sso-admin list-accounts-for-provisioned-permission-set"): {"AccountIds": [DEV]},
+            (MGMT, "sso-admin list-account-assignments"): {"AccountAssignments": [{"PrincipalId": "g-1", "PrincipalType": "GROUP"}, {"PrincipalId": "u-2", "PrincipalType": "USER"}]},
+        }
+        w.live |= {(DEV, call): answer for (account, call), answer in w.live.items() if account == MGMT}    # only the management account is asked
+        self.assertEqual(w.found(), ["aws_identitystore_group/by-hand", "aws_identitystore_group_membership/aws-prod-admin/eve@acme.example",
+                                     f"aws_ssoadmin_account_assignment/Prod-Temporary-Admin/{DEV}/eve@acme.example", "aws_ssoadmin_permission_set/Prod-Temporary-Admin"])
+
     def test_accounts_outside_the_code_and_sandboxes(self):
         w = World()
         w.org["surprise"] = "444444444444"
