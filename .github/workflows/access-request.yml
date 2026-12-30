@@ -6,7 +6,7 @@
 # own fields reach jumpstart.yaml. A request it can't write gets a comment that
 # says why.
 #
-# Runs only for issues the portal's own app opened. Your GitHub access service
+# Runs only for issues opened by the app the portal files them through. Your GitHub access service
 # (github_access) opens the pull request, and no key is stored here. Without it,
 # this needs a GitHub App with Contents, Pull requests and Issues write on the
 # infra repo, and its key in an environment that deploys from main only. Safe to cancel: re-run it to finish.
@@ -24,7 +24,7 @@ on:
         type: string
         default: ""
       portal_bot:
-        description: Login of the access portal's GitHub App, such as acme-access-portal[bot]. Issues from anyone else are refused.
+        description: Login of the GitHub App that the access portal files requests through, such as acme-jumpstart[bot]. Issues from anyone else are refused.
         type: string
         required: true
       github_access:
