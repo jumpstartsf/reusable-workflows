@@ -63,6 +63,7 @@ on:
         type: string
         default: >-
           aws_identitystore_group_membership aws_identitystore_user aws_ssoadmin_account_assignment
+          aws_ssoadmin_managed_policy_attachment
           googleworkspace_group_members googleworkspace_role_assignment
           github_membership github_team_members github_team_repository github_repository_collaborator
           cloudflare_account_member
