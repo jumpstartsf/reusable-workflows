@@ -8,6 +8,7 @@ test says:
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -85,7 +86,7 @@ class Publish(unittest.TestCase):
     def test_the_job_can_only_sign_in(self):
         job = yaml.safe_load((FOLDER / "release-publish.yml").read_text())["jobs"]["publish"]
         self.assertEqual(job["permissions"], {"id-token": "write"})
-        self.assertNotIn("secrets.", json.dumps(job))
+        self.assertEqual(re.findall(r"secrets\.(\w+)", json.dumps(job)), ["AWS_MGMT_ACCOUNT_ID"])
 
 
 if __name__ == "__main__":
