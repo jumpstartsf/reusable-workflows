@@ -112,12 +112,12 @@ class World:
             if self.seen is not None:
                 (root / "seen.json").write_text(self.seen)
             os.environ.update({"WORK": work, "INFRA_DIR": work, "MGMT_ACCOUNT_ID": MGMT, "REPO": "acme/infra", "SHA": "abc", "RUN_ID": "7", "RUN_URL": "https://github.com/acme/infra/actions/runs/7/attempts/1",
-                               "GH_TOKEN": "x", "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_OUTPUT": str(root / "output"), "APP_ID": "1", "APP_INSTALLATION_ID": "2", "APP_PRIVATE_KEY": "x",
+                               "GH_TOKEN": "x", "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_OUTPUT": str(root / "output"), "GITHUB_ACCESS": "", "APP_ID": "1", "APP_INSTALLATION_ID": "2", "APP_PRIVATE_KEY": "x",
                                "CLOUDFLARE_API_TOKEN": "x", "GOOGLE_SA": "sa", "GOOGLE_SA_TOKEN": "x", "GOOGLE_WANTED": "true"})
             os.environ.pop("GITHUB_API_URL", None)
             self.m = m = {"__name__": "drift_report"}
             exec(SCRIPT, m)
-            m.update(today=START + dt.timedelta(days=day), aws=self.aws, fetch=self.fetch, app_token=lambda: "x", sign_in=lambda account, role: {"id": account})
+            m.update(today=START + dt.timedelta(days=day), aws=self.aws, fetch=self.fetch, app_token=lambda creds: "x", sign_in=lambda account, role: {"id": account})
             m["time"].sleep, sleep = lambda s: None, m["time"].sleep
             self.said = []
             m["print"] = lambda *a, **k: self.said.append(" ".join(map(str, a)))

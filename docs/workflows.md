@@ -197,6 +197,7 @@ can read. Give write access only to people you trust with that.
 | `scan_fail_on` | `CRITICAL` | `HIGH`, `MEDIUM`, or `""` to report only |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | Google sign-in for stacks whose path contains `identity`, for the nightly check on `main`. Leave them out on pull requests: the Google stack is then [planned without signing in](guide.md#security) |
 | `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-plan-role` |
+| `github_access` | `""` | Name of your [GitHub access service](guide.md#github-without-a-stored-key), such as `aws-mgmt-github-access`. Replaces the three `github_app_*` secrets |
 | `extra_providers` | `""` | More [providers a plan may run](#terraform-planyml), space-separated: `datadog/datadog` |
 | `extra_module_sources` | `""` | More places modules may come from, space-separated, by how the source starts: `registry.terraform.io/terraform-aws-modules` |
 
@@ -251,6 +252,7 @@ could give back access that was removed since. The apply refuses that:
 | `access_removal_types` | the access types | Resource types that may be deleted without `allow_destroy`, because deleting one only removes someone's access |
 | `terraform_version` | `1.17.2` | |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | |
+| `github_access` | `""` | Name of your [GitHub access service](guide.md#github-without-a-stored-key), such as `aws-mgmt-github-access`. Replaces the three `tf_github_app_*` secrets |
 | `role_name` | `""` | Management account role. Empty uses `aws-mgmt-terraform-apply-role`. A release uses `aws-mgmt-terraform-release-role`, which reaches only its environments' state |
 | `runner` | `ubuntu-24.04` | `JUMPSTART_RUNNERS` doesn't change it |
 
@@ -1012,6 +1014,7 @@ jobs:
 | `infra_dir` | `infra` | |
 | `aws_account_id` | `""` | Management account ID. Empty uses the `AWS_MGMT_ACCOUNT_ID` variable |
 | `gcp_workload_identity_provider`, `gcp_service_account` | `""` | As for the identity stack's plan. Empty leaves Google out |
+| `github_access` | `""` | Name of your [GitHub access service](guide.md#github-without-a-stored-key), such as `aws-mgmt-github-access`. Replaces the three `github_app_*` secrets |
 | `terraform_version` | `"1.17.2"` | For reading the config |
 | `runner` | `ubuntu-24.04` | |
 

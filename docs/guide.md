@@ -40,6 +40,27 @@ its summary links to the page where you delete the old copies.
 To replace a key, change it in the environment, in `infra-prod` too for the
 Cloudflare token.
 
+## GitHub without a stored key
+
+Instead of an app key in your secrets, plans and applies can ask your own
+[GitHub access service](https://github.com/jumpstartsf/github-access-app) for a
+token that works for an hour. The app's key stays in AWS KMS in your management
+account, where nothing can copy it, and AWS decides who gets which token:
+
+| Function | Gives | To |
+| --- | --- | --- |
+| `<name>-read-settings-fn` | A token that only reads | `aws-mgmt-terraform-plan-role`: pull requests and the nightly check |
+| `<name>-change-settings-fn` | A token that changes settings | `aws-mgmt-terraform-apply-role`: applies from the `infra` environment |
+
+To use it, pass `github_access: aws-mgmt-github-access` to `terraform-plan`,
+`terraform-apply` and `drift-report`, and leave the `app_auth` block out of the
+`provider "github"` of your stacks. A stack that uses the GitHub provider then
+gets a token of its own each time it runs. Other stacks get none.
+
+When there is no token, the run says why, and only the GitHub stacks are left
+out of an apply. The function's log group in the management account,
+`/aws/lambda/<name>-change-settings-fn`, has the rest.
+
 ## From pull request to production
 
 ```

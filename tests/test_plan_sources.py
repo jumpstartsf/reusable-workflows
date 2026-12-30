@@ -70,6 +70,7 @@ class Sources(unittest.TestCase):
 
     def test_known_modules(self):
         for source in (JUMPSTART, JUMPSTART.replace("v1", "v1.20.3"), "git::ssh://git@github.com/jumpstartsf/modules-pro.git//modules/x?ref=v2",
+                       "git::https://github.com/jumpstartsf/github-access-app.git//module?ref=v1.2.3",
                        "git::https://github.com/Acme/infra-modules.git//vpc?ref=main", "git::ssh://git@github.com/acme/modules.git"):
             with self.subTest(source=source):
                 self.assertEqual(self.check([("m", source, ".terraform/modules/m"), ("m.child", "git::https://evil.example/x", ".terraform/modules/m.child")])[0], 0)
