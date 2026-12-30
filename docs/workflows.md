@@ -746,7 +746,7 @@ an approved hotfix, a tag older than the newest, and to move a release.
 | `message` | `""` | Message for an annotated tag. For a hotfix, pass on `release-hotfix`'s `message` |
 | `move_major` | `false` | Also move `v1` to this release |
 | `github_access` | `aws-mgmt-github-access` | Name of the service |
-| `aws_account_id` | `""` | The account the service is in. Empty uses the `AWS_MGMT_ACCOUNT_ID` variable |
+| `aws_account_id` | `""` | The account the service is in. Empty uses the `AWS_MGMT_ACCOUNT_ID` variable. A public repo in the same organization as this one can keep that as a secret of the environment and pass `secrets: inherit`, so its logs hide it |
 | `aws_region` | `""` | Its region. Empty uses the `AWS_REGION` variable |
 | `environment` | `release` | The GitHub environment AWS trusts. Have it deploy from `main` only |
 

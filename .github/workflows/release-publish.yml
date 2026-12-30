@@ -39,7 +39,7 @@ on:
         type: string
         default: aws-mgmt-github-access
       aws_account_id:
-        description: The account the service is in, usually the management account. Empty reads the AWS_MGMT_ACCOUNT_ID variable.
+        description: The account the service is in, usually the management account. Empty reads the AWS_MGMT_ACCOUNT_ID variable, or the environment's secret of that name.
         type: string
         default: ""
       aws_region:
@@ -54,6 +54,9 @@ on:
         description: Runner label for this workflow's job. It needs bash, jq, curl and the AWS CLI. The JUMPSTART_RUNNERS repository variables don't change it, because this job can release.
         type: string
         default: ubuntu-24.04
+    # A public repo can keep AWS_MGMT_ACCOUNT_ID as a secret of the environment
+    # instead, so its logs hide it. The caller then passes secrets: inherit. Declaring
+    # it here would hide it from this workflow.
     outputs:
       url:
         description: The GitHub release's page.
@@ -81,7 +84,7 @@ jobs:
         id: publish
         env:
           NAME: ${{ inputs.github_access }}
-          ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
+          ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID || secrets.AWS_MGMT_ACCOUNT_ID }}
           AWS_REGION: ${{ inputs.aws_region || vars.AWS_REGION }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ inputs.commit }}
