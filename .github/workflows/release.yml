@@ -19,11 +19,23 @@ concurrency:
   queue: max   # every waiting run gets its turn
 
 jobs:
-  release:
+  version:
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
     uses: ./.github/workflows/semver-release.yml
-    # Needed to read the release environment's key.
-    secrets: inherit
     with:
-      app_client_id: Iv23liaqgh9mNNEOQrsC # jumpstart-release
       commit: ${{ github.event.workflow_run.head_sha }}
+      tag: false
+
+  # Jumpstart's own GitHub access service creates the tag, so no GitHub key is here.
+  release:
+    needs: version
+    if: needs.version.outputs.version != ''
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/release-publish.yml
+    secrets: inherit # the release environment's account ID
+    with:
+      version: ${{ needs.version.outputs.version }}
+      commit: ${{ needs.version.outputs.commit }}
+      move_major: true
