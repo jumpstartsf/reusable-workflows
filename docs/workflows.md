@@ -830,7 +830,7 @@ text, and comments on the issue with the link or why it opened nothing.
 | `github_access` | `""` | Name of your [github-access-app](https://github.com/jumpstartsf/github-access-app) service, such as `aws-mgmt-github-access`. It opens the pull request, so no app key is stored here |
 | `aws_account_id`, `aws_region` | `""` | With `github_access`, where the service is. Empty reads the `AWS_MGMT_ACCOUNT_ID` and `AWS_REGION` variables |
 | `app_client_id` | `""` | Without `github_access`: client ID of the GitHub App that opens the PR |
-| `portal_bot` | required | Login of the portal's GitHub App, such as `acme-access-portal[bot]`. Anyone else's issue is refused |
+| `portal_bot` | required | Login of the GitHub App that the portal files requests through, such as `acme-jumpstart[bot]`. Anyone else's issue is refused |
 | `environment` | `""` | GitHub environment that the service lets in, or that holds `ACCESS_AGENT_APP_KEY`. It deploys from `main` only: `access`. Empty uses the repository secret |
 | `runner` | `ubuntu-24.04` | `JUMPSTART_RUNNERS` doesn't change it |
 
