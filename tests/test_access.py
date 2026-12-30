@@ -472,7 +472,8 @@ class Machines(unittest.TestCase):
 
     def test_no_job_with_a_key_to_everything(self):
         strict = {"terraform-apply.yml": "apply", "sandbox-cleanup.yml": "cleanup", "access-request.yml": "request",
-                  "access-cleanup.yml": "cleanup", "access-review.yml": "review", "semver-release.yml": "release"}
+                  "access-cleanup.yml": "cleanup", "access-review.yml": "review", "semver-release.yml": "release",
+                  "release-publish.yml": "publish"}
         for name, job in strict.items():
             with self.subTest(name):
                 self.assertNotIn("vars.", yaml.safe_load((WORKFLOWS / name).read_text())["jobs"][job]["runs-on"])

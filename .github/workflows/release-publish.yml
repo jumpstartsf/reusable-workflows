@@ -1,0 +1,131 @@
+# Tags a commit and publishes the GitHub release, through your own GitHub access
+# service (github.com/jumpstartsf/github-access-app). No GitHub key is stored here
+# or reaches this job: the service's tag-release function creates the tag, and
+# only on a commit of main or an approved hotfix.
+#
+# Run it after release-tag or semver-release with tag: false, or release-hotfix,
+# and pass on what they output.
+#
+# AWS trusts the job's environment, so have it deploy from main only. Safe to
+# cancel: re-run it to finish.
+# Inputs and outputs: docs/workflows.md
+name: release-publish
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The tag to create, such as v1.2.3.
+        type: string
+        required: true
+      commit:
+        description: The commit to tag, as a full SHA.
+        type: string
+        required: true
+      hotfix:
+        description: Number of the hotfix's pull request. Empty for a commit of main.
+        type: string
+        default: ""
+      message:
+        description: Message for an annotated tag. For a hotfix, release-hotfix's output, unchanged.
+        type: string
+        default: ""
+      move_major:
+        description: Also move the major tag (v1, v2, ...) to this release.
+        type: boolean
+        default: false
+      github_access:
+        description: Name of the github-access-app service.
+        type: string
+        default: aws-mgmt-github-access
+      aws_account_id:
+        description: The account the service is in, usually the management account. Empty reads the AWS_MGMT_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      aws_region:
+        description: The service's region. Empty reads the AWS_REGION variable.
+        type: string
+        default: ""
+      environment:
+        description: GitHub environment the service lets in. Have it deploy from main only.
+        type: string
+        default: release
+      runner:
+        description: Runner label for this workflow's job. It needs bash, jq, curl and the AWS CLI. The JUMPSTART_RUNNERS repository variables don't change it, because this job can release.
+        type: string
+        default: ubuntu-24.04
+    outputs:
+      url:
+        description: The GitHub release's page.
+        value: ${{ jobs.publish.outputs.url }}
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Tag and publish
+    runs-on: ${{ format(inputs.runner, github.run_id, github.run_attempt) }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 10
+    concurrency:
+      group: jumpstart-release-publish-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max   # every waiting release gets its turn
+    permissions:
+      id-token: write
+    outputs:
+      url: ${{ steps.publish.outputs.url }}
+    steps:
+      - name: Tag and publish
+        id: publish
+        env:
+          NAME: ${{ inputs.github_access }}
+          ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
+          AWS_REGION: ${{ inputs.aws_region || vars.AWS_REGION }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          HOTFIX: ${{ inputs.hotfix }}
+          MESSAGE: ${{ inputs.message }}
+          MOVE_MAJOR: ${{ inputs.move_major }}
+        run: |
+          set -euo pipefail
+          umask 077
+          stop() { echo "::error::$1"; exit 1; }
+          [[ "$NAME" =~ ^[a-z0-9-]{1,40}$ ]] || stop "github_access must be the name of the github-access-app module's service, like aws-mgmt-github-access."
+          [[ "$ACCOUNT_ID" =~ ^[0-9]{12}$ ]] || stop "aws_account_id, or the AWS_MGMT_ACCOUNT_ID variable, must be a 12-digit account ID."
+          [[ "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || stop "aws_region, or the AWS_REGION variable, must be a region, such as us-west-2."
+          [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || stop "version must look like v1.2.3."
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || stop "commit must be a full 40-character SHA."
+          [[ "$HOTFIX" =~ ^([1-9][0-9]{0,9})?$ ]] || stop "hotfix must be a pull request's number."
+          case "$AWS_REGION" in cn-*) partition=aws-cn ;; us-gov-*) partition=aws-us-gov ;; *) partition=aws ;; esac
+
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          export AWS_PAGER="" AWS_ROLE_SESSION_NAME="release-$GITHUB_RUN_ID" AWS_WEB_IDENTITY_TOKEN_FILE="$work/oidc"
+          export AWS_ROLE_ARN="arn:$partition:iam::$ACCOUNT_ID:role/$NAME-tag-release-job-role"
+          curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -re .value > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+
+          jq -n --arg repository "${GITHUB_REPOSITORY#*/}" --arg tag "$VERSION" --arg commit "$COMMIT" --arg hotfix "$HOTFIX" --arg message "$MESSAGE" --argjson major "$MOVE_MAJOR" '
+            {$repository, $tag, $commit}
+            + if $hotfix == "" then {} else {hotfix: ($hotfix | tonumber)} end
+            + if $message == "" then {} else {$message} end
+            + if $major then {move_major: true} else {} end' > "$work/event"
+          failed=$(aws lambda invoke --function-name "$NAME-tag-release-fn" --qualifier live --cli-read-timeout 90 \
+            --cli-binary-format raw-in-base64-out --payload "file://$work/event" --query FunctionError --output text "$work/answer")
+          if [ "$failed" != None ]; then
+            jq -r '.errorMessage // "no message"' "$work/answer" >&2
+            echo "::error title=$VERSION isn't released::$NAME-tag-release-fn refused or failed. The lines above say why."
+            exit 1
+          fi
+          url=$(jq -re .url "$work/answer")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Released $VERSION"
+            echo
+            echo "- Commit \`${COMMIT:0:12}\`"
+            echo "- $url"
+            if [ "$MOVE_MAJOR" = true ]; then echo "- \`${VERSION%%.*}\` now points here, so every caller on \`${VERSION%%.*}\` gets it on its next run."; fi
+            echo "- The tag starts the workflows that deploy release tags."
+          } >> "$GITHUB_STEP_SUMMARY"

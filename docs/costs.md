@@ -44,6 +44,7 @@ which say what they cost and need themselves.
 | [`release-hotfix`](workflows.md#release-hotfixyml) | 1* | An earlier release |
 | [`release-resolve`](workflows.md#release-resolveyml) | 1* | A release tag, and an image that `main` deployed to dev |
 | [`semver-release`](workflows.md#semver-releaseyml) | 1 | A release GitHub App, in the same organization as this repo |
+| [`release-publish`](workflows.md#release-publishyml) | 1* | The [GitHub access service](https://github.com/jumpstartsf/github-access-app) |
 | [`access-approval`](workflows.md#access-approvalyml) | 1* | An `infra/jumpstart.yaml` with the identity stack (`gws-identity`) |
 | [`access-request`](workflows.md#access-requestyml) | 1 per request* | The access portal, and a GitHub App that opens pull requests |
 | [`access-cleanup`](workflows.md#access-cleanupyml) | 1* | A GitHub App that opens pull requests |

@@ -57,6 +57,10 @@ To use it, pass `github_access: aws-mgmt-github-access` to `terraform-plan`,
 `provider "github"` of your stacks. A stack that uses the GitHub provider then
 gets a token of its own each time it runs. Other stacks get none.
 
+Releases need no key either. [`release-publish`](workflows.md#release-publishyml)
+asks the service's `<name>-tag-release-fn` to create the tag, which it does only
+for a commit of `main` or an approved hotfix.
+
 When there is no token, the run says why, and only the GitHub stacks are left
 out of an apply. The function's log group in the management account,
 `/aws/lambda/<name>-change-settings-fn`, has the rest.

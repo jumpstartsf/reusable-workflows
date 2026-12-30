@@ -35,7 +35,7 @@ jobs:
   [pages-deploy](#pages-deployyml) · [image-rescan](#image-rescanyml)
 - **Releases:** [release-tag](#release-tagyml) ·
   [release-hotfix](#release-hotfixyml) ·
-  [release-resolve](#release-resolveyml) · [semver-release](#semver-releaseyml)
+  [release-resolve](#release-resolveyml) · [semver-release](#semver-releaseyml) · [release-publish](#release-publishyml)
 - **Access and security:** [access-approval](#access-approvalyml) ·
   [access-request](#access-requestyml) ·
   [access-cleanup](#access-cleanupyml) · [access-review](#access-reviewyml) ·
@@ -82,7 +82,7 @@ on. Without a label of their own they use `light`'s and `terraform`'s.
 
 Anyone who can push to a repo can edit its variables, so a job that can write,
 or sign in as more than a reader, never takes its machine from these. That is
-`terraform-apply`, `sandbox-cleanup`, `semver-release`, `release-tag` after a
+`terraform-apply`, `sandbox-cleanup`, `semver-release`, `release-publish`, `release-tag` after a
 merge, `access-request`, `access-cleanup`, `access-review`, and on `main` every
 job that signs in to Google, which has no read-only sign-in. To run one of them
 on your own machine, name it in the workflow's `runner` input, which only a
@@ -642,7 +642,7 @@ by its pull request's number at the end of a commit title, or by a line
 You need a GitHub App with Contents write on the repo, and its key as the
 secret `RELEASE_APP_PRIVATE_KEY` of the `release` environment. If your repo
 isn't in the same organization as this one, set `tag: false` and create the
-tag in a job of your own, as the
+tag with [`release-publish`](#release-publishyml), or in a job of your own as the
 [starter's `release.yml`](https://github.com/jumpstartsf/modules/blob/main/starter/.github/workflows/release.yml)
 does.
 
@@ -720,15 +720,63 @@ anything else a patch. `[skip release]` holds a commit for the next release.
 
 | Input | Default | Notes |
 | --- | --- | --- |
-| `app_client_id` | required | Client ID of the release GitHub App |
+| `app_client_id` | `""` | Client ID of the release GitHub App. Needed unless `tag` is `false` |
+| `tag` | `true` | Create the release. `false` only works out the version, for [`release-publish`](#release-publishyml) to create |
 | `commit` | `""` | Commit of `main` to release. Empty: the commit the run is on |
 | `environment` | `release` | GitHub environment that holds `RELEASE_APP_PRIVATE_KEY` and deploys from `main` only |
 
-Outputs: `version` (empty when nothing was released) and `major`. The caller
+Outputs: `version` (empty when nothing was released), `commit` and `major`. The caller
 passes `secrets: inherit`, so it must be in the same organization as this
-repo.
+repo. With `tag: false` it needs no secrets, and any repo can call it.
 
 Permissions: `contents: read`.
+
+### release-publish.yml
+
+Creates the tag and the GitHub release with no GitHub key, through your own
+[GitHub access service](https://github.com/jumpstartsf/github-access-app). Its
+`tag_release` function does it, and refuses a commit that isn't on `main` or in
+an approved hotfix, a tag older than the newest, and to move a release.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `version` | required | The tag, such as `v1.2.3` |
+| `commit` | required | The commit to tag, as a full SHA |
+| `hotfix` | `""` | Number of the hotfix's pull request |
+| `message` | `""` | Message for an annotated tag. For a hotfix, pass on `release-hotfix`'s `message` |
+| `move_major` | `false` | Also move `v1` to this release |
+| `github_access` | `aws-mgmt-github-access` | Name of the service |
+| `aws_account_id` | `""` | The account the service is in. Empty uses the `AWS_MGMT_ACCOUNT_ID` variable |
+| `aws_region` | `""` | Its region. Empty uses the `AWS_REGION` variable |
+| `environment` | `release` | The GitHub environment AWS trusts. Have it deploy from `main` only |
+
+Call it after `semver-release` or `release-tag` with `tag: false`, or after
+`release-hotfix`:
+
+```yaml
+version:
+  uses: jumpstartsf/reusable-workflows/.github/workflows/semver-release.yml@v1
+  with:
+    tag: false
+publish:
+  needs: version
+  if: needs.version.outputs.version != ''
+  permissions:
+    contents: read
+    id-token: write
+  uses: jumpstartsf/reusable-workflows/.github/workflows/release-publish.yml@v1
+  with:
+    version: ${{ needs.version.outputs.version }}
+    commit: ${{ needs.version.outputs.commit }}
+    move_major: true
+```
+
+In the service, let the repo's environment in with
+`tag_release = { jobs = ["repo:acme/web:environment:release"] }`.
+
+Output: `url`, the release's page.
+
+Permissions: `contents: read`, `id-token: write`.
 
 ## Access and security
 

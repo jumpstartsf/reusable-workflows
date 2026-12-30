@@ -14,7 +14,11 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 from test_cancel import script
+
+FOLDER = pathlib.Path(__file__).parent.parent / ".github" / "workflows"
 
 GH = r'''#!/usr/bin/env python3
 """gh api for refs and releases. Dies on write number $DIE_AT, as a cancel would."""
@@ -120,6 +124,14 @@ class Rerun(unittest.TestCase):
         self.check([(script("semver-release.yml", "release", "Next version"), None),
                     (script("semver-release.yml", "release", "Tag, publish and move the major tag"), "version")],
                    writes=3, major=True)
+
+    def test_semver_release_without_tagging(self):
+        steps = yaml.safe_load((FOLDER / "semver-release.yml").read_text())["jobs"]["release"]["steps"]
+        writes = [s for s in steps if "RELEASE_APP_PRIVATE_KEY" in json.dumps(s) or "steps.app." in json.dumps(s)]
+        self.assertEqual([s["if"] for s in writes], ["inputs.tag && steps.next.outputs.version != ''"] * 2)
+        output = self.root / "next"
+        self.assertEqual(self.run_job([(script("semver-release.yml", "release", "Next version") + f'\ncp "$GITHUB_OUTPUT" {output}', None)]).returncode, 0)
+        self.assertIn(f"version=v1.1.0\ncommit={self.commit}\nmajor=v1\n", output.read_text())
 
     def test_release_tag(self):
         self.check([(script("release-tag.yml", "tag", "Release script"), None),

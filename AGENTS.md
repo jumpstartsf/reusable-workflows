@@ -97,6 +97,8 @@ merge on their next run. To use the workflows, start with the
   `terraform-apply`. In `terraform-apply`, `only_envs` runs only on a tag.
 - `release-resolve`, `release-tag` and `release-hotfix` embed the same release
   script. Keep the copies identical; a test checks it.
+- `release-publish` sends the service only what its `tag_release` function takes. The
+  service decides what may be tagged, so no check for that belongs here.
 - Bump a pinned tool's version and checksum together.
 
 ## Comments and docs

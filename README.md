@@ -98,6 +98,7 @@ uses in GitHub minutes, and what it needs first.
 | [`release-hotfix`](docs/workflows.md#release-hotfixyml) | Checks that an approved fix can go straight to production, on top of the latest release |
 | [`release-resolve`](docs/workflows.md#release-resolveyml) | Finds the already-tested image a release should deploy |
 | [`semver-release`](docs/workflows.md#semver-releaseyml) | Versions and releases a library repo on every merge |
+| [`release-publish`](docs/workflows.md#release-publishyml) | Tags and publishes a release through your own GitHub access service, with no key stored in GitHub |
 
 ### Access and security
 
