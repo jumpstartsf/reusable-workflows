@@ -4,7 +4,8 @@
 # pr    on a pull request: the grants it adds or changes need approval from
 #       the teams their rule names. Anything else that can give access, such as
 #       a new person or team, the access matrix, a stack's code or a workflow,
-#       needs an admin's. The person getting access never counts.
+#       needs an admin's. The person getting access counts only when nobody
+#       else could approve it.
 # main  before an apply: every active grant must come from an approved pull
 #       request. Also reports whether the push changed only access.
 #
@@ -208,6 +209,13 @@ jobs:
               return f"`{g['person']}` {g['system']}/{g['scope']}/{g['role']} until {g['expires']}"
 
 
+          def grant_approvals(g, repo, number, head_sha, author):
+              """Who approved a grant. When only the person getting it could, their own pull
+              request takes the "approve access" review, as admin approvals do."""
+              alone = g.get("self_approval") and author and author.lower() in {l.lower() for l in g["approver_logins"]}
+              return approvals(repo, number, head_sha, author.lower() if alone else None)
+
+
           def verdict(g, approved):
               allowed = {l.lower() for l in g["approver_logins"]}
               got = sorted(approved & allowed)
@@ -216,6 +224,8 @@ jobs:
 
           def needs(g):
               teams = ", ".join(f"team-{t}" for t in g["approvers"])
+              if g.get("self_approval"):
+                  return f"{g['approvals']} from {', '.join(g['approver_logins'])}, the only person who can approve it"
               return f"{g['approvals']} from {teams}, not the grantee"
 
 
@@ -300,23 +310,26 @@ jobs:
           def check():
               mode, work, repo = os.environ["MODE"], os.environ["WORK"], os.environ["REPO"]
               access = json.load(open(f"{work}/access.json"))["access"]["grants"]
-              rows, failed, hint = [], False, ""
+              rows, failed, hint, own = [], False, "", ""
 
               if mode == "pr":
                   base_path = f"{work}/base_access.json"
                   base = {key(g) for g in json.load(open(base_path))["access"]["grants"]} if os.path.exists(base_path) else set()
                   todo = [g for g in access if key(g) not in base and g["active"]]
-                  if todo:
-                      approved = approvals(repo, os.environ["PR_NUMBER"], os.environ["HEAD_SHA"])
+                  author = os.environ["PR_AUTHOR"]
                   for g in todo:
-                      ok, got = verdict(g, approved)
+                      ok, got = verdict(g, grant_approvals(g, repo, os.environ["PR_NUMBER"], os.environ["HEAD_SHA"], author))
                       failed |= not ok
+                      if not ok and g.get("self_approval") and author.lower() in {l.lower() for l in g["approver_logins"]}:
+                          own = author
                       rows.append((name(g), needs(g), ", ".join(got) or "nobody yet", "✅" if ok else "⏳"))
                   reasons, who = admin_reasons(work, os.environ["INFRA_DIR"], os.environ["CONFIG"])
                   if reasons:
                       row, ok, hint = admin_row(reasons, who)
                       rows.append(row)
                       failed |= not ok
+                  if own and not hint:
+                      hint = f"You are the only person who can approve this, {own}: submit a review of the latest commit that says `approve access`."
                   title = "Access this PR can give"
                   empty = "This PR gives no one access, so it needs no access approval."
               else:
@@ -341,7 +354,7 @@ jobs:
                           why = "its line doesn't match" if pr else f"commit {sha[:7]} came from no merged PR"
                           rows.append((name(g), needs(g), why, "❌"))
                           continue
-                      ok, got = verdict(g, approvals(repo, pr["number"], pr["head"]["sha"]))
+                      ok, got = verdict(g, grant_approvals(g, repo, pr["number"], pr["head"]["sha"], (pr.get("user") or {}).get("login")))
                       failed |= not ok
                       rows.append((name(g), needs(g), f"#{pr['number']}: " + (", ".join(got) or "nobody"), "✅" if ok else "❌"))
                   title = "Active grants on main"
@@ -354,7 +367,7 @@ jobs:
               else:
                   out.append(empty)
               if failed and mode == "pr":
-                  out += ["", "Approve the PR's latest commit as one of the people above. The approval of someone getting access never counts."]
+                  out += ["", "Approve the PR's latest commit as one of the people above. The approval of someone getting access counts only when nobody else could approve it."]
                   out += ["", hint] if hint else []
               if failed and mode == "main":
                   out += ["", "A grant on main lacks the approvals its access_policy rule needs, so nothing is applied. Revert its line, or re-add it through a PR the right people approve."]

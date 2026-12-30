@@ -798,7 +798,8 @@ An admin is an active person in one of the `github.owners` teams on the base
 branch. Approvals count on the latest commit only, and never from someone who
 gets access by the change. If the author is the only admin, they submit a review
 of the latest commit that says `approve access`, because GitHub lets nobody
-approve their own pull request.
+approve their own pull request. A grant works the same way: the person getting it
+counts only when nobody else is in the teams its policy names.
 
 | Input | Default | Notes |
 | --- | --- | --- |
