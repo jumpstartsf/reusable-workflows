@@ -407,7 +407,7 @@ hours, builds with the same Dockerfile and no newer vulnerability skip it.
 
 The run's summary shows the result, and the artifact
 `security-fix-image-<service>` keeps it for 7 days. For a repo that Jumpstart looks
-after, [managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional)
+after, [managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/updates.md#managed-upkeep)
 opens it as a pull request within 5 minutes, unless an open one already fixes the same
 vulnerabilities in that file. With `patch_system_packages: never` you still get it.
 
@@ -914,7 +914,7 @@ reads the lock files of npm, pnpm, uv, Go and Cargo. Before version 12, pnpm can
 update the libraries that `package.json` names.
 
 The result is the artifact `security-fix`, kept for 7 days. For a repo that Jumpstart
-looks after, [managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional)
+looks after, [managed upkeep](https://github.com/jumpstartsf/modules/blob/main/docs/updates.md#managed-upkeep)
 reads it within 5 minutes and opens one pull request per lock file, labeled
 `High Priority` and `Security`, unless an open one already fixes the same
 vulnerabilities in that file. What needs a person, such as a new major version of
