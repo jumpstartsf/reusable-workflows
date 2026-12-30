@@ -36,6 +36,10 @@ on:
         description: The identity stack's service account, which acts as terraform_admin.
         type: string
         default: ""
+      github_access:
+        description: Name of the github-access-app service in the management account, like aws-mgmt-github-access. It is then read with a token from its read-settings function. Empty uses the app's own key from the secrets below.
+        type: string
+        default: ""
       terraform_version:
         description: Terraform version for reading the config. Jumpstart bumps this in its releases, with terraform-plan's.
         type: string
@@ -214,6 +218,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token }}
+          GITHUB_ACCESS: ${{ inputs.github_access }}
           APP_ID: ${{ secrets.github_app_id }}
           APP_INSTALLATION_ID: ${{ secrets.github_app_installation_id }}
           APP_PRIVATE_KEY: ${{ secrets.github_app_private_key }}
@@ -620,6 +625,8 @@ jobs:
 
 
           def why(e):
+              if isinstance(e, Problem):
+                  return str(e)[:200]
               return f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else f"{type(e).__name__}: {e}"[:200]
 
 
@@ -627,15 +634,28 @@ jobs:
               """One listing. What can't be read is named, never taken for empty."""
               try:
                   return read()
-              except (urllib.error.URLError, TimeoutError, KeyError, TypeError, ValueError) as e:
+              except (Problem, urllib.error.URLError, TimeoutError, KeyError, TypeError, ValueError) as e:
                   unread.append({"where": where, "what": what, "why": why(e)})
 
 
           GITHUB = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 
 
-          def app_token():
-              """The read-only Terraform app's token, which sees the whole organization."""
+          def app_token(creds):
+              """A read-only token, which sees the whole organization: from the client's
+              GitHub access service, or with the read-only Terraform app's key."""
+              if os.environ["GITHUB_ACCESS"]:
+                  path = work / "github.json"
+                  path.touch(mode=0o600)
+                  try:
+                      failed = aws(creds, "lambda", "invoke", "--function-name", f"{os.environ['GITHUB_ACCESS']}-read-settings-fn", "--qualifier", "live",
+                                   "--cli-read-timeout", "90", "--cli-binary-format", "raw-in-base64-out", "--payload", "{}", str(path)).get("FunctionError")
+                      answer = json.loads(path.read_text())
+                  finally:
+                      path.unlink()
+                  if failed:
+                      raise Problem(answer.get("errorMessage", "the GitHub access service failed")[:300])
+                  return answer["token"]
               b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
               t = int(time.time())
               head = b64(b'{"alg":"RS256","typ":"JWT"}') + b"." + b64(json.dumps({"iat": t - 60, "exp": t + 540, "iss": os.environ["APP_ID"]}).encode())
@@ -652,9 +672,9 @@ jobs:
               return fetch(f"{GITHUB}/app/installations/{os.environ['APP_INSTALLATION_ID']}/access_tokens", jwt, "POST", {})["token"]
 
 
-          def scan_github(state, found, unread):
+          def scan_github(state, found, unread, creds):
               org, where = config["github_org"], "GitHub"
-              token = part(unread, where, "everything", app_token)
+              token = part(unread, where, "everything", lambda: app_token(creds))
               if not token:
                   return
 
@@ -1041,8 +1061,8 @@ jobs:
                       state = read_state(mgmt)
                       found, missed, creds_of = scan_aws(mgmt, state, pool)
                       unread += missed
-                  if config["github_org"] and os.environ["APP_ID"] and os.environ["APP_PRIVATE_KEY"]:
-                      scan_github(state, found, unread)
+                  if config["github_org"] and (os.environ["GITHUB_ACCESS"] or os.environ["APP_ID"] and os.environ["APP_PRIVATE_KEY"]):
+                      scan_github(state, found, unread, mgmt)
                   if config["cloudflare_account"] and os.environ["CLOUDFLARE_API_TOKEN"]:
                       scan_cloudflare(state, found, unread)
                   if config["google_admin"] and os.environ["GOOGLE_WANTED"] == "true":

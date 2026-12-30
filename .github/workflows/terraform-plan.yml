@@ -77,6 +77,10 @@ on:
         description: Google service account the identity stack impersonates.
         type: string
         default: ""
+      github_access:
+        description: Name of the github-access-app service in the management account, like aws-mgmt-github-access. The github stack then reads GitHub with a token from its read-settings function, so no GitHub key is stored here. Empty uses the app's own key from the secrets below.
+        type: string
+        default: ""
       extra_providers:
         description: Terraform providers that stacks may use beside the usual ones, space-separated, like datadog/datadog.
         type: string
@@ -159,7 +163,7 @@ jobs:
           # Managed upkeep moves Jumpstart's own modules to a newer release. A
           # file where nothing else changed runs the code it ran before.
           same() {
-            git show "$1" | sed -E 's#("git::(https|ssh)://(git@)?github\.com/jumpstartsf/modules(-pro)?\.git//[A-Za-z0-9_./-]+\?ref=)v[0-9]+(\.[0-9]+\.[0-9]+)?"#\1"#g' | sha256sum
+            git show "$1" | sed -E 's#("git::(https|ssh)://(git@)?github\.com/jumpstartsf/(modules(-pro)?|github-access-app)\.git//[A-Za-z0-9_./-]+\?ref=)v[0-9]+(\.[0-9]+\.[0-9]+)?"#\1"#g' | sha256sum
           }
           code=$(while read -r before after path; do
             [ -n "$path" ] || continue
@@ -594,7 +598,7 @@ jobs:
           if not bad and subprocess.run(["terraform", f"-chdir={stack}", "get", "-no-color"]).returncode:
               sys.exit("::error::The modules can't be downloaded.")
           github = r"git::(https://|ssh://git@)github\.com/"
-          known = [github + r"jumpstartsf/modules(-pro)?(\.git)?(//[^?]*)?\?ref=v\d+(\.\d+\.\d+)?",
+          known = [github + r"jumpstartsf/(modules(-pro)?|github-access-app)(\.git)?(//[^?]*)?\?ref=v\d+(\.\d+\.\d+)?",
                    github + re.escape(os.environ["OWNER"]) + r"/[\w-][\w.-]*(//.*|\?.*)?",
                    *(re.escape(x) + r"([/?].*)?" for x in os.environ["MODULES"].split())]
           trusted = lambda source: any(re.fullmatch(k, source, re.I) for k in known)
@@ -695,9 +699,38 @@ jobs:
             echo "GOOGLE_OAUTH_ACCESS_TOKEN=none"
           } >> "$GITHUB_ENV"
 
+      # Asks the client's own GitHub access service for a read-only token. This
+      # role may call no other function of it.
+      - name: GitHub token (github stack only)
+        if: inputs.github_access != ''
+        env:
+          NAME: ${{ inputs.github_access }}
+        run: |
+          set -euo pipefail
+          [[ "$NAME" =~ ^[a-z0-9-]{1,40}$ ]] || { echo "::error::github_access must be the name of the github-access-app module's service, like aws-mgmt-github-access."; exit 1; }
+          grep -qsE '^[^#]*("integrations/github"|provider +"github")' "$STACK_DIR"/*.tf || exit 0
+          cat > "$RUNNER_TEMP/github-token.sh" <<'EOS'
+          # Prints a GitHub token that works for an hour.    github-token.sh FUNCTION
+          set -euo pipefail
+          umask 077
+          answer=$(mktemp)
+          trap 'rm -f "$answer"' EXIT
+          failed=$(aws lambda invoke --function-name "$GITHUB_ACCESS-$1-fn" --qualifier live --cli-read-timeout 90 \
+            --cli-binary-format raw-in-base64-out --payload '{}' --query FunctionError --output text "$answer")
+          if [ "$failed" != None ]; then
+            jq -r '.errorMessage // "no message"' "$answer" >&2
+            exit 1
+          fi
+          jq -re .token "$answer"
+          EOS
+          token=$(GITHUB_ACCESS="$NAME" bash "$RUNNER_TEMP/github-token.sh" read-settings) ||
+            { echo "::error title=No GitHub token::$NAME-read-settings-fn gave none. The lines above say why."; exit 1; }
+          echo "::add-mask::$token"
+          echo "GITHUB_TOKEN=$token" >> "$GITHUB_ENV"
+
       # The GitHub provider reads the key itself, not a path.
       - name: GitHub App key (github stack only)
-        if: contains(matrix.stack, 'github')
+        if: inputs.github_access == '' && contains(matrix.stack, 'github')
         env:
           KEY: ${{ secrets.github_app_private_key }}
         run: |
