@@ -41,6 +41,8 @@ class GitHub(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(size)) if size else None
         url = urllib.parse.urlsplit(self.path)
         path, query = url.path.removeprefix("/repos/acme/infra/"), dict(urllib.parse.parse_qsl(url.query))
+        if path == "/oidc":
+            return self.reply(200, {"value": f"oidc for {query['audience']}"})
         if method != "GET":
             s.writes += 1
             if s.writes == s.die_at:
@@ -59,10 +61,13 @@ class GitHub(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, {"sha": "blob", "content": base64.b64encode(s.config.encode()).decode()})
             s.refs[f"refs/heads/{body['branch']}"] = base64.b64decode(body["content"]).decode()
             return self.reply(200, {})
+        if path.startswith("contents/") and method == "PUT":
+            s.sent[path] = base64.b64decode(body["content"]).decode()
+            return self.reply(201, {})
         if path == "pulls":
             if method == "GET":
                 return self.reply(200, [p for p in s.pulls if f"acme:{p['head']}" == query["head"]])
-            s.pulls.append({**body, "number": 8})
+            s.pulls.append({**body, "number": 8, "html_url": "https://github.test/8"})
             return self.reply(201, s.pulls[-1])
         if path == "issues/7/comments":
             if method == "GET":
@@ -379,6 +384,116 @@ class Request(Case):
                       {"ISSUE_AUTHOR": "dev"}, {"PORTAL_BOT": "dev", "ISSUE_AUTHOR": "dev", "ISSUE_AUTHOR_TYPE": "User"}):
             with self.subTest(wrong):
                 self.assertEqual(self.run_step(step, **{**fine, **wrong})[0], 1)
+
+
+AWS = r"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+args, root = sys.argv[1:], pathlib.Path(os.environ["ROOT"])
+value = lambda name: args[args.index(name) + 1]
+assert args[:2] == ["lambda", "invoke"] and value("--qualifier") == "live", args
+(root / "call").write_text(json.dumps({
+    "function": value("--function-name"), "role": os.environ["AWS_ROLE_ARN"], "region": os.environ["AWS_REGION"],
+    "event": json.loads(pathlib.Path(value("--payload").removeprefix("file://")).read_text()),
+    "token": pathlib.Path(os.environ["AWS_WEB_IDENTITY_TOKEN_FILE"]).read_text()}))
+answer = json.loads(os.environ["ANSWER"])
+pathlib.Path(args[-1]).write_text(json.dumps(answer))
+print("Unhandled" if "errorMessage" in answer else "None")
+"""
+
+
+class ThroughTheService(Case):
+    """With github_access, the client's own service opens each pull request."""
+
+    def run_step(self, run, answer=None, **env):
+        (self.root / "bin").mkdir(exist_ok=True)
+        (self.root / "bin" / "aws").write_text(AWS)
+        (self.root / "bin" / "aws").chmod(0o755)
+        url = f"http://127.0.0.1:{self.github.server_address[1]}/oidc?x=y"
+        code, _ = super().run_step(run, **{
+            "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "ROOT": str(self.root), "GITHUB_RUN_ID": "1",
+            "ANSWER": json.dumps(answer or {"number": 8, "url": "https://github.test/8", "opened": True, "asked": True}),
+            "ACTIONS_ID_TOKEN_REQUEST_URL": url, "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "x",
+            "GITHUB_ACCESS": "aws-mgmt-github-access", "ACCOUNT_ID": "111122223333", "AWS_REGION": "us-west-2", **env})
+        call = self.root / "call"
+        self.called = json.loads(call.read_text()) if call.exists() else None
+        call.unlink(missing_ok=True)
+        return code
+
+    def request(self, **more):
+        self.github.config = CONFIG
+        return self.run_step(script("access-request.yml", "request", "Open the pull request"),
+                             BASE_SHA="a" * 40, MAIN_BRANCH="main", ISSUE="7", ISSUE_BODY=ISSUE, **more)
+
+    def test_a_request(self):
+        self.assertEqual(self.request(), 0, self.said)
+        event = self.called.pop("event")
+        self.assertEqual(self.called, {
+            "function": "aws-mgmt-github-access-open-pull-request-fn", "region": "us-west-2", "token": "oidc for sts.amazonaws.com",
+            "role": "arn:aws:iam::111122223333:role/aws-mgmt-github-access-open-pull-request-job-role"})
+        file, = event.pop("files")
+        self.assertEqual((file["path"], len(yaml.safe_load(file["content"])["grants"])), ("infra/jumpstart.yaml", 2))
+        self.assertIn("> Fix the stuck migration.", event.pop("body"))
+        self.assertEqual(event, {
+            "repository": "infra", "branch": "jumpstart/access/AR-20261229-52c90442", "commit": "a" * 40, "labels": ["access-request"],
+            "title": "Grant dev@acme.com aws/prod/admin until 2098-12-02", "review_teams": ["team-admin"]})
+        self.assertEqual((self.github.refs, self.github.pulls, self.github.sent), ({}, [], {}), "the job itself writes only the comment")
+        self.assertIn("Opened #8. It gives the access once team-admin approves it", self.github.comments[0]["body"])
+
+    def test_a_rerun_leaves_the_pull_request_that_is_there(self):
+        self.github.pulls.append({"number": 8, "head": "jumpstart/access/AR-20261229-52c90442"})
+        self.assertEqual((self.request(), self.called), (0, None), self.said)
+        self.assertIn("Opened #8", self.github.comments[0]["body"])
+
+    def test_no_pull_request_is_a_failure_that_says_why(self):
+        for answer in ({"refused": "Someone else pushed"}, {"errorMessage": "Someone else pushed"}):
+            self.assertEqual(self.request(answer=answer), 1)
+            self.assertIn("Someone else pushed", self.said)
+        for wrong, why in (({"ACCOUNT_ID": ""}, "AWS_MGMT_ACCOUNT_ID"), ({"AWS_REGION": "x"}, "AWS_REGION"), ({"GITHUB_ACCESS": "a b"}, "github_access must be")):
+            self.assertEqual((self.request(**wrong), self.called), (1, None))
+            self.assertIn(why, self.said)
+        self.assertEqual(self.github.comments, [])
+
+    def cleanup(self):
+        work = self.root / "work"
+        work.mkdir(exist_ok=True)
+        config = self.root / "infra" / "jumpstart.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(CONFIG.replace("2099-01-01", "2020-01-01"))
+        env = {"WORK": str(work), "BASE_SHA": "a" * 40}
+        self.assertEqual(self.run_step(script("access-cleanup.yml", "cleanup", "Find expired grants"), **env), 0, self.said)
+        self.assertEqual(self.run_step(script("access-cleanup.yml", "cleanup", "Open the PR"), **env), 0, self.said)
+
+    def test_a_cleanup(self):
+        self.cleanup()
+        event = self.called["event"]
+        self.assertEqual((event["branch"], event["title"]), ("jumpstart/access-cleanup", "Remove expired grants"))
+        self.assertEqual(yaml.safe_load(event["files"][0]["content"])["grants"], [])
+        self.assertIn("ticket: OPS-1", event["body"])
+        self.assertIn("Opened #8", self.said)
+        self.github.pulls.append({"number": 9, "head": "jumpstart/access-cleanup"})
+        self.cleanup()
+        self.assertEqual((self.called, "already open: #9" in self.said), (None, True))
+
+    def review(self, **more):
+        for name in ("review.md", "review.json"):
+            (self.root / name).write_text(name)
+        return self.run_step(script("access-review.yml", "review", "Open the PR"), SHA="a" * 40, QUARTER="2026-q4", MD="review.md", JSON="review.json",
+                             BRANCH="jumpstart/access-review-2026-q4", REVIEWERS="team-security", SUMMARY="4 people", **more)
+
+    def test_a_review(self):
+        self.assertEqual(self.review(), 0, self.said)
+        event = self.called["event"]
+        self.assertEqual((event["title"], event["review_teams"], [f["path"] for f in event["files"]]), ("Access review 2026 Q4", ["team-security"], ["review.json", "review.md"]))
+        self.assertNotIn("Couldn't ask", self.said)
+        self.assertEqual(self.review(answer={"number": 8, "url": "u", "opened": True, "asked": False}), 0)
+        self.assertIn("Couldn't ask team-security to review", self.said)
+
+    def test_a_review_with_an_app_of_its_own(self):
+        self.assertEqual(self.review(GITHUB_ACCESS=""), 0, self.said)
+        self.assertIsNone(self.called)
+        self.assertEqual(self.github.sent, {"contents/review.json": "review.json", "contents/review.md": "review.md",
+                                            "pulls/8/requested_reviewers": {"team_reviewers": ["team-security"]}})
+        self.assertIn("Opened https://github.test/8", self.said)
 
 
 class OldRun(Case):
