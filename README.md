@@ -8,7 +8,7 @@
 [![Checks](https://github.com/jumpstartsf/reusable-workflows/actions/workflows/lint.yml/badge.svg?branch=main)](https://github.com/jumpstartsf/reusable-workflows/actions/workflows/lint.yml)
 [![License](https://img.shields.io/badge/license-Elastic--2.0-5c6470)](LICENSE)
 
-[Website](https://app.sundeepbath.com) · [Guide](docs/guide.md) · [Reference](docs/workflows.md) · [Costs](docs/costs.md) · [Modules](https://github.com/jumpstartsf/modules)
+[Website](https://sundeepbath.com) · [Guide](docs/guide.md) · [Reference](docs/workflows.md) · [Costs](docs/costs.md) · [Modules](https://github.com/jumpstartsf/modules)
 
 GitHub Actions workflows that plan Terraform, build and deploy your apps, cut releases and review
 access. Your repo keeps a few short files that say when to run. The steps live here.
