@@ -74,7 +74,7 @@ uses in GitHub minutes, and what it needs first.
 | Workflow | What it does |
 | --- | --- |
 | [`terraform-plan`](docs/workflows.md#terraform-planyml) | Plans each stack and comments on the pull request who gains or loses access and what is added, changed or deleted. Also scans the Terraform and finds drift |
-| [`terraform-apply`](docs/workflows.md#terraform-applyyml) | Applies the stacks in order after a merge or a release, and stops before destroying anything |
+| [`terraform-apply`](docs/workflows.md#terraform-applyyml) | Applies the stacks in order after a merge or a release, and stops before destroying anything. A failure in one system, such as GitHub, doesn't stop the others |
 | [`terraform-module-test`](docs/workflows.md#terraform-module-testyml) | Formats, validates, tests and scans a repo of Terraform modules |
 
 ### Services
