@@ -3,8 +3,9 @@
 # review. Approving and merging it is the sign-off (SOC 2 CC6.2, CC6.3).
 #
 # The teams in compliance.access_reviewers are asked to review. Does nothing
-# when the quarter's review already exists. Needs a GitHub App with Contents
-# and Pull requests write.
+# when the quarter's review already exists. Your GitHub access
+# service (github_access) opens it, and no key is stored here. Without it, this
+# needs a GitHub App with Contents and Pull requests write.
 # Inputs: docs/workflows.md
 name: access-review
 
@@ -19,11 +20,23 @@ on:
         type: string
         default: "1.17.2"
       app_client_id:
-        description: Client ID of the GitHub App that opens the PR (Contents and Pull requests write on this repo).
+        description: Client ID of the GitHub App that opens the PR (Contents and Pull requests write on this repo). Leave it out with github_access.
         type: string
-        required: true
+        default: ""
+      github_access:
+        description: Name of your github-access-app service, such as aws-mgmt-github-access. It opens the pull request, so no GitHub App's key is needed here. The calling job then also needs id-token write and pull-requests read.
+        type: string
+        default: ""
+      aws_account_id:
+        description: With github_access, the account the service is in. Empty reads the AWS_MGMT_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      aws_region:
+        description: With github_access, the service's region. Empty reads the AWS_REGION variable.
+        type: string
+        default: ""
       environment:
-        description: GitHub environment that holds ACCESS_AGENT_APP_KEY and deploys from main only (access). Empty uses the repository secret.
+        description: GitHub environment that holds ACCESS_AGENT_APP_KEY, or that the service lets in, and deploys from main only (access). Empty uses the repository secret.
         type: string
         default: ""
       runner:
@@ -41,8 +54,8 @@ on:
         description: Read-only deploy key, when the config module's source is git::ssh.
         required: false
 
-permissions:
-  contents: read
+# Its jobs get the calling job's permissions, because callers that don't use
+# github_access grant only contents: read, and a job here can't ask for more.
 
 jobs:
   review:
@@ -50,8 +63,6 @@ jobs:
     runs-on: ${{ format(inputs.runner, github.run_id, github.run_attempt) }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
-    permissions:
-      contents: read
     env:
       CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
       INFRA_DIR: ${{ inputs.infra_dir }}
@@ -244,7 +255,7 @@ jobs:
 
       - name: App token
         id: app
-        if: steps.review.outputs.skip != 'true'
+        if: steps.review.outputs.skip != 'true' && inputs.github_access == ''
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ inputs.app_client_id }}
@@ -256,7 +267,10 @@ jobs:
       - name: Open the PR
         if: steps.review.outputs.skip != 'true'
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          GITHUB_ACCESS: ${{ inputs.github_access }}
+          ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
+          AWS_REGION: ${{ inputs.aws_region || vars.AWS_REGION }}
           QUARTER: ${{ steps.review.outputs.quarter }}
           MD: ${{ steps.review.outputs.md }}
           JSON: ${{ steps.review.outputs.json }}
@@ -265,7 +279,7 @@ jobs:
           SUMMARY: ${{ steps.review.outputs.summary }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, urllib.error, urllib.request
+          import base64, json, os, re, subprocess, sys, tempfile, urllib.error, urllib.request
 
           api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
           repo, owner = os.environ["REPO"], os.environ["REPO"].split("/")[0]
@@ -279,36 +293,83 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as r:
                   return json.load(r) if r.status != 204 else None
 
+          def through_service(event):
+              """Opens the pull request with your GitHub access service, so this job holds no
+              GitHub key. AWS lets this environment call that one function, which can't merge."""
+              name, account, region = os.environ["GITHUB_ACCESS"], os.environ["ACCOUNT_ID"], os.environ["AWS_REGION"]
+              for value, pattern, what in ((name, r"[a-z0-9-]{1,40}", "github_access must be the name of the github-access-app module's service, like aws-mgmt-github-access"),
+                                           (account, r"\d{12}", "aws_account_id, or the AWS_MGMT_ACCOUNT_ID variable, must be a 12-digit account ID"),
+                                           (region, r"[a-z]{2}(-[a-z]+)+-\d", "aws_region, or the AWS_REGION variable, must be a region, such as us-west-2")):
+                  if not re.fullmatch(pattern, value):
+                      sys.exit(f"::error::{what}.")
+              if "ACTIONS_ID_TOKEN_REQUEST_URL" not in os.environ:
+                  sys.exit("::error::The calling job needs id-token: write to sign in to AWS.")
+              part = "aws-cn" if region.startswith("cn-") else "aws-us-gov" if region.startswith("us-gov-") else "aws"
+              ask = urllib.request.Request(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com",
+                                           headers={"Authorization": f"bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"})
+              with tempfile.TemporaryDirectory() as folder:
+                  def file(name, text=""):
+                      path = os.path.join(folder, name)
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(text)
+                      return path
+                  with urllib.request.urlopen(ask, timeout=30) as r:
+                      oidc = file("oidc", json.load(r)["value"])
+                  answer = file("answer")
+                  failed = subprocess.run(
+                      ["aws", "lambda", "invoke", "--function-name", f"{name}-open-pull-request-fn", "--qualifier", "live", "--cli-read-timeout", "90",
+                       "--cli-binary-format", "raw-in-base64-out", "--payload", "file://" + file("event", json.dumps(event)),
+                       "--query", "FunctionError", "--output", "text", answer],
+                      check=True, stdout=subprocess.PIPE, text=True, env={
+                          **os.environ, "AWS_PAGER": "", "AWS_REGION": region, "AWS_WEB_IDENTITY_TOKEN_FILE": oidc,
+                          "AWS_ROLE_SESSION_NAME": f"access-{os.environ['GITHUB_RUN_ID']}",
+                          "AWS_ROLE_ARN": f"arn:{part}:iam::{account}:role/{name}-open-pull-request-job-role"}).stdout.strip()
+                  with open(answer, encoding="utf-8") as f:
+                      said = json.load(f)
+              if failed != "None" or "refused" in said:
+                  why = said.get("refused") or said.get("errorMessage") or "no message"
+                  sys.exit(f"::error title=No pull request::{name}-open-pull-request-fn said: {why}")
+              return said
+
           branch, quarter = os.environ["BRANCH"], os.environ["QUARTER"]
           title = f"Access review {quarter.upper().replace('-', ' ')}"
           open_prs = call("GET", f"repos/{repo}/pulls?state=open&head={owner}:{branch}")
           if open_prs:
               print(f"::notice::{title} is already open: {open_prs[0]['html_url']}")
               raise SystemExit(0)
-          try:
-              call("POST", f"repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": os.environ["SHA"]})
-          except urllib.error.HTTPError as e:
-              if e.code != 422:
-                  raise
-              call("PATCH", f"repos/{repo}/git/refs/heads/{branch}", {"sha": os.environ["SHA"], "force": True})
-          for path in (os.environ["JSON"], os.environ["MD"]):
-              call("PUT", f"repos/{repo}/contents/{path}", {
-                  "message": f"{title}: {os.path.basename(path)}",
-                  "content": base64.b64encode(open(path, "rb").read()).decode(),
-                  "branch": branch,
-              })
+          files = (os.environ["JSON"], os.environ["MD"])
           body = (f"The {quarter.upper().replace('-', ' ')} access review ({os.environ['SUMMARY']}). Read `{os.environ['MD']}`.\n\n"
                   "Approve this PR if every line is still needed: the approval is the sign-off an auditor samples (SOC 2 CC6.2, CC6.3). "
                   "Remove anything that isn't in its own PR to `jumpstart.yaml` first. If the only reviewer is also listed, "
                   "say so here so it is recorded as an exception.\n\nOpened by the quarterly access review (reusable-workflows' `access-review`).")
-          pr = call("POST", f"repos/{repo}/pulls", {"title": title, "head": branch, "base": "main", "body": body})
-          print(f"Opened {pr['html_url']}")
           teams = [t for t in os.environ.get("REVIEWERS", "").split(",") if t]
-          if teams:
+          if os.environ.get("GITHUB_ACCESS"):
+              pr = through_service({"repository": repo.split("/")[1], "branch": branch, "commit": os.environ["SHA"], "title": title, "body": body, "review_teams": teams,
+                                    "files": [{"path": path, "content": open(path, encoding="utf-8").read()} for path in files]})
+              url, asked = pr["url"], pr.get("asked", True)
+          else:
               try:
-                  call("POST", f"repos/{repo}/pulls/{pr['number']}/requested_reviewers", {"team_reviewers": teams})
+                  call("POST", f"repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": os.environ["SHA"]})
               except urllib.error.HTTPError as e:
-                  print(f"::warning::Couldn't ask {', '.join(teams)} to review ({e.code}); ask them yourself.")
+                  if e.code != 422:
+                      raise
+                  call("PATCH", f"repos/{repo}/git/refs/heads/{branch}", {"sha": os.environ["SHA"], "force": True})
+              for path in files:
+                  call("PUT", f"repos/{repo}/contents/{path}", {
+                      "message": f"{title}: {os.path.basename(path)}",
+                      "content": base64.b64encode(open(path, "rb").read()).decode(),
+                      "branch": branch,
+                  })
+              pr = call("POST", f"repos/{repo}/pulls", {"title": title, "head": branch, "base": "main", "body": body})
+              url, asked = pr["html_url"], True
+              if teams:
+                  try:
+                      call("POST", f"repos/{repo}/pulls/{pr['number']}/requested_reviewers", {"team_reviewers": teams})
+                  except urllib.error.HTTPError:
+                      asked = False
+          print(f"Opened {url}")
+          if not asked:
+              print(f"::warning::Couldn't ask {', '.join(teams)} to review; ask them yourself.")
           with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
-              f.write(f"Opened [{title}]({pr['html_url']})\n")
+              f.write(f"Opened [{title}]({url})\n")
           PY

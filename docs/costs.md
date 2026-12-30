@@ -46,9 +46,9 @@ which say what they cost and need themselves.
 | [`semver-release`](workflows.md#semver-releaseyml) | 1 | A release GitHub App, in the same organization as this repo |
 | [`release-publish`](workflows.md#release-publishyml) | 1* | The [GitHub access service](https://github.com/jumpstartsf/github-access-app) |
 | [`access-approval`](workflows.md#access-approvalyml) | 1* | An `infra/jumpstart.yaml` with the identity stack (`gws-identity`) |
-| [`access-request`](workflows.md#access-requestyml) | 1 per request* | The access portal, and a GitHub App that opens pull requests |
-| [`access-cleanup`](workflows.md#access-cleanupyml) | 1* | A GitHub App that opens pull requests |
-| [`access-review`](workflows.md#access-reviewyml) | 1 a quarter* | A GitHub App that opens pull requests |
+| [`access-request`](workflows.md#access-requestyml) | 1 per request* | The access portal, and your GitHub access service, or a GitHub App that opens pull requests |
+| [`access-cleanup`](workflows.md#access-cleanupyml) | 1* | Your GitHub access service, or a GitHub App that opens pull requests |
+| [`access-review`](workflows.md#access-reviewyml) | 1 a quarter* | Your GitHub access service, or a GitHub App that opens pull requests |
 | [`secret-scan`](workflows.md#secret-scanyml) | 1 | Nothing |
 | [`security-fix`](workflows.md#security-fixyml) | 2 a run, so 8 a day when it runs every 6 hours. 2 more when a build of `main` finds a new one | The [Jumpstart-sf Write app](https://github.com/jumpstartsf/modules/blob/main/docs/monitoring.md#jumpstart-sf-write-optional), for pull requests that open by themselves |
 | [`security-label`](workflows.md#security-labelyml) | 1 per pull request that changes a lock file | Nothing |

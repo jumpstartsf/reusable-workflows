@@ -827,17 +827,20 @@ text, and comments on the issue with the link or why it opened nothing.
 | Input | Default | Notes |
 | --- | --- | --- |
 | `infra_dir` | `infra` | |
-| `app_client_id` | required | Client ID of the GitHub App that opens the PR |
+| `github_access` | `""` | Name of your [github-access-app](https://github.com/jumpstartsf/github-access-app) service, such as `aws-mgmt-github-access`. It opens the pull request, so no app key is stored here |
+| `aws_account_id`, `aws_region` | `""` | With `github_access`, where the service is. Empty reads the `AWS_MGMT_ACCOUNT_ID` and `AWS_REGION` variables |
+| `app_client_id` | `""` | Without `github_access`: client ID of the GitHub App that opens the PR |
 | `portal_bot` | required | Login of the portal's GitHub App, such as `acme-access-portal[bot]`. Anyone else's issue is refused |
-| `environment` | `""` | GitHub environment that holds `ACCESS_AGENT_APP_KEY` and deploys from `main` only: `access`. Empty uses the repository secret |
+| `environment` | `""` | GitHub environment that the service lets in, or that holds `ACCESS_AGENT_APP_KEY`. It deploys from `main` only: `access`. Empty uses the repository secret |
 | `runner` | `ubuntu-24.04` | `JUMPSTART_RUNNERS` doesn't change it |
 
-Secret: `access_agent_app_key`, the app's key. The app needs Contents, Pull
+Secret, without `github_access`: `access_agent_app_key`, the app's key. The app needs Contents, Pull
 requests and Issues write on this repo only.
 
 Call it when an issue is opened (`on: issues: types: [opened]`).
 
-Permissions: `contents: read`.
+Permissions: `contents: read`. With `github_access`, also `id-token: write`, `pull-requests: read` and `issues: write`.
+The service (v1.1.0 or later) lets in the job `repo:<owner>/<repo>:environment:access` for `open_pull_request`.
 
 ### access-cleanup.yml
 
@@ -846,14 +849,17 @@ Opens a pull request that deletes expired grants.
 | Input | Default | Notes |
 | --- | --- | --- |
 | `infra_dir` | `infra` | |
-| `app_client_id` | required | Client ID of the GitHub App that opens the PR |
-| `environment` | `""` | GitHub environment that holds `ACCESS_AGENT_APP_KEY` and deploys from `main` only: `access`. Empty uses the repository secret |
+| `github_access` | `""` | Name of your [github-access-app](https://github.com/jumpstartsf/github-access-app) service, such as `aws-mgmt-github-access`. It opens the pull request, so no app key is stored here |
+| `aws_account_id`, `aws_region` | `""` | With `github_access`, where the service is. Empty reads the `AWS_MGMT_ACCOUNT_ID` and `AWS_REGION` variables |
+| `app_client_id` | `""` | Without `github_access`: client ID of the GitHub App that opens the PR |
+| `environment` | `""` | GitHub environment that the service lets in, or that holds `ACCESS_AGENT_APP_KEY`. It deploys from `main` only: `access`. Empty uses the repository secret |
 
-Secret: `access_agent_app_key`, the app's key (`app_private_key` is its older
+Secret, without `github_access`: `access_agent_app_key`, the app's key (`app_private_key` is its older
 name, for a repository secret). The app needs Contents and Pull
 requests write on this repo only.
 
-Permissions: `contents: read`.
+Permissions: `contents: read`. With `github_access`, also `id-token: write` and `pull-requests: read`.
+The service (v1.1.0 or later) lets in the job `repo:<owner>/<repo>:environment:access` for `open_pull_request`.
 
 ### access-review.yml
 
@@ -866,17 +872,20 @@ kept in `<infra_dir>/access-reviews/`.
 | --- | --- | --- |
 | `infra_dir` | `infra` | |
 | `terraform_version` | `"1.17.2"` | For reading the config |
-| `app_client_id` | required | Client ID of the GitHub App that opens the PR, with Contents and Pull requests write |
-| `environment` | `""` | GitHub environment that holds `ACCESS_AGENT_APP_KEY` and deploys from `main` only: `access`. Empty uses the repository secret |
+| `github_access` | `""` | Name of your [github-access-app](https://github.com/jumpstartsf/github-access-app) service, such as `aws-mgmt-github-access`. It opens the pull request, so no app key is stored here |
+| `aws_account_id`, `aws_region` | `""` | With `github_access`, where the service is. Empty reads the `AWS_MGMT_ACCOUNT_ID` and `AWS_REGION` variables |
+| `app_client_id` | `""` | Without `github_access`: client ID of the GitHub App that opens the PR, with Contents and Pull requests write |
+| `environment` | `""` | GitHub environment that the service lets in, or that holds `ACCESS_AGENT_APP_KEY`. It deploys from `main` only: `access`. Empty uses the repository secret |
 
-Secrets: `access_agent_app_key` (`app_private_key` is its older name, for a
+Secrets: without `github_access`, `access_agent_app_key` (`app_private_key` is its older name, for a
 repository secret), and `modules_ssh_key`, only for a config
 module that uses `git::ssh`.
 
 The teams in `compliance.access_reviewers` are asked to review. If the
 quarter's review already exists, it does nothing.
 
-Permissions: `contents: read`.
+Permissions: `contents: read`. With `github_access`, also `id-token: write` and `pull-requests: read`.
+The service (v1.1.0 or later) lets in the job `repo:<owner>/<repo>:environment:access` for `open_pull_request`.
 
 ### secret-scan.yml
 

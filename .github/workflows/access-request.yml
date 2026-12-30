@@ -6,9 +6,10 @@
 # own fields reach jumpstart.yaml. A request it can't write gets a comment that
 # says why.
 #
-# Runs only for issues the portal's own app opened. Needs a GitHub App with
-# Contents, Pull requests and Issues write on the infra repo. Keep its key in an
-# environment that deploys from main only. Safe to cancel: re-run it to finish.
+# Runs only for issues the portal's own app opened. Your GitHub access service
+# (github_access) opens the pull request, and no key is stored here. Without it,
+# this needs a GitHub App with Contents, Pull requests and Issues write on the
+# infra repo, and its key in an environment that deploys from main only. Safe to cancel: re-run it to finish.
 # Inputs: docs/workflows.md
 name: access-request
 
@@ -19,15 +20,27 @@ on:
         type: string
         default: infra
       app_client_id:
-        description: Client ID of the GitHub App that opens the PR.
+        description: Client ID of the GitHub App that opens the PR. Leave it out with github_access.
         type: string
-        required: true
+        default: ""
       portal_bot:
         description: Login of the access portal's GitHub App, such as acme-access-portal[bot]. Issues from anyone else are refused.
         type: string
         required: true
+      github_access:
+        description: Name of your github-access-app service, such as aws-mgmt-github-access. It opens the pull request, so no GitHub App's key is needed here. The calling job then also needs id-token write and pull-requests read, and issues write.
+        type: string
+        default: ""
+      aws_account_id:
+        description: With github_access, the account the service is in. Empty reads the AWS_MGMT_ACCOUNT_ID variable.
+        type: string
+        default: ""
+      aws_region:
+        description: With github_access, the service's region. Empty reads the AWS_REGION variable.
+        type: string
+        default: ""
       environment:
-        description: GitHub environment that holds ACCESS_AGENT_APP_KEY and deploys from main only (access). Empty uses the repository secret.
+        description: GitHub environment that holds ACCESS_AGENT_APP_KEY, or that the service lets in, and deploys from main only (access). Empty uses the repository secret.
         type: string
         default: ""
       runner:
@@ -39,8 +52,8 @@ on:
         description: That app's private key.
         required: false
 
-permissions:
-  contents: read
+# Its jobs get the calling job's permissions, because callers that don't use
+# github_access grant only contents: read, and a job here can't ask for more.
 
 jobs:
   request:
@@ -48,8 +61,6 @@ jobs:
     runs-on: ${{ format(inputs.runner, github.run_id, github.run_attempt) }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
-    permissions:
-      contents: read
     env:
       CONFIG: ${{ inputs.infra_dir }}/jumpstart.yaml
       REPO: ${{ github.repository }}
@@ -72,6 +83,7 @@ jobs:
 
       - name: App token
         id: app
+        if: inputs.github_access == ''
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ inputs.app_client_id }}
@@ -82,18 +94,22 @@ jobs:
 
       - name: Open the pull request
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          GITHUB_ACCESS: ${{ inputs.github_access }}
+          ACCOUNT_ID: ${{ inputs.aws_account_id || vars.AWS_MGMT_ACCOUNT_ID }}
+          AWS_REGION: ${{ inputs.aws_region || vars.AWS_REGION }}
         run: |
           python3 - <<'PY'
           """Writes the request in ISSUE_BODY as one grant line, on a branch of its
           own, and opens the pull request."""
-          import base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+          import base64, json, os, re, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request
           from datetime import date, datetime, timezone
 
           REPO, CONFIG, ISSUE = os.environ["REPO"], os.environ["CONFIG"], os.environ["ISSUE"]
           BASE_SHA, MAIN = os.environ["BASE_SHA"], os.environ["MAIN_BRANCH"]
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
           MARK = "<!-- jumpstart-access-request -->"
+          LABEL = "access-request"
 
           FENCE = re.compile(r"^```yaml[ \t]+access-request[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
           FIELDS = {
@@ -160,8 +176,8 @@ jobs:
               except ValueError:
                   raise Refused("expires isn't a real day")
               m = re.search(r"\s*\n+approvers:[ \t]*\n((?:[ \t]*- .*\n)+)", "\n" + blocks[0])
-              teams = [unquoted(l.strip()[2:]) for l in m.group(1).splitlines()] if m else []
-              found["approvers"] = [t for t in teams if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", t)]
+              names = [unquoted(l.strip()[2:]) for l in m.group(1).splitlines()] if m else []
+              found["approvers"] = [t for t in names if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", t)]
               return found
 
 
@@ -236,8 +252,48 @@ jobs:
                   f.write(text + "\n")
 
 
+          def through_service(event):
+              """Opens the pull request with your GitHub access service, so this job holds no
+              GitHub key. AWS lets this environment call that one function, which can't merge."""
+              name, account, region = os.environ["GITHUB_ACCESS"], os.environ["ACCOUNT_ID"], os.environ["AWS_REGION"]
+              for value, pattern, what in ((name, r"[a-z0-9-]{1,40}", "github_access must be the name of the github-access-app module's service, like aws-mgmt-github-access"),
+                                           (account, r"\d{12}", "aws_account_id, or the AWS_MGMT_ACCOUNT_ID variable, must be a 12-digit account ID"),
+                                           (region, r"[a-z]{2}(-[a-z]+)+-\d", "aws_region, or the AWS_REGION variable, must be a region, such as us-west-2")):
+                  if not re.fullmatch(pattern, value):
+                      sys.exit(f"::error::{what}.")
+              if "ACTIONS_ID_TOKEN_REQUEST_URL" not in os.environ:
+                  sys.exit("::error::The calling job needs id-token: write to sign in to AWS.")
+              part = "aws-cn" if region.startswith("cn-") else "aws-us-gov" if region.startswith("us-gov-") else "aws"
+              ask = urllib.request.Request(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com",
+                                           headers={"Authorization": f"bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"})
+              with tempfile.TemporaryDirectory() as folder:
+                  def file(name, text=""):
+                      path = os.path.join(folder, name)
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(text)
+                      return path
+                  with urllib.request.urlopen(ask, timeout=30) as r:
+                      oidc = file("oidc", json.load(r)["value"])
+                  answer = file("answer")
+                  failed = subprocess.run(
+                      ["aws", "lambda", "invoke", "--function-name", f"{name}-open-pull-request-fn", "--qualifier", "live", "--cli-read-timeout", "90",
+                       "--cli-binary-format", "raw-in-base64-out", "--payload", "file://" + file("event", json.dumps(event)),
+                       "--query", "FunctionError", "--output", "text", answer],
+                      check=True, stdout=subprocess.PIPE, text=True, env={
+                          **os.environ, "AWS_PAGER": "", "AWS_REGION": region, "AWS_WEB_IDENTITY_TOKEN_FILE": oidc,
+                          "AWS_ROLE_SESSION_NAME": f"access-{os.environ['GITHUB_RUN_ID']}",
+                          "AWS_ROLE_ARN": f"arn:{part}:iam::{account}:role/{name}-open-pull-request-job-role"}).stdout.strip()
+                  with open(answer, encoding="utf-8") as f:
+                      said = json.load(f)
+              if failed != "None" or "refused" in said:
+                  why = said.get("refused") or said.get("errorMessage") or "no message"
+                  sys.exit(f"::error title=No pull request::{name}-open-pull-request-fn said: {why}")
+              return said
+
+
           def open_pr(r, body):
-              branch = f"access/{r['request_id']}"
+              service = os.environ.get("GITHUB_ACCESS")
+              branch = f"{'jumpstart/' if service else ''}access/{r['request_id']}"
               title = f"Grant {r['requester']} {r['system']}/{r['scope']}/{r['role']} until {r['expires']}"
               head = urllib.parse.quote(f"{REPO.split('/')[0]}:{branch}")
               pulls = call("GET", f"repos/{REPO}/pulls?state=all&head={head}")
@@ -247,16 +303,7 @@ jobs:
               text, what = with_grant(base64.b64decode(current["content"]).decode(), r)
               if text is None:
                   raise Refused(what)
-              # A run cut off here left the branch: start it over.
-              try:
-                  call("POST", f"repos/{REPO}/git/refs", {"ref": f"refs/heads/{branch}", "sha": BASE_SHA})
-              except urllib.error.HTTPError as e:
-                  if e.code != 422:
-                      raise
-                  call("PATCH", f"repos/{REPO}/git/refs/heads/{branch}", {"sha": BASE_SHA, "force": True})
-              call("PUT", f"repos/{REPO}/contents/{CONFIG}", {
-                  "message": title, "content": base64.b64encode(text.encode()).decode(), "sha": current["sha"], "branch": branch})
-              return call("POST", f"repos/{REPO}/pulls", {"title": title, "head": branch, "base": MAIN, "body": "\n".join([
+              body = "\n".join([
                   f"Access request {r['request_id']}, from #{ISSUE}.",
                   "",
                   f"Gives `{r['requester']}` **{r['role']}** on **{r['system']}/{r['scope']}** through {r['expires']} (UTC): {what}.",
@@ -267,7 +314,33 @@ jobs:
                   "",
                   "The **access / approval** check lists who may approve, never the person getting the access. "
                   f"Merging gives the access, and the first apply after {r['expires']} takes it away.",
-              ])})
+              ])
+              if service:
+                  return through_service({"repository": REPO.split("/")[1], "branch": branch, "commit": BASE_SHA, "title": title, "body": body,
+                                          "files": [{"path": CONFIG, "content": text}], "labels": [LABEL], "review_teams": teams(r)})
+              # A run cut off here left the branch: start it over.
+              try:
+                  call("POST", f"repos/{REPO}/git/refs", {"ref": f"refs/heads/{branch}", "sha": BASE_SHA})
+              except urllib.error.HTTPError as e:
+                  if e.code != 422:
+                      raise
+                  call("PATCH", f"repos/{REPO}/git/refs/heads/{branch}", {"sha": BASE_SHA, "force": True})
+              call("PUT", f"repos/{REPO}/contents/{CONFIG}", {
+                  "message": title, "content": base64.b64encode(text.encode()).decode(), "sha": current["sha"], "branch": branch})
+              return call("POST", f"repos/{REPO}/pulls", {"title": title, "head": branch, "base": MAIN, "body": body})
+
+
+          def teams(r):
+              return [f"team-{t}" for t in r["approvers"]]
+
+
+          def label_and_ask(pr, r):
+              for path, data in ((f"issues/{pr['number']}/labels", {"labels": [LABEL]}),
+                                 (f"pulls/{pr['number']}/requested_reviewers", {"team_reviewers": teams(r)})):
+                  try:
+                      call("POST", f"repos/{REPO}/{path}", data)
+                  except urllib.error.HTTPError as e:   # helpful, not needed
+                      print(f"::notice::{path}: HTTP {e.code}")
 
 
           def main():
@@ -278,14 +351,10 @@ jobs:
               except Refused as e:
                   comment(f"No pull request was opened: {e}. Fix that and send a new request.")
                   return
-              for path, data in ((f"issues/{pr['number']}/labels", {"labels": ["access-request"]}),
-                                 (f"pulls/{pr['number']}/requested_reviewers", {"team_reviewers": [f"team-{t}" for t in r["approvers"]]})):
-                  try:
-                      call("POST", f"repos/{REPO}/{path}", data)
-                  except urllib.error.HTTPError as e:   # helpful, not needed
-                      print(f"::notice::{path}: HTTP {e.code}")
-              teams = " or ".join(f"team-{t}" for t in r["approvers"]) or "the people its access / approval check names"
-              comment(f"Opened #{pr['number']}. It gives the access once {teams} approve{'s' if len(r['approvers']) == 1 else ''} it and it merges.")
+              if not os.environ.get("GITHUB_ACCESS"):   # the service did both
+                  label_and_ask(pr, r)
+              who = " or ".join(teams(r)) or "the people its access / approval check names"
+              comment(f"Opened #{pr['number']}. It gives the access once {who} approve{'s' if len(r['approvers']) == 1 else ''} it and it merges.")
 
 
           main()
