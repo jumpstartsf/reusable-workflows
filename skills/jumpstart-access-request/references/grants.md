@@ -25,7 +25,7 @@ several lines fails that check, and so does every apply after it.
 
 | system | scope | role |
 | --- | --- | --- |
-| `aws` | an environment under `environments`, or `shared`, `security`, `mgmt` (only scopes that have accounts) | a key of `aws.roles`: `admin`, `developer`, `readonly`, `audit`, `billing` |
+| `aws` | an environment under `environments`, or `shared`, `security`, `mgmt` (only scopes that have accounts) | a key of `aws.roles`: `admin`, `developer`, `readonly`, `audit`, `billing`, `view`. In `mgmt`, only `org-admins` can get `admin` once that team has members |
 | `github` | a key of `github.repos`, or `org` for every managed repo | `read`, `triage`, `write`, `maintain`, `admin`; and `owner` with scope `org` only |
 | `cloudflare` | `shared` | a key of `cloudflare.roles`: `admin`, `readonly`, `apps` |
 | `google` | `org` | a key of `identity.admin_roles`: `super-admin`, `groups-admin`, `user-admin`, `help-desk`, `services-admin` |
@@ -39,7 +39,8 @@ client has none) is an ordered list; the first rule whose `system`, `scope`
 and `role` match the grant decides it. `"*"` matches anything and
 `scope: protected` matches any environment with `protected: true`.
 
-- `approvers`: teams whose members may approve. The grantee never counts.
+- `approvers`: teams whose members may approve. The grantee counts only
+  when nobody else is in those teams.
 - `approvals`: how many must approve the PR's latest commit (default 1).
 - `max_days`: the latest allowed `expires` is today (UTC) plus this.
 

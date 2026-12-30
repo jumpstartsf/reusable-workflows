@@ -136,7 +136,8 @@ output "access" {
     logins = { for e, p in local.people : p.github => e if p.github != null }
     grants = [for i, g in local.c.grants : merge(g, {
       index = i, active = true, approvals = 1, approvers = ["ops"]
-      approver_logins = [for e, p in local.people : p.github if contains(p.teams, "ops") && e != g.person]
+      self_approval   = length([for e, p in local.people : e if contains(p.teams, "ops") && e != g.person]) == 0
+      approver_logins = [for e, p in local.people : p.github if contains(p.teams, "ops") && (e != g.person || length([for x, y in local.people : x if contains(y.teams, "ops") && x != g.person]) == 0)]
     })]
   }
 }
@@ -260,6 +261,33 @@ class Approval(Case):
         self.assertFalse(self.reviewed(("ana", "COMMENTED", said, True)), "someone else's pull request takes a real approval")
         config = self.change("cloudflare: readonly", "cloudflare: admin")
         self.assertFalse(self.check(config, [("ana", "COMMENTED", said, True)], author="ana"), "bob can approve it")
+
+    def test_the_only_approver_confirms_their_own_grant(self):
+        grant = '  - { person: cat@acme.com, system: aws, scope: mgmt, role: admin, expires: "2099-01-01", ticket: x }\naccess:\n'
+        said = "approve access"
+        config = self.change("access:\n", grant, SOLO)   # cat is all of ops
+        self.assertFalse(self.check(config, author="cat", base=SOLO))
+        self.assertIn("submit a review of the latest commit that says `approve access`", self.said)
+        self.assertFalse(self.reviewed(("cat", "COMMENTED", said, False)))
+        self.assertFalse(self.reviewed(("ana", "APPROVED", "", True)), "ana isn't in ops")
+        self.assertTrue(self.reviewed(("cat", "COMMENTED", said, True)), self.said)
+        self.env["PR_AUTHOR"] = "portal[bot]"
+        self.assertFalse(self.reviewed(("cat", "COMMENTED", said, True)), "someone else's pull request takes a real approval")
+        self.assertTrue(self.reviewed(("cat", "APPROVED", "", True)), self.said)
+        config = self.change("access:\n", grant)   # bob is in ops too
+        self.assertFalse(self.check(config, [("cat", "COMMENTED", said, True)], author="cat"), "bob can approve it")
+        self.assertTrue(self.reviewed(("bob", "APPROVED", "", True)), self.said)
+
+    def test_main_reads_the_same_reviews(self):
+        self.check(SOLO.replace("person: dev@", "person: cat@"), author="cat", base=SOLO)
+        self.github.fixed[f"commits/{self.head}/pulls"] = [
+            {"number": 3, "merged_at": "x", "merge_commit_sha": self.head, "head": {"sha": self.head}, "user": {"login": "cat"}}]
+        self.env["MODE"] = "main"
+        code, _ = self.run_step(script("access-approval.yml", "check", "Render the access policy"), **self.env)
+        self.assertEqual(code, 0, self.said)
+        self.assertFalse(self.reviewed())
+        self.assertIn("so nothing is applied", self.said)
+        self.assertTrue(self.reviewed(("cat", "COMMENTED", "approve access", True)), self.said)
 
     def test_only_the_pull_requests_own_changes_count(self):
         moved = self.change("cloudflare: readonly", "cloudflare: admin")
