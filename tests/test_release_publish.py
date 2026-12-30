@@ -28,7 +28,8 @@ assert args[:2] == ["lambda", "invoke"] and value("--qualifier") == "live", args
     "function": value("--function-name"), "event": json.loads(pathlib.Path(value("--payload").removeprefix("file://")).read_text()),
     "role": os.environ["AWS_ROLE_ARN"], "token": pathlib.Path(os.environ["AWS_WEB_IDENTITY_TOKEN_FILE"]).read_text().strip()}))
 error = os.environ.get("ERROR")
-pathlib.Path(args[-1]).write_text(json.dumps({"errorMessage": error} if error else {"url": "https://github.test/release"}))
+refused = os.environ.get("REFUSED")
+pathlib.Path(args[-1]).write_text(json.dumps({"errorMessage": error} if error else {"refused": refused} if refused else {"url": "https://github.test/release"}))
 print("Unhandled" if error else "None")
 """
 CURL = """#!/usr/bin/env bash
@@ -72,9 +73,11 @@ class Publish(unittest.TestCase):
         self.assertIs(call["event"]["move_major"], True)
 
     def test_says_why_it_was_refused(self):
-        run, _, output = self.publish(ERROR="v1.3.0 is newer than v1.2.3.")
-        self.assertEqual((run.returncode, output), (1, ""))
-        self.assertIn("v1.3.0 is newer than v1.2.3.", run.stderr)
+        for how in ("REFUSED", "ERROR"):
+            with self.subTest(how):
+                run, _, output = self.publish(**{how: "v1.3.0 is newer than v1.2.3."})
+                self.assertEqual((run.returncode, output), (1, ""))
+                self.assertIn("v1.3.0 is newer than v1.2.3.", run.stderr)
 
     def test_a_value_that_is_not_one_calls_nothing(self):
         for bad in ({"VERSION": "v1"}, {"COMMIT": "main"}, {"HOTFIX": "7; id"}, {"NAME": "x/y"}, {"ACCOUNT_ID": ""}, {"AWS_REGION": "us west"}):

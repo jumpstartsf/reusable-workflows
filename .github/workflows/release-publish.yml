@@ -119,7 +119,13 @@ jobs:
             --cli-binary-format raw-in-base64-out --payload "file://$work/event" --query FunctionError --output text "$work/answer")
           if [ "$failed" != None ]; then
             jq -r '.errorMessage // "no message"' "$work/answer" >&2
-            echo "::error title=$VERSION isn't released::$NAME-tag-release-fn refused or failed. The lines above say why."
+            echo "::error title=$VERSION isn't released::$NAME-tag-release-fn failed. The lines above say why."
+            exit 1
+          fi
+          # A refusal is a normal answer, so that it sets off no alarm.
+          if jq -e 'has("refused")' "$work/answer" > /dev/null; then
+            jq -r .refused "$work/answer" >&2
+            echo "::error title=$VERSION isn't released::$NAME-tag-release-fn refused. The lines above say why."
             exit 1
           fi
           url=$(jq -re .url "$work/answer")
