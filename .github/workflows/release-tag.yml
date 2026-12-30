@@ -19,9 +19,9 @@ on:
         type: string
         default: release.yaml
       app_client_id:
-        description: Client ID of the release GitHub App.
+        description: Client ID of the release GitHub App. Leave it out with tag false.
         type: string
-        required: true
+        default: ""
       environment:
         description: GitHub environment that holds RELEASE_APP_PRIVATE_KEY and deploys from main only.
         type: string
