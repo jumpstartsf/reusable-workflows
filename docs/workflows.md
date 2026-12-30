@@ -216,6 +216,19 @@ had would remove part of it: a setting cleared or switched off, an entry dropped
 from a list, or a lower role. A plan that would lock CI out of its own AWS role
 always stops, and so does one it can't read to check.
 
+AWS, GitHub, Cloudflare and Google don't wait for each other. When a stack fails
+or stops, the run goes on with the others, then fails at the end. The job summary
+lists what was left out and why. These are left out:
+
+- Everything, when `foundation/bootstrap` fails. It holds the CI roles.
+- The AWS stacks that come after an AWS stack that failed, so production never
+  goes ahead of a broken dev.
+- A stack that reads the state of one that failed. `foundation/github` reads
+  `foundation/aws-org` for its account IDs.
+- `foundation/aws-sso`, when `foundation/identity` fails. It needs Google's groups.
+
+A stack of your own in another folder counts as AWS.
+
 A run started again from the Actions tab uses the code it had at first, so it
 could give back access that was removed since. The apply refuses that:
 

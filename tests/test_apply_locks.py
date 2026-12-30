@@ -69,7 +69,7 @@ class Job:
             "RUNNER_TEMP": str(self.root / "temp"), "INFRA_DIR": str(self.root / "infra"),
             "AWS_ROLE_ARN": "arn:aws:iam::111122223333:role/aws-mgmt-terraform-apply-role",
             "ENVIRONMENTS": str(self.root / "environments.json"),
-            "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "acme/infra",
+            "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "acme/infra", "GITHUB_REF_NAME": "main",
             "GITHUB_STEP_SUMMARY": str(self.root / "GITHUB_STEP_SUMMARY"), **env})
         self.log += run.stdout + run.stderr
         return run.returncode

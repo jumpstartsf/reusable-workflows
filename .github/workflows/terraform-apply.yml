@@ -6,8 +6,11 @@
 #                   release tag, in an environment of their own (infra-prod)
 #
 # Each stack is planned and that exact plan is applied. A plan that destroys or
-# replaces anything stops the run until a person allows it with allow_destroy;
+# replaces anything stops there until a person allows it with allow_destroy;
 # removing someone's access is the exception.
+#
+# AWS, GitHub, Cloudflare and Google don't wait for each other: when a stack
+# fails, only the ones that need it are left out, and the run still fails.
 #
 # Signs in to each account with GitHub OIDC; no stored cloud keys. Safe to
 # cancel: Terraform saves its state and releases its lock first.
@@ -516,31 +519,30 @@ jobs:
               | if length > 0 then join(", ") else "nobody" end' "$RUNNER_TEMP/plan.json"
           }
           echo "## Apply" >> "$summary"
-          # On fd 3, so nothing Terraform runs can read the list.
-          while IFS= read -r stack <&3; do
-            [ -z "$stopping" ] || exit 130
-            dir="$INFRA_DIR/$stack"
+          # Plans one stack and applies that plan.
+          apply_stack() {
+            local code ok_types deletes removals lost trusted a
             echo "$stack" > "$run/stack"
             echo planning > "$run/phase"
             echo "::group::$stack"
-            terraform -chdir="$dir" init -backend-config=backend.hcl -lock-timeout=5m || { echo "- ❌ \`$stack\`: init failed" >> "$summary"; exit 1; }
+            terraform -chdir="$dir" init -backend-config=backend.hcl -lock-timeout=5m || { echo "- ❌ \`$stack\`: init failed" >> "$summary"; return 1; }
             tf -chdir="$dir" plan -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan
             code=$?
             if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then
               { echo "- ❌ \`$stack\`: plan failed"; lock_holder; } >> "$summary"
-              exit 1
+              return 1
             fi
             if [ "$code" -eq 0 ]; then
               echo finished > "$run/phase"
               echo "- \`$stack\`: no changes" >> "$summary"
               echo "::endgroup::"
-              continue
+              return 0
             fi
             # The checks below read this file, and an empty one would pass them all.
             if ! terraform -chdir="$dir" show -json tfplan > "$RUNNER_TEMP/plan.json" || ! jq -e 'type == "object"' "$RUNNER_TEMP/plan.json" > /dev/null; then
               rm -f "$RUNNER_TEMP/plan.json"
               echo "- ❌ \`$stack\`: couldn't read the plan to check what it destroys, so nothing was applied" >> "$summary"
-              exit 1
+              return 1
             fi
             # Removing access is routine; destroying anything else needs a
             # person.
@@ -551,7 +553,7 @@ jobs:
             if [ "$existing" = true ] && ! lost=$(python3 -I "$RUNNER_TEMP/takeover.py" "$RUNNER_TEMP/plan.json"); then
               rm -f "$RUNNER_TEMP/plan.json"
               echo "- ❌ \`$stack\`: couldn't check what the plan changes in the existing setup" >> "$summary"
-              exit 1
+              return 1
             fi
             trusted=$(locked_out) || trusted="a policy this step can't read"
             rm -f "$RUNNER_TEMP/plan.json"
@@ -562,7 +564,7 @@ jobs:
                 echo "  Change the workflow's \`environment\` first, so it runs as one of those."
               } >> "$summary"
               echo "::error title=$stack would lock CI out::Stopped before applying. See the job summary."
-              exit 1
+              return 1
             fi
             if [ -n "$removals" ]; then
               {
@@ -577,7 +579,7 @@ jobs:
                 echo "  If that is intended, run this workflow by hand with allow_destroy."
               } >> "$summary"
               echo "::error title=$stack would destroy resources::Stopped before applying. See the job summary."
-              exit 1
+              return 1
             fi
             if [ -n "$lost" ] && [ "$ALLOW_DESTROY" != true ]; then
               {
@@ -586,17 +588,62 @@ jobs:
                 echo "  To keep them, change jumpstart.yaml. To let them go, run this workflow by hand with allow_destroy."
               } >> "$summary"
               echo "::error title=$stack would change your existing setup::Stopped before applying. See the job summary."
-              exit 1
+              return 1
             fi
             echo applying > "$run/phase"
             if ! tf -chdir="$dir" apply -no-color -lock-timeout=5m tfplan; then
               { echo "- ❌ \`$stack\`: apply failed"; lock_holder; } >> "$summary"
-              exit 1
+              return 1
             fi
             echo finished > "$run/phase"
             echo "- ✅ \`$stack\`: applied" >> "$summary"
             echo "::endgroup::"
+          }
+          # The systems a stack can belong to. A failure in one doesn't stop the
+          # others; inside one, what comes after it waits.
+          system() {
+            case "$1" in
+              foundation/github) echo github ;;
+              foundation/cloudflare) echo cloudflare ;;
+              foundation/identity) echo google ;;
+              *) echo aws ;;
+            esac
+          }
+          # The stack that this one has to wait for, if any: every stack needs
+          # bootstrap, which holds the CI roles and the state bucket. AWS sign-in
+          # needs Google's groups. Any other stack needs those whose state it reads.
+          needs() {
+            local other key
+            for other in "${failed[@]}" "${waiting[@]}"; do
+              key=$(sed -n 's/^ *key *= *"\([^"]*\)".*/\1/p' "$INFRA_DIR/$other/backend.hcl")
+              if [ "$other" = foundation/bootstrap ] || [ "$other:$1" = foundation/identity:foundation/aws-sso ] ||
+                { [ -n "$key" ] && grep -qsF "\"$key\"" "$INFRA_DIR/$1"/*.tf; }; then echo "$other"; return; fi
+            done
+            for other in "${failed[@]}"; do
+              if [ "$(system "$other")" = "$(system "$1")" ]; then echo "$other"; return; fi
+            done
+          }
+          failed=() waiting=()
+          # On fd 3, so nothing Terraform runs can read the list.
+          while IFS= read -r stack <&3; do
+            [ -z "$stopping" ] || exit 130
+            dir="$INFRA_DIR/$stack"
+            blocker=$(needs "$stack")
+            if [ -n "$blocker" ]; then
+              echo "- ⏸️ \`$stack\`: not applied, because \`$blocker\` wasn't" >> "$summary"
+              waiting+=("$stack")
+              continue
+            fi
+            if ! apply_stack; then
+              echo "::endgroup::"
+              echo "::error title=$stack wasn't applied::See the job summary."
+              failed+=("$stack")
+            fi
           done 3< "$RUNNER_TEMP/stacks.txt"
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "- To finish, fix what failed and run this workflow by hand on \`$GITHUB_REF_NAME\`." >> "$summary"
+            exit 1
+          fi
           rm -rf "$run"
 
       # GitHub ends the job 5 minutes after a cancel. Terraform gets 4 minutes
