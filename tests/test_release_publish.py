@@ -24,16 +24,19 @@ args = sys.argv[1:]
 value = lambda name: args[args.index(name) + 1]
 root = pathlib.Path(os.environ["ROOT"])
 assert args[:2] == ["lambda", "invoke"] and value("--qualifier") == "live", args
+event = json.loads(pathlib.Path(value("--payload").removeprefix("file://")).read_text())
 (root / "call").write_text(json.dumps({
-    "function": value("--function-name"), "event": json.loads(pathlib.Path(value("--payload").removeprefix("file://")).read_text()),
+    "function": value("--function-name"), "event": event,
     "role": os.environ["AWS_ROLE_ARN"], "token": pathlib.Path(os.environ["AWS_WEB_IDENTITY_TOKEN_FILE"]).read_text().strip()}))
 error = os.environ.get("ERROR")
 refused = os.environ.get("REFUSED")
+if os.environ.get("OLDER") and "proof" in event:
+    refused = "This function doesn't take proof."
 pathlib.Path(args[-1]).write_text(json.dumps({"errorMessage": error} if error else {"refused": refused} if refused else {"url": "https://github.test/release"}))
 print("Unhandled" if error else "None")
 """
-CURL = """#!/usr/bin/env bash
-echo '{"value": "oidc-token"}'
+CURL = r"""#!/usr/bin/env bash
+printf '{"value": "token-for-%s"}\n' "${@: -1:1}" | sed 's/-https.*audience=/-/'
 """
 
 
@@ -59,18 +62,23 @@ class Publish(unittest.TestCase):
         run, call, output = self.publish()
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(call, {
-            "function": "aws-mgmt-github-access-tag-release-fn", "event": {"repository": "web", "tag": "v1.2.3", "commit": COMMIT},
-            "role": "arn:aws:iam::111122223333:role/aws-mgmt-github-access-tag-release-job-role", "token": "oidc-token"})
+            "function": "aws-mgmt-github-access-tag-release-fn", "event": {"repository": "web", "tag": "v1.2.3", "commit": COMMIT, "proof": "token-for-github-access-app"},
+            "role": "arn:aws:iam::111122223333:role/aws-mgmt-github-access-tag-release-job-role", "token": "token-for-sts.amazonaws.com"})
         self.assertEqual(output, "url=https://github.test/release\n")
 
     def test_a_hotfix_keeps_its_message(self):
         message = 'Hotfix-Of: v1.2.2\nPull-Request: #7\n\nWhy: "it\'s $(down)"'
         _, call, _ = self.publish(HOTFIX="7", MESSAGE=message)
-        self.assertEqual(call["event"], {"repository": "web", "tag": "v1.2.3", "commit": COMMIT, "hotfix": 7, "message": message})
+        self.assertEqual(call["event"], {"repository": "web", "tag": "v1.2.3", "commit": COMMIT, "proof": "token-for-github-access-app", "hotfix": 7, "message": message})
 
     def test_a_library_moves_its_major_tag(self):
         _, call, _ = self.publish(MOVE_MAJOR="true")
         self.assertIs(call["event"]["move_major"], True)
+
+    def test_an_older_service_that_takes_no_proof(self):
+        run, call, output = self.publish(OLDER="1")
+        self.assertEqual((run.returncode, call["event"]), (0, {"repository": "web", "tag": "v1.2.3", "commit": COMMIT}))
+        self.assertEqual(output, "url=https://github.test/release\n")
 
     def test_says_why_it_was_refused(self):
         for how in ("REFUSED", "ERROR"):
