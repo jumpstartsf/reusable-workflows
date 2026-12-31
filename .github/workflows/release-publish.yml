@@ -107,16 +107,27 @@ jobs:
           trap 'rm -rf "$work"' EXIT
           export AWS_PAGER="" AWS_ROLE_SESSION_NAME="release-$GITHUB_RUN_ID" AWS_WEB_IDENTITY_TOKEN_FILE="$work/oidc"
           export AWS_ROLE_ARN="arn:$partition:iam::$ACCOUNT_ID:role/$NAME-tag-release-job-role"
-          curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -re .value > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          identity() { curl -sSf --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$1" | jq -re .value; }
+          identity sts.amazonaws.com > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          # Shows the function which repo this job runs in, so it releases no other.
+          identity github-access-app > "$work/proof"
 
-          jq -n --arg repository "${GITHUB_REPOSITORY#*/}" --arg tag "$VERSION" --arg commit "$COMMIT" --arg hotfix "$HOTFIX" --arg message "$MESSAGE" --argjson major "$MOVE_MAJOR" '
-            {$repository, $tag, $commit}
+          jq -n --arg repository "${GITHUB_REPOSITORY#*/}" --arg tag "$VERSION" --arg commit "$COMMIT" --arg hotfix "$HOTFIX" --arg message "$MESSAGE" --argjson major "$MOVE_MAJOR" --rawfile proof "$work/proof" '
+            {$repository, $tag, $commit, proof: ($proof | rtrimstr("\n"))}
             + if $hotfix == "" then {} else {hotfix: ($hotfix | tonumber)} end
             + if $message == "" then {} else {$message} end
             + if $major then {move_major: true} else {} end' > "$work/event"
-          failed=$(aws lambda invoke --function-name "$NAME-tag-release-fn" --qualifier live --cli-read-timeout 90 \
-            --cli-binary-format raw-in-base64-out --payload "file://$work/event" --query FunctionError --output text "$work/answer")
+          ask() {
+            aws lambda invoke --function-name "$NAME-tag-release-fn" --qualifier live --cli-read-timeout 90 \
+              --cli-binary-format raw-in-base64-out --payload "file://$work/event" --query FunctionError --output text "$work/answer"
+          }
+          failed=$(ask)
+          # A service from before v1.5 doesn't take a proof.
+          if [ "$failed" = None ] && [ "$(jq -r '.refused // empty' "$work/answer")" = "This function doesn't take proof." ]; then
+            jq 'del(.proof)' "$work/event" > "$work/older"
+            mv "$work/older" "$work/event"
+            failed=$(ask)
+          fi
           if [ "$failed" != None ]; then
             jq -r '.errorMessage // "no message"' "$work/answer" >&2
             echo "::error title=$VERSION isn't released::$NAME-tag-release-fn failed. The lines above say why."

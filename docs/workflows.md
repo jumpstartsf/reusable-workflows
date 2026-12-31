@@ -772,7 +772,8 @@ publish:
 ```
 
 In the service, let the repo's environment in with
-`tag_release = { jobs = ["repo:acme/web:environment:release"] }`.
+`tag_release = { jobs = ["repo:acme/web:environment:release"] }`. The job also sends the
+service a token that GitHub signed for it, so it can release only the repo it runs in.
 
 Output: `url`, the release's page.
 
